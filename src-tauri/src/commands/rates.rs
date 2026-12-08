@@ -55,9 +55,28 @@ fn read_cache(path: &PathBuf) -> Option<Rates> {
     serde_json::from_str(&raw).ok()
 }
 
+/// Rate endpoints, tried in order. Both answer with the Frankfurter `/latest`
+/// shape from the same ECB table; the second is only asked when the first
+/// fails, so a Frankfurter outage on a machine with no cache still converts.
+const RATE_URLS: [&str; 2] = [
+    "https://api.frankfurter.app/latest?from=USD",
+    "https://allratestoday.com/api/compat/frankfurter/latest?from=USD",
+];
+
 async fn fetch_rates() -> Result<Rates, String> {
+    let mut last_err = String::new();
+    for url in RATE_URLS {
+        match fetch_rates_from(url).await {
+            Ok(rates) => return Ok(rates),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+async fn fetch_rates_from(url: &str) -> Result<Rates, String> {
     let resp = reqwest::Client::new()
-        .get("https://api.frankfurter.app/latest?from=USD")
+        .get(url)
         .timeout(std::time::Duration::from_secs(8))
         .send()
         .await
