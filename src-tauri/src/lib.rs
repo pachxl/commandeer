@@ -646,6 +646,7 @@ pub fn run() {
             commands::fs::run_script,
             commands::fs::run_script_capture,
             commands::fs::reveal_path,
+            commands::antigravity::antigravity_usage,
             commands::claude::claude_usage,
             commands::codex::codex_usage,
             commands::store::data_dir,

@@ -112,6 +112,27 @@ export interface CodexUsageData {
 
 export const codexUsage = () => invoke<CodexUsageData>('codex_usage')
 
+export interface AntigravityLimit {
+  id: string
+  /** `5h` or `weekly`, as reported by `agy usage`. */
+  window: string
+  percent_used: number
+  /** RFC 3339; empty when the bucket has no usage yet. */
+  resets_at: string
+}
+
+export interface AntigravityGroup {
+  name: string
+  models: string
+  limits: AntigravityLimit[]
+}
+
+export interface AntigravityUsageData {
+  groups: AntigravityGroup[]
+}
+
+export const antigravityUsage = () => invoke<AntigravityUsageData>('antigravity_usage')
+
 export const openUrl = (url: string) => tauriOpenUrl(url)
 
 export const openPath = (path: string) => tauriOpenPath(path)

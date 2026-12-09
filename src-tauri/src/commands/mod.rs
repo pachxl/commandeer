@@ -1,4 +1,5 @@
 pub mod alt_tab;
+pub mod antigravity;
 pub mod appearance;
 pub mod audio;
 pub mod bookmarks;

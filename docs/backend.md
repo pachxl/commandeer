@@ -30,7 +30,7 @@ startup, and reapplying persisted native settings.
 | Media and system             | `commands/audio.rs`, `system.rs`, `appearance.rs`, `process.rs`, `stats.rs`, `rates.rs`         | Audio, power/session actions, process list, resource panels, FX rates          |
 | Visuals                      | `commands/icons.rs`, `commands/screenshot.rs`                                                   | Shell/app icons, persistent icon cache, capture/annotation pipeline            |
 | Platform integrations        | `commands/window_drag.rs`, `alt_tab.rs`, `linux_shortcuts.rs`, `deeplink.rs`                    | Window management, Windows switcher, Wayland/compositor shortcuts, URI routing |
-| Updates and assistant panels | `commands/updater.rs`, `codex.rs`, `claude.rs`                                                  | Signed updates and rate-limit usage APIs                                       |
+| Updates and assistant panels | `commands/updater.rs`, `codex.rs`, `claude.rs`, `antigravity.rs`                                | Signed updates and rate-limit usage APIs                                       |
 
 The complete file-level ownership list is in [`source-map.md`](source-map.md).
 

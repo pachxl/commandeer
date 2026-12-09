@@ -39,15 +39,15 @@ partially rewritten.
 
 ## Webview localStorage keys
 
-| Key family                                  | Owner                       | Purpose                                           |
-| ------------------------------------------- | --------------------------- | ------------------------------------------------- |
-| `commandeer:gamemode`                       | `App.tsx`                   | Game Mode toggle                                  |
-| `commandeer:*-visible`                      | `App.tsx`                   | Usage panels, system stats, web-search visibility |
-| `commandeer:scripts`, `commandeer:apps`     | `App.tsx`, `appLauncher.ts` | Cold-start command caches                         |
-| `commandeer:frecency`                       | `lib/frecency.ts`           | Stable command ranking history                    |
-| `commandeer:confirm-suppressed`             | `lib/confirm.ts`            | “Don’t ask again” confirmation keys               |
-| `commandeer:last`                           | `Palette.tsx`               | Last selected command                             |
-| `commandeer:codex-*`, `commandeer:claude-*` | usage components            | Last usage result and polling/backoff state       |
+| Key family                                                              | Owner                       | Purpose                                           |
+| ----------------------------------------------------------------------- | --------------------------- | ------------------------------------------------- |
+| `commandeer:gamemode`                                                   | `App.tsx`                   | Game Mode toggle                                  |
+| `commandeer:*-visible`                                                  | `App.tsx`                   | Usage panels, system stats, web-search visibility |
+| `commandeer:scripts`, `commandeer:apps`                                 | `App.tsx`, `appLauncher.ts` | Cold-start command caches                         |
+| `commandeer:frecency`                                                   | `lib/frecency.ts`           | Stable command ranking history                    |
+| `commandeer:confirm-suppressed`                                         | `lib/confirm.ts`            | “Don’t ask again” confirmation keys               |
+| `commandeer:last`                                                       | `Palette.tsx`               | Last selected command                             |
+| `commandeer:codex-*`, `commandeer:claude-*`, `commandeer:antigravity-*` | usage components            | Last usage result and polling/backoff state       |
 
 Local caches must tolerate invalid JSON, quota/private-mode failures, and stale
 command ids. Debounce frequent writes and cap unbounded collections.

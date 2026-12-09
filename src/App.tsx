@@ -24,6 +24,7 @@ const EMPTY_CONFIG: AppConfig = { scripts_dir: '' }
 const GAME_MODE_KEY = 'commandeer:gamemode'
 const CLAUDE_USAGE_KEY = 'commandeer:claude-usage-visible'
 const CODEX_USAGE_KEY = 'commandeer:codex-usage-visible'
+const ANTIGRAVITY_USAGE_KEY = 'commandeer:antigravity-usage-visible'
 const WEB_SEARCH_KEY = 'commandeer:web-search-visible'
 const SYSTEM_STATS_KEY = 'commandeer:system-stats-visible'
 const SCRIPTS_CACHE_KEY = 'commandeer:scripts'
@@ -55,6 +56,9 @@ export default function App() {
   const [gameModeEnabled, setGameModeEnabled] = useState(() => localStorage.getItem(GAME_MODE_KEY) === 'true')
   const [claudeUsageVisible, setClaudeUsageVisible] = useState(() => localStorage.getItem(CLAUDE_USAGE_KEY) === 'true')
   const [codexUsageVisible, setCodexUsageVisible] = useState(() => localStorage.getItem(CODEX_USAGE_KEY) === 'true')
+  const [antigravityUsageVisible, setAntigravityUsageVisible] = useState(
+    () => localStorage.getItem(ANTIGRAVITY_USAGE_KEY) === 'true',
+  )
   const [systemStatsVisible, setSystemStatsVisible] = useState(() => localStorage.getItem(SYSTEM_STATS_KEY) !== 'false')
   // Palette scale factor (CSS zoom). Seeded from config once it loads; 1.0 =
   // default size. Held in React state so the scale slider updates the palette live.
@@ -235,6 +239,12 @@ export default function App() {
     localStorage.setItem(CODEX_USAGE_KEY, String(next))
   }
 
+  function toggleAntigravityUsage() {
+    const next = !antigravityUsageVisible
+    setAntigravityUsageVisible(next)
+    localStorage.setItem(ANTIGRAVITY_USAGE_KEY, String(next))
+  }
+
   function toggleWebSearch() {
     localStorage.setItem(WEB_SEARCH_KEY, String(!isWebSearchVisible()))
     void refresh()
@@ -252,11 +262,13 @@ export default function App() {
   }
   appEvents.toggleClaudeUsage = toggleClaudeUsage
   appEvents.toggleCodexUsage = toggleCodexUsage
+  appEvents.toggleAntigravityUsage = toggleAntigravityUsage
   appEvents.toggleWebSearch = toggleWebSearch
   appEvents.toggleSystemStats = toggleSystemStats
   appEvents.isGameMode = () => gameModeEnabled
   appEvents.isClaudeUsageVisible = () => claudeUsageVisible
   appEvents.isCodexUsageVisible = () => codexUsageVisible
+  appEvents.isAntigravityUsageVisible = () => antigravityUsageVisible
   appEvents.isWebSearchVisible = isWebSearchVisible
   appEvents.isSystemStatsVisible = () => systemStatsVisible
   appEvents.getScale = () => paletteScale
@@ -279,6 +291,7 @@ export default function App() {
       gameModeEnabled={gameModeEnabled}
       claudeUsageVisible={claudeUsageVisible}
       codexUsageVisible={codexUsageVisible}
+      antigravityUsageVisible={antigravityUsageVisible}
       systemStatsVisible={systemStatsVisible}
     />
   )

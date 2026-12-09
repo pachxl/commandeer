@@ -32,6 +32,7 @@ import HudOverlay from './HudOverlay'
 import ConfirmOverlay from './ConfirmOverlay'
 import ClaudeUsage from './ClaudeUsage'
 import CodexUsage from './CodexUsage'
+import AntigravityUsage from './AntigravityUsage'
 import SystemStatsPanel from './SystemStats'
 import Footer from './Footer'
 import StepBreadcrumb from './StepBreadcrumb'
@@ -97,6 +98,7 @@ interface PaletteProps {
   gameModeEnabled: boolean
   claudeUsageVisible: boolean
   codexUsageVisible: boolean
+  antigravityUsageVisible: boolean
   systemStatsVisible: boolean
 }
 
@@ -113,6 +115,7 @@ export default function Palette({
   gameModeEnabled,
   claudeUsageVisible,
   codexUsageVisible,
+  antigravityUsageVisible,
   systemStatsVisible,
 }: PaletteProps) {
   const [state, dispatch] = useReducer(reducer, config, initialState)
@@ -1394,6 +1397,7 @@ export default function Palette({
 
             {claudeUsageVisible && <ClaudeUsage />}
             {codexUsageVisible && <CodexUsage />}
+            {antigravityUsageVisible && <AntigravityUsage />}
             {systemStatsVisible && <SystemStatsPanel />}
             <Footer
               selectedItem={selectedItem}

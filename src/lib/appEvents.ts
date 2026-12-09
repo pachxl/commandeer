@@ -5,11 +5,13 @@ export const appEvents: {
   toggleGameMode?: () => void
   toggleClaudeUsage?: () => void
   toggleCodexUsage?: () => void
+  toggleAntigravityUsage?: () => void
   toggleWebSearch?: () => void
   toggleSystemStats?: () => void
   isGameMode?: () => boolean
   isClaudeUsageVisible?: () => boolean
   isCodexUsageVisible?: () => boolean
+  isAntigravityUsageVisible?: () => boolean
   isWebSearchVisible?: () => boolean
   isSystemStatsVisible?: () => boolean
   // Palette scale (CSS zoom factor). getScale reads the current factor; setScale

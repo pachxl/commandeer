@@ -115,6 +115,19 @@ Credential failures remain visible across palette sessions and never fall
 through to an empty-data message. A macOS Keychain interaction failure directs
 users to unlock the login Keychain before repeating Claude authentication.
 
+The Antigravity usage panel (Settings → Antigravity Usage Panel) does not read
+credentials itself: `commands/antigravity.rs` runs the Antigravity CLI's
+`agy usage --json` subcommand, which owns the Google sign-in and token refresh,
+and converts each quota bucket's `remaining_fraction` to percent used. Buckets
+are grouped by model family (e.g. Gemini, Claude & GPT), each with a 5-hour and
+a weekly window; an untouched bucket reports a 1970 reset time, which is shown
+as no countdown. `agy` is found on PATH, then at the installer defaults
+(`%LOCALAPPDATA%gyingy.exe` on Windows; `~/.local/bin`, `~/.agy/bin`,
+Homebrew and `/usr/local/bin` elsewhere — only the Windows path is verified).
+Each run takes ~3 s, so the panel polls at most every 5 minutes, and the CLI's
+log is redirected with `--log-file` to `<app-cache>/agy-usage.log` (overwritten
+per run) instead of a new timestamped file in agy's log folder.
+
 ## Automatic updates
 
 Installed release packages wait 30 seconds, then check every six hours. The updater obeys

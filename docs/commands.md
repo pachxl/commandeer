@@ -84,7 +84,7 @@ arguments and return shapes are in `src/lib/tauri.ts` and `lib.rs`.
 | Window/shortcuts  | `set_window_transparency`, `set_global_hotkey`, `set_screenshot_hotkey`, `set_command_hotkey`, `set_window_drag`, `set_per_monitor_alt_tab`, `set_alt_tab_theme`                                                                    |
 | Screenshot        | `start_screenshot`, `show_screenshot_overlay`, `reveal_screenshot_overlay`, `hide_screenshot_overlay`, `pick_frame_color`, `finish_screenshot`, `cancel_screenshot`                                                                 |
 | Permissions       | `permission_status`, `open_permission_settings`                                                                                                                                                                                     |
-| External services | `get_rates`, `codex_usage`, `claude_usage`                                                                                                                                                                                          |
+| External services | `get_rates`, `codex_usage`, `claude_usage`, `antigravity_usage`                                                                                                                                                                     |
 
 ## Keeping this document current
 

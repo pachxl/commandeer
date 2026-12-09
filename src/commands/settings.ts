@@ -269,6 +269,14 @@ function settingsStep(config: AppConfig): Step {
         actionLabel: 'Toggle',
       },
       {
+        id: 'settings:toggle-antigravity-usage',
+        label: 'Antigravity Usage Panel',
+        sublabel: appEvents.isAntigravityUsageVisible?.() ? 'On' : 'Off — reads quota from the agy CLI',
+        icon: 'chart',
+        iconColor: '#4285F4',
+        actionLabel: 'Toggle',
+      },
+      {
         id: 'settings:toggle-system-stats',
         label: 'System Stats Panel',
         sublabel: appEvents.isSystemStatsVisible?.() ? `On — CPU, RAM${IS_MAC ? '' : ', GPU'}` : 'Off',
@@ -392,6 +400,10 @@ function settingsStep(config: AppConfig): Step {
       }
       if (item.id === 'settings:toggle-codex-usage') {
         appEvents.toggleCodexUsage?.()
+        return { type: 'replace', step: settingsStep(config) }
+      }
+      if (item.id === 'settings:toggle-antigravity-usage') {
+        appEvents.toggleAntigravityUsage?.()
         return { type: 'replace', step: settingsStep(config) }
       }
       if (item.id === 'settings:toggle-system-stats') {

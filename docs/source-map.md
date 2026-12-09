@@ -71,6 +71,7 @@ changes.
 | `src/components/ClaudeUsage.tsx`           | Claude rate-limit panel/cache/polling                                   | [`features.md`](features.md), [`storage.md`](storage.md)           |
 | `src/components/ClaudeUsage.test.tsx`      | Claude credential-error persistence and empty-state regressions         | [`testing.md`](testing.md)                                         |
 | `src/components/CodexUsage.tsx`            | Codex rate-limit panel/cache/polling                                    | [`features.md`](features.md), [`storage.md`](storage.md)           |
+| `src/components/AntigravityUsage.tsx`      | Antigravity quota panel (agy CLI)                                       | [`features.md`](features.md), [`storage.md`](storage.md)           |
 | `src/components/FormView.tsx`              | Multi-field Step form renderer                                          | [`frontend.md`](frontend.md)                                       |
 | `src/components/FormView.test.tsx`         | Multiline form keyboard and submission regressions                      | [`testing.md`](testing.md)                                         |
 | `src/components/Footer.tsx`                | Keyboard hints, settings/status controls                                | [`commands.md`](commands.md)                                       |
@@ -156,6 +157,7 @@ changes.
 | `src-tauri/src/commands/permissions.rs`      | macOS permission status and System Settings links      | [`platforms.md`](platforms.md), [`testing.md`](testing.md)                               |
 | `src-tauri/src/commands/alt_tab.rs`          | Windows monitor-local Alt+Tab hooks/overlay            | [`features.md`](features.md), [`platforms.md`](platforms.md)                             |
 | `src-tauri/src/commands/updater.rs`          | Release-only signed update loop                        | [`features.md`](features.md), [`RELEASING.md`](../RELEASING.md)                          |
+| `src-tauri/src/commands/antigravity.rs`      | Antigravity quota via `agy usage --json`               | [`features.md`](features.md)                                                             |
 | `src-tauri/src/commands/codex.rs`            | Codex OAuth usage lookup                               | [`features.md`](features.md)                                                             |
 | `src-tauri/src/commands/claude.rs`           | Claude OAuth usage lookup                              | [`features.md`](features.md)                                                             |
 | `src-tauri/src/commands/desktop.rs`          | Linux desktop-entry parsing/icons                      | [`scripts.md`](scripts.md), [`platforms.md`](platforms.md)                               |
