@@ -2,10 +2,9 @@
 //
 // Extracted from Palette.tsx.
 //
-// Windows: a single setSize per height change — the window is positioned once
-// per show (Rust side, top fixed at ~20% of the monitor), so resizes only move
-// the bottom edge and typing stays smooth. A small dead-band skips sub-2px
-// churn; user resizing is prevented by resizable: false in tauri.conf.json.
+// Windows: grow immediately but let smaller results settle before moving the
+// bottom edge. Rust positions the window once per show with the top fixed at
+// ~20% of the monitor. A small dead-band skips sub-2px changes.
 // Re-asserted on focus because a size set while hidden isn't always honoured.
 //
 // Linux/Wayland (cosmic-comp): the palette is a layer-shell surface whose size
@@ -17,7 +16,17 @@
 import { useCallback, useEffect, useRef, type RefObject } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { LogicalSize } from '@tauri-apps/api/dpi'
-import { IS_LINUX, IS_MAC, envInfo, recenterPalette, resizePalette, resizePaletteWindow } from '../lib/tauri'
+import {
+  IS_LINUX,
+  IS_MAC,
+  IS_WINDOWS,
+  envInfo,
+  recenterPalette,
+  resizePalette,
+  resizePaletteWindow,
+} from '../lib/tauri'
+
+const SHRINK_DEBOUNCE_MS = 100
 
 // Base (unscaled) logical widths of the palette window. The scale factor
 // multiplies the active style's width and is applied as a CSS zoom on the
@@ -48,6 +57,7 @@ export function usePaletteWindowSize(
   baseWidthRef.current = baseWidth
   const lastHeightRef = useRef(0)
   const lastWidthRef = useRef(0)
+  const shrinkTimerRef = useRef<number | null>(null)
   const pendingSizeRef = useRef<{ width: number; height: number; recenter: boolean; animated: boolean } | null>(null)
   const applyingSizeRef = useRef(false)
 
@@ -82,29 +92,44 @@ export function usePaletteWindowSize(
     }
   }, [])
 
-  const applySize = useCallback(() => {
-    const el = sizeRef.current
-    if (!el) return
-    const h = Math.ceil(el.getBoundingClientRect().height)
-    if (!h) return
-    const w = Math.round(baseWidthRef.current * scaleRef.current)
-    const widthChanged = w !== lastWidthRef.current
-    const previousHeight = lastHeightRef.current
-    // Skip only when nothing meaningful changed (small height churn while typing
-    // is absorbed by the dead-band; a width change always goes through).
-    if (!widthChanged && Math.abs(h - lastHeightRef.current) < 2) return
-    lastHeightRef.current = h
-    // Re-center only when the width actually changes (scale), not on the height
-    // churn from typing. Guard against the first apply (no prior width yet).
-    const shouldRecenter = widthChanged && lastWidthRef.current > 0
-    lastWidthRef.current = w
-    const reducedMotion =
-      typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    const shouldAnimate =
-      animateMacHeight && IS_MAC && !reducedMotion && !widthChanged && previousHeight > 0 && h - previousHeight >= 8
-    pendingSizeRef.current = { width: w, height: h, recenter: shouldRecenter, animated: shouldAnimate }
-    void flushPendingSize()
-  }, [animateMacHeight, flushPendingSize])
+  const clearShrinkTimer = useCallback(() => {
+    if (shrinkTimerRef.current !== null) window.clearTimeout(shrinkTimerRef.current)
+    shrinkTimerRef.current = null
+  }, [])
+
+  const applySize = useCallback(
+    (shrinkDue = false) => {
+      clearShrinkTimer()
+      const el = sizeRef.current
+      if (!el) return
+      const h = Math.ceil(el.getBoundingClientRect().height)
+      if (!h) return
+      const w = Math.round(baseWidthRef.current * scaleRef.current)
+      const widthChanged = w !== lastWidthRef.current
+      const previousHeight = lastHeightRef.current
+      // Skip only when nothing meaningful changed (small height churn while typing
+      // is absorbed by the dead-band; a width change always goes through).
+      if (!widthChanged && Math.abs(h - previousHeight) < 2) return
+      if (shrinkDue && h >= previousHeight) return
+      if (IS_WINDOWS && !shrinkDue && !widthChanged && h < previousHeight) {
+        // Keep comparing against the applied height until the timer remeasures.
+        shrinkTimerRef.current = window.setTimeout(() => applySize(true), SHRINK_DEBOUNCE_MS)
+        return
+      }
+      lastHeightRef.current = h
+      // Re-center only when the width actually changes (scale), not on the height
+      // churn from typing. Guard against the first apply (no prior width yet).
+      const shouldRecenter = widthChanged && lastWidthRef.current > 0
+      lastWidthRef.current = w
+      const reducedMotion =
+        typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      const shouldAnimate =
+        animateMacHeight && IS_MAC && !reducedMotion && !widthChanged && previousHeight > 0 && h - previousHeight >= 8
+      pendingSizeRef.current = { width: w, height: h, recenter: shouldRecenter, animated: shouldAnimate }
+      void flushPendingSize()
+    },
+    [animateMacHeight, clearShrinkTimer, flushPendingSize],
+  )
 
   // Re-apply the window size whenever the scale changes, even if the measured
   // height happens to land within the dead-band (width still needs updating).
@@ -128,10 +153,11 @@ export function usePaletteWindowSize(
       }
     })
     return () => {
+      clearShrinkTimer()
       observer.disconnect()
       void unlistenPromise.then(unlisten => unlisten())
     }
-  }, [applySize])
+  }, [applySize, clearShrinkTimer])
 
   return { sizeRef, containerRef }
 }

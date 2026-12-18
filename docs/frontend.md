@@ -107,7 +107,10 @@ The macOS glass sits inside a matching rounded native clip, so WebGL can repaint
 the growing surface without a transient full-panel dark overlay or a rectangular
 glass host appearing at the corners. Reduced Motion takes the direct resize
 path. Wayland sends final geometry through `resize_palette`; Windows and X11 use Tauri window
-size, recentering only for width changes. In parallel, `set_palette_surface`
+size, recentering only for width changes. Windows waits 100 ms before shrinking
+at a fixed width, then remeasures and skips changes under 2 px. Growth, focus
+reassertion and scale changes apply immediately and cancel pending shrinks.
+In parallel, `set_palette_surface`
 sends the applied style, compact/expanded state, and scale; the backend remembers
 it and refreshes native clipping after every host resize. Preserve both sequences
 so a slower earlier resize cannot overwrite the final panel size.

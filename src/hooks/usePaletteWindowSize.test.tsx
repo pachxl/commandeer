@@ -5,6 +5,7 @@ import { usePaletteWindowSize } from './usePaletteWindowSize'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
+  windows: false,
   setSize: vi.fn(),
   onFocusChanged: vi.fn(),
   envInfo: vi.fn(),
@@ -29,11 +30,17 @@ vi.mock('@tauri-apps/api/dpi', () => ({
   },
 }))
 
-// Keeping IS_LINUX true lets each test select Wayland or the ordinary
-// setSize path through the mocked runtime environment.
+// Outside Windows tests, envInfo selects Wayland and animate selects macOS.
 vi.mock('../lib/tauri', () => ({
-  IS_LINUX: true,
-  IS_MAC: true,
+  get IS_WINDOWS() {
+    return mocks.windows
+  },
+  get IS_LINUX() {
+    return !mocks.windows
+  },
+  get IS_MAC() {
+    return !mocks.windows
+  },
   envInfo: mocks.envInfo,
   resizePalette: mocks.resizePalette,
   resizePaletteWindow: mocks.resizePaletteWindow,
@@ -106,8 +113,84 @@ describe('usePaletteWindowSize', () => {
 
   afterEach(() => {
     cleanup()
+    mocks.windows = false
+    vi.useRealTimers()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
+  })
+
+  describe('Windows height changes', () => {
+    beforeEach(() => {
+      mocks.windows = true
+      measuredHeight = 400
+      vi.useFakeTimers()
+    })
+
+    function resize(height: number) {
+      measuredHeight = height
+      resizeObservers[0].trigger()
+    }
+
+    const heights = () => mocks.setSize.mock.calls.map(([size]) => size.height)
+
+    it('waits 100 ms from the last shrink and remeasures before applying', async () => {
+      render(<Harness />)
+      resize(320)
+      await vi.advanceTimersByTimeAsync(50)
+      resize(240)
+      await vi.advanceTimersByTimeAsync(99)
+      expect(heights()).toEqual([400])
+      measuredHeight = 250
+      await vi.advanceTimersByTimeAsync(1)
+      expect(heights()).toEqual([400, 250])
+    })
+
+    it.each([399, 400, 450])('cancels a shrink on recovery to %i and grows immediately', async height => {
+      render(<Harness />)
+      resize(250)
+      await vi.advanceTimersByTimeAsync(50)
+      resize(height)
+      const expected = height > 400 ? [400, height] : [400]
+      expect(heights()).toEqual(expected)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(heights()).toEqual(expected)
+    })
+
+    it('applies scale changes immediately even while shrinking', async () => {
+      const { rerender } = render(<Harness />)
+      resize(250)
+      await vi.advanceTimersByTimeAsync(50)
+      rerender(<Harness scale={0.8} />)
+      expect(mocks.setSize).toHaveBeenLastCalledWith({ width: 616, height: 250 })
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('cancels the pending shrink on unmount', () => {
+      const { unmount } = render(<Harness />)
+      resize(250)
+      expect(vi.getTimerCount()).toBe(1)
+      unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('reasserts the current height immediately on focus', async () => {
+      render(<Harness />)
+      resize(250)
+      await vi.advanceTimersByTimeAsync(50)
+      mocks.onFocusChanged.mock.calls[0][0]({ payload: true })
+      expect(heights()).toEqual([400, 250])
+      expect(vi.getTimerCount()).toBe(0)
+    })
+  })
+
+  it('keeps non-Windows shrinking immediate', async () => {
+    vi.useFakeTimers()
+    render(<Harness />)
+    measuredHeight = 40
+    resizeObservers[0].trigger()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mocks.setSize).toHaveBeenLastCalledWith({ width: 770, height: 40 })
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('serializes compact-to-expanded native sizes and coalesces queued geometry', async () => {
