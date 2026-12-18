@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import type { PaletteItem } from '../types'
-import { getHighlightPositions } from '../lib/fuzzy'
+import HighlightedLabel from './HighlightedLabel'
 import { scrollToReveal } from '../lib/scroll'
 import { getIconSvg, hasIcon } from './Icon'
 import SelectionLens from './SelectionLens'
@@ -13,20 +13,6 @@ interface ResultsGridProps {
   active?: boolean
   onSelect: (item: PaletteItem) => void
   onHover: (index: number) => void
-}
-
-// Split `text` into alternating plain/matched segments for highlight rendering
-function highlightSegments(text: string, positions: number[]): { text: string; matched: boolean }[] {
-  if (positions.length === 0) return [{ text, matched: false }]
-  const matched = new Set(positions)
-  const segments: { text: string; matched: boolean }[] = []
-  for (let i = 0; i < text.length; i++) {
-    const isMatch = matched.has(i)
-    const last = segments[segments.length - 1]
-    if (last && last.matched === isMatch) last.text += text[i]
-    else segments.push({ text: text[i], matched: isMatch })
-  }
-  return segments
 }
 
 export default function ResultsGrid({
@@ -93,12 +79,6 @@ export default function ResultsGrid({
     >
       {items.map((item, i) => {
         const selected = i === selectedIndex
-        const labelPositions = query ? getHighlightPositions(query, item.label) : []
-        const labelSegments =
-          labelPositions.length > 0
-            ? highlightSegments(item.label, labelPositions)
-            : [{ text: item.label, matched: false }]
-
         const isDataUrl = item.icon.startsWith('data:')
         const isNamedIcon = hasIcon(item.icon)
         const hasIconValue = item.icon.length > 0
@@ -172,18 +152,7 @@ export default function ResultsGrid({
                 wordBreak: 'break-word',
               }}
             >
-              {labelSegments.map((seg, j) =>
-                seg.matched ? (
-                  <span
-                    key={j}
-                    style={{ fontWeight: 600, color: selected ? 'var(--grid-cell-selected-fg)' : 'var(--accent)' }}
-                  >
-                    {seg.text}
-                  </span>
-                ) : (
-                  <span key={j}>{seg.text}</span>
-                ),
-              )}
+              <HighlightedLabel text={item.label} query={query} selected={selected} />
             </span>
             {item.sublabel && (
               <span

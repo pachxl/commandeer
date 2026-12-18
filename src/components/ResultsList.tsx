@@ -7,12 +7,20 @@ import SelectionLens from './SelectionLens'
 interface ResultsListProps {
   items: PaletteItem[]
   selectedIndex: number
+  query?: string
   active?: boolean
   onSelect: (item: PaletteItem) => void
   onHover: (index: number) => void
 }
 
-export default function ResultsList({ items, selectedIndex, active = true, onSelect, onHover }: ResultsListProps) {
+export default function ResultsList({
+  items,
+  selectedIndex,
+  query,
+  active = true,
+  onSelect,
+  onHover,
+}: ResultsListProps) {
   const listRef = useRef<HTMLDivElement>(null)
   const selectedRef = useRef<HTMLDivElement>(null)
   const lastMousePos = useRef<{ x: number; y: number } | null>(null)
@@ -69,6 +77,7 @@ export default function ResultsList({ items, selectedIndex, active = true, onSel
         <ResultRow
           key={item.id}
           item={item}
+          query={query}
           index={i}
           selected={i === selectedIndex}
           ref={i === selectedIndex ? selectedRef : null}

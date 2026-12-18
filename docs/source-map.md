@@ -76,6 +76,7 @@ changes.
 | `src/components/FormView.test.tsx`         | Multiline form keyboard and submission regressions                      | [`testing.md`](testing.md)                                         |
 | `src/components/Footer.tsx`                | Keyboard hints, settings/status controls                                | [`commands.md`](commands.md)                                       |
 | `src/components/Footer.test.tsx`           | Bundled navigation-logo and invalid-icon regressions                    | [`testing.md`](testing.md)                                         |
+| `src/components/HighlightedLabel.tsx`      | Shared list and grid match highlighting                                 | [`frontend.md`](frontend.md)                                       |
 | `src/components/HudOverlay.tsx`            | Optional system/usage heads-up display                                  | [`storage.md`](storage.md)                                         |
 | `src/components/Icon.tsx`                  | Built-in, data URL, and lazy native icon rendering                      | [`features.md`](features.md)                                       |
 | `src/components/ResultRow.tsx`             | Row rendering, badges, highlight and details affordances                | [`frontend.md`](frontend.md)                                       |

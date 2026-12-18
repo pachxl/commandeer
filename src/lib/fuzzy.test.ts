@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { fuzzyFilter, fuzzyScoreFieldsBatch } from './fuzzy'
+import { fuzzyFilter, fuzzyScoreFieldsBatch, getHighlightPositions, highlightSegments } from './fuzzy'
 
 interface Item {
   title: string
@@ -29,8 +29,36 @@ describe('weighted fuzzy matching', () => {
     const aliasMatch = { title: 'System information', alias: 'Calculator' }
     const scores = fuzzyScoreFieldsBatch([titleMatch, aliasMatch], 'c', fields)
 
-    expect(scores.get(titleMatch)).toBe(100)
-    expect(scores.get(aliasMatch)).toBe(200)
+    expect(scores.get(titleMatch)).toBe(160)
+    expect(scores.get(aliasMatch)).toBe(320)
     expect(fuzzyFilter([titleMatch, aliasMatch], 'c', fields)).toEqual([aliasMatch, titleMatch])
+  })
+
+  it('ranks prefixes, word starts, then earlier mid-word hits in both search paths', () => {
+    const items = ['Music', 'Discord', 'Visual Studio Code', 'Chrome'].map(title => ({ title }))
+    const expected = [...items].reverse()
+    expect(fuzzyFilter(items, 'c', fields)).toEqual(expected)
+    expect(fuzzyFilter(items, 'C', item => item.title)).toEqual(expected)
+  })
+
+  it.each([' ', '-', '_', '/', '\\', '.', ''])('finds a later word start after "%s" and applies its weight', sep => {
+    const item = { title: 'Chrome', alias: 'Arc' + sep + 'Code' }
+    expect(fuzzyScoreFieldsBatch([item], 'c', fields).get(item)).toBe(260)
+  })
+})
+
+describe('label highlights', () => {
+  it('prefers literal matches and groups adjacent letters', () => {
+    expect(highlightSegments('Cat coat CAT', getHighlightPositions(' cat ', 'Cat coat CAT'))).toEqual([
+      { text: 'Cat', matched: true },
+      { text: ' coat ', matched: false },
+      { text: 'CAT', matched: true },
+    ])
+  })
+
+  it('falls back to fuzzy positions only for a matching query', () => {
+    expect(getHighlightPositions(' vsc ', 'Visual Studio Code')).toEqual([0, 7, 14])
+    expect(getHighlightPositions('   ', 'Visual Studio Code')).toEqual([])
+    expect(getHighlightPositions('xyz', 'Visual Studio Code')).toEqual([])
   })
 })

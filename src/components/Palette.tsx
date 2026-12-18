@@ -343,6 +343,8 @@ export default function Palette({
     timeMode,
     timeQuery,
   } = at
+  // Only file modes match labels against the text after an @ prefix.
+  const highlightQuery = atRaw === null ? state.query.trim() : folderQuery || findQuery
 
   // "@search" → file search in the active Explorer folder. The file list is
   // fetched once per palette show (walked in parallel on the Rust side) and
@@ -1334,7 +1336,7 @@ export default function Palette({
                     <ResultsGrid
                       items={displayItems}
                       selectedIndex={clampedIndex}
-                      query={state.query}
+                      query={highlightQuery}
                       columns={currentStep?.gridColumns}
                       onSelect={handleSelect}
                       onHover={i => dispatch({ type: 'SET_SELECTION', index: i })}
@@ -1344,6 +1346,7 @@ export default function Palette({
                     <ResultsList
                       items={displayItems}
                       selectedIndex={clampedIndex}
+                      query={highlightQuery}
                       onSelect={handleSelect}
                       onHover={i => dispatch({ type: 'SET_SELECTION', index: i })}
                       active={!actionPanelOpen}

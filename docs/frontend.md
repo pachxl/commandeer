@@ -51,6 +51,12 @@ rendering.
 Loading, empty, and error states share `PaletteStatePanel.tsx`, keeping feedback
 visually consistent across root search and loaded steps.
 
+For one character, `lib/fuzzy.ts` scores prefixes above word starts (including
+camelCase), then favors earlier mid-word matches. Field weights and root
+ranking bonuses still apply. `HighlightedLabel.tsx` marks literal matches in
+rendered list and grid labels, falling back to fuzzy positions for longer
+queries. Only `@find` and `@search` use the text after an `@` prefix for highlighting.
+
 ## Onix Black Water presentation
 
 Onix is a distinct Black Water interaction system, not a larger variation of

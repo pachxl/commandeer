@@ -2,6 +2,7 @@ import { forwardRef, useEffect, useState } from 'react'
 import type { PaletteItem } from '../types'
 import { pathIcon } from '../lib/tauri'
 import { getIconSvg, hasIcon } from './Icon'
+import HighlightedLabel from './HighlightedLabel'
 
 interface ResultRowProps {
   item: PaletteItem
@@ -9,6 +10,7 @@ interface ResultRowProps {
    *  movement-guarded hover handler (see ResultsList). */
   index: number
   selected: boolean
+  query?: string
   onSelect: () => void
 }
 
@@ -58,7 +60,7 @@ function scheduleIconLoad(callback: () => void): () => void {
   return () => window.clearTimeout(id)
 }
 
-const ResultRow = forwardRef<HTMLDivElement, ResultRowProps>(({ item, index, selected, onSelect }, ref) => {
+const ResultRow = forwardRef<HTMLDivElement, ResultRowProps>(({ item, index, selected, query, onSelect }, ref) => {
   const wantsShellIcon = !!item.iconPath && !item.icon.startsWith('data:')
   const [shellIcon, setShellIcon] = useState<string | null>(() =>
     wantsShellIcon ? (resolvedIconCache.get(shellIconKey(item)) ?? null) : null,
@@ -191,7 +193,7 @@ const ResultRow = forwardRef<HTMLDivElement, ResultRowProps>(({ item, index, sel
             lineHeight: '1.3',
           }}
         >
-          {item.label}
+          <HighlightedLabel text={item.label} query={query} selected={selected} />
         </span>
         {item.sublabel && (
           <span

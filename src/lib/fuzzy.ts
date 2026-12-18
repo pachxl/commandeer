@@ -27,6 +27,19 @@ export interface FuzzyField<T> {
   weight: number
 }
 
+function scoreSingleChar(text: string, q: string): number {
+  const lower = text.toLowerCase()
+  const first = lower.indexOf(q)
+  if (first < 0) return 0
+  if (first === 0) return 160
+  // A later word start beats the first mid-word hit (e.g. "Arc Code").
+  for (let i = first; i >= 0; i = lower.indexOf(q, i + 1)) {
+    const prev = text[i - 1]
+    if (' -_/\\.'.includes(prev) || (prev >= 'a' && prev <= 'z' && text[i] >= 'A' && text[i] <= 'Z')) return 130
+  }
+  return 90 - Math.min(first, 20)
+}
+
 // Score a whole list against a set of weighted fields in one pass, returning a
 // map of item → best weighted field score. Builds a single Fzf index per field
 // across all items (not one per item), so ranking N items over F fields costs F
@@ -42,17 +55,14 @@ export function fuzzyScoreFieldsBatch<T>(items: T[], query: string, fields: Fuzz
     return best
   }
 
-  // Fast path for single-character queries: use simple includes check instead of Fzf
-  // This is much faster for very short queries where fuzzy matching adds little value
+  // Avoid building an Fzf index for a single keystroke.
   if (query.length === 1) {
     const q = query.toLowerCase()
     for (const item of items) {
       let maxScore = 0
       for (const field of fields) {
         const text = field.text(item)
-        if (text && text.toLowerCase().includes(q)) {
-          maxScore = Math.max(maxScore, field.weight * 100)
-        }
+        if (text) maxScore = Math.max(maxScore, field.weight * scoreSingleChar(text, q))
       }
       if (maxScore > 0) best.set(item, maxScore)
     }
@@ -108,6 +118,7 @@ export function fuzzyFilterScored<T>(
   if (Array.isArray(getTextOrFields)) {
     return fuzzyFilterFields(items, query, getTextOrFields)
   }
+  if (query.length === 1) return fuzzyFilterFields(items, query, [{ text: getTextOrFields, weight: 1 }])
   return fuzzyFilterScoredSingle(items, query, getTextOrFields)
 }
 
@@ -125,12 +136,10 @@ export function fuzzyFilter<T>(
   return scored.sort((a, b) => b.score - a.score).map(r => r.item)
 }
 
-// Lightweight substring-based position finder for highlighting only.
-// Much faster than Fzf for this use case since we only need character positions,
-// not fuzzy scoring. Used by ResultsGrid for highlight rendering.
+// Prefer literal matches. Only run Fzf for rendered labels without one.
 export function getHighlightPositions(query: string, text: string): number[] {
-  if (!query) return []
-  const q = query.toLowerCase()
+  const q = query.trim().toLowerCase()
+  if (!q) return []
   const t = text.toLowerCase()
   const positions: number[] = []
   let idx = -1
@@ -141,5 +150,19 @@ export function getHighlightPositions(query: string, text: string): number[] {
       positions.push(idx + i)
     }
   }
-  return positions
+  return positions.length || q.length === 1 ? positions : (fuzzyMatch(q, text)?.positions ?? [])
+}
+
+// Split `text` into alternating plain/matched segments for highlight rendering
+export function highlightSegments(text: string, positions: number[]): { text: string; matched: boolean }[] {
+  if (positions.length === 0) return [{ text, matched: false }]
+  const matched = new Set(positions)
+  const segments: { text: string; matched: boolean }[] = []
+  for (let i = 0; i < text.length; i++) {
+    const isMatch = matched.has(i)
+    const last = segments[segments.length - 1]
+    if (last && last.matched === isMatch) last.text += text[i]
+    else segments.push({ text: text[i], matched: isMatch })
+  }
+  return segments
 }
