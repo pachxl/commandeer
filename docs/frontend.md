@@ -89,6 +89,13 @@ The lens reads the selected element's local offsets, so async item replacement,
 scrolling, and palette scale do not create a second selection target. Keep the
 existing selection clamping and movement-guarded pointer rules when changing it.
 
+`ResultsList.tsx` windows lists over 24 items once it can measure a row.
+It includes six extra rows on either side and keeps the selected row mounted
+even outside that range. Rows and spacers stay direct children of the scroll
+surface so the lens and keyboard scrolling share zoom-independent offsets.
+Iconless rows reserve the same height as rows with icons. Style changes
+remeasure the row height including vertical margins.
+
 `usePaletteWindowSize.ts` serializes native resizes and coalesces pending
 `ResizeObserver` phases to the newest geometry. On macOS, an Onix expansion uses
 `resize_palette_window` to animate the borderless AppKit frame downward from a

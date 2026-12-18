@@ -43,7 +43,8 @@ destructive confirmations, configured-path parsing and Settings persistence,
 multiline forms, Windows Volume Mixer rendering/navigation, Onix compact-session
 transitions, serialized native sizing, 2× optical render metrics and pointer-ray
 geometry, optical fallback/accessibility policy, bundled footer-logo fallback,
-semantic resource-stat colours, and selection-lens geometry.
+semantic resource-stat colours, list windowing, match highlights, and
+selection-lens geometry.
 Put pure ranking, parsing, reducer, geometry, and serialization tests beside the
 implementation. Mock Tauri calls at the wrapper boundary rather than importing
 native modules into jsdom tests. jsdom cannot validate shader output or native

@@ -329,7 +329,7 @@ export default function Palette({
   const cacheKey = currentStep?.id ?? '__root__'
 
   // Root @-mode parsing (@find/@search/@web/@calc/@time) — see paletteModes.
-  const at = parseAtQuery(state.query, !!currentStep)
+  const at = useMemo(() => parseAtQuery(state.query, !!currentStep), [state.query, currentStep])
   const {
     atRaw,
     folderMode,
@@ -1164,6 +1164,7 @@ export default function Palette({
     [currentStep],
   )
   handleSelectRef.current = handleSelect
+  const handleHover = useCallback((index: number) => dispatch({ type: 'SET_SELECTION', index }), [])
 
   // Focus input whenever visible (the container on slider steps, so
   // Escape/Backspace keep working without a text input). Form steps own
@@ -1339,7 +1340,7 @@ export default function Palette({
                       query={highlightQuery}
                       columns={currentStep?.gridColumns}
                       onSelect={handleSelect}
-                      onHover={i => dispatch({ type: 'SET_SELECTION', index: i })}
+                      onHover={handleHover}
                       active={!actionPanelOpen}
                     />
                   ) : (
@@ -1348,7 +1349,7 @@ export default function Palette({
                       selectedIndex={clampedIndex}
                       query={highlightQuery}
                       onSelect={handleSelect}
-                      onHover={i => dispatch({ type: 'SET_SELECTION', index: i })}
+                      onHover={handleHover}
                       active={!actionPanelOpen}
                     />
                   )}

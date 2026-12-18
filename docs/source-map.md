@@ -82,6 +82,7 @@ changes.
 | `src/components/ResultRow.tsx`             | Row rendering, badges, highlight and details affordances                | [`frontend.md`](frontend.md)                                       |
 | `src/components/ResultsGrid.tsx`           | Grid rendering and fast highlight matching                              | [`frontend.md`](frontend.md)                                       |
 | `src/components/ResultsList.tsx`           | List rendering and selection                                            | [`frontend.md`](frontend.md)                                       |
+| `src/components/ResultsList.test.tsx`      | List windowing, highlighting and selection regressions                  | [`testing.md`](testing.md)                                         |
 | `src/components/SelectionLens.tsx`         | Single moving selection geometry for list/grid/action surfaces          | [`frontend.md`](frontend.md)                                       |
 | `src/components/SelectionLens.test.tsx`    | Selection geometry, resize, and inactive-surface regressions            | [`testing.md`](testing.md)                                         |
 | `src/components/SearchInput.tsx`           | Query field and live preview                                            | [`frontend.md`](frontend.md)                                       |

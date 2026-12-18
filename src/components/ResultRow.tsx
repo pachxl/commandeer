@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useState } from 'react'
+import { forwardRef, memo, useEffect, useState } from 'react'
 import type { PaletteItem } from '../types'
 import { pathIcon } from '../lib/tauri'
 import { getIconSvg, hasIcon } from './Icon'
@@ -11,7 +11,7 @@ interface ResultRowProps {
   index: number
   selected: boolean
   query?: string
-  onSelect: () => void
+  onSelect: (item: PaletteItem) => void
 }
 
 // Shell icons resolve per extension (folders share one entry), so a shared
@@ -110,10 +110,13 @@ const ResultRow = forwardRef<HTMLDivElement, ResultRowProps>(({ item, index, sel
       data-list-index={index}
       data-selected={selected || undefined}
       data-selection-item="list"
-      onClick={onSelect}
+      onClick={() => onSelect(item)}
       style={{
         display: 'flex',
         alignItems: 'center',
+        // Iconless rows must occupy the same space as rows with an icon.
+        boxSizing: 'content-box',
+        height: 'var(--icon-size)',
         gap: 'var(--row-gap)',
         padding: 'var(--row-padding)',
         borderRadius: 'var(--row-radius)',
@@ -271,4 +274,4 @@ const ResultRow = forwardRef<HTMLDivElement, ResultRowProps>(({ item, index, sel
 })
 
 ResultRow.displayName = 'ResultRow'
-export default ResultRow
+export default memo(ResultRow)
