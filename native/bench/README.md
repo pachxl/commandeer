@@ -13,7 +13,7 @@ instance running, both builds use `Ctrl+Space`):
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File native/bench/windows-parity.ps1 `
   -Reference "$env:TEMP\commandeer-gpui-reference-91a4244\source\src-tauri\target\release\commandeer.exe" `
-  -Native native\target\release\commandeer.exe `
+  -Native native\target\release\commandeer-gpui.exe `
   -OutputDirectory "$env:TEMP\commandeer-parity-run"
 ```
 

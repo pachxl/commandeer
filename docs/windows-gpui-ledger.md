@@ -114,9 +114,19 @@ single checkout, such as the default `native/target`.
 
 ## Release version
 
-The updater compares `CARGO_PKG_VERSION` with the published release. A packaged
-build must carry a version newer than the last Tauri release, or it will install
-that release over itself. Check this before enabling the updater in a package.
+The updater, `profile::APP_VERSION` and the executable's version resource all use
+`COMMANDEER_RELEASE_VERSION`, falling back to the crate version for local builds.
+`build.ps1` sets it and rejects an executable whose `ProductVersion` differs. A
+release must be newer than the last Tauri release, or the updater will install
+that release over it.
+
+## Installer evidence
+
+On 2026-12-19 `build.ps1 -BuildNative` built the `production-profile` executable
+and preflight helper and compiled a 5.8 MB installer with NSIS 3.13. The result
+was not executed. Legacy upgrades close the old app before the preflight, since
+the running app locks the preference store, and start it again if setup fails.
+Install, upgrade, rollback and uninstall still need a disposable Windows profile.
 
 ## Command inventory
 
