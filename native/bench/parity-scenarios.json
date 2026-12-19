@@ -1,0 +1,801 @@
+{
+  "version": 1,
+  "description": "Synthetic reference/GPUI visual and behavioural parity scenarios. Masks are palette-local pixel rectangles; adjust caret x coordinates for a different font/DPI if needed.",
+  "defaultMasks": [
+    {
+      "x": 40,
+      "y": 12,
+      "width": 1,
+      "height": 20,
+      "reason": "caret"
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "empty-root",
+      "description": "Clean root browse with the synthetic profile loaded.",
+      "steps": [
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 6000 },
+        {
+          "action": "capture",
+          "name": "empty-root",
+          "masks": [{ "x": 40, "y": 12, "width": 1, "height": 20, "reason": "caret" }]
+        },
+        {
+          "action": "expect",
+          "accessibleText": ["Settings"],
+          "fieldValue": ""
+        }
+      ]
+    },
+    {
+      "name": "typed-query-ranked",
+      "description": "Typed root query with ranked rows from the synthetic profile.",
+      "steps": [
+        { "action": "replace", "text": "synthetic" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 6000 },
+        {
+          "action": "capture",
+          "name": "typed-ranked",
+          "masks": [{ "x": 108, "y": 12, "width": 1, "height": 20, "reason": "caret" }]
+        },
+        {
+          "action": "expect",
+          "accessibleText": ["Search Synthetic"],
+          "fieldValue": "synthetic"
+        }
+      ]
+    },
+    {
+      "name": "no-match-web-row",
+      "description": "A query that matches nothing shows the actionable web-search fallback row.",
+      "steps": [
+        { "action": "replace", "text": "qqzzxxno-such-command" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 6000 },
+        {
+          "action": "capture",
+          "name": "no-match-web-row",
+          "masks": [{ "x": 200, "y": 12, "width": 1, "height": 20, "reason": "caret" }]
+        },
+        {
+          "action": "expect",
+          "accessibleText": ["Search the web for"],
+          "fieldValue": "qqzzxxno-such-command"
+        }
+      ]
+    },
+    {
+      "name": "virtual-folder",
+      "description": "Script subdirectory is a virtual folder; ArrowRight opens it without typing.",
+      "steps": [
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "key", "chord": "ArrowRight" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "capture", "name": "virtual-folder" },
+        {
+          "action": "expect",
+          "accessibleText": ["Demo Greeting"]
+        }
+      ]
+    },
+    {
+      "name": "action-panel-submenu",
+      "description": "Ctrl+K action panel on a @find file row and its Copy... submenu.",
+      "steps": [
+        { "action": "replace", "text": "@find synthetic-alpha" },
+        { "action": "wait", "ms": 1200 },
+        { "action": "waitStable", "quietMs": 400, "timeoutMs": 12000 },
+        {
+          "action": "capture",
+          "name": "find-selected",
+          "masks": [{ "x": 192, "y": 12, "width": 1, "height": 20, "reason": "caret" }]
+        },
+        { "action": "key", "chord": "Ctrl+K" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "capture", "name": "action-panel" },
+        {
+          "action": "expect",
+          "accessibleText": ["Open file", "Reveal in File Explorer", "Copy…"]
+        },
+        { "action": "key", "chord": "C" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "capture", "name": "action-submenu" },
+        {
+          "action": "expect",
+          "accessibleText": ["Copy Full Path", "Copy File Name", "Copy Containing Folder"]
+        },
+        { "action": "key", "chord": "Escape" },
+        { "action": "wait", "ms": 150 },
+        { "action": "key", "chord": "Escape" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "capture", "name": "action-closed" }
+      ]
+    },
+    {
+      "name": "alias-step",
+      "description": "Open the Set/Change Alias input step from the Settings action panel without committing.",
+      "steps": [
+        { "action": "replace", "text": "settings" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "capture", "name": "settings-search" },
+        { "action": "key", "chord": "Ctrl+K" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "capture", "name": "settings-action-panel" },
+        {
+          "action": "expect",
+          "accessibleText": ["Change Alias (synprefs)"],
+          "notAccessibleText": ["Set Alias…"]
+        },
+        { "action": "key", "chord": "3" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "capture", "name": "alias-step-open" },
+        {
+          "action": "expect",
+          "accessibleText": ["Alias: Settings"]
+        },
+        { "action": "text", "text": "new-alias" },
+        { "action": "waitStable", "quietMs": 200, "timeoutMs": 3000 },
+        { "action": "capture", "name": "alias-step-typed" },
+        {
+          "action": "expect",
+          "fieldValue": "new-alias"
+        },
+        { "action": "key", "chord": "Escape" },
+        { "action": "waitStable", "quietMs": 200, "timeoutMs": 3000 }
+      ]
+    },
+    {
+      "name": "alias-search",
+      "description": "Saved override alias resolves to the Settings command.",
+      "steps": [
+        { "action": "replace", "text": "synprefs" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        {
+          "action": "capture",
+          "name": "alias-search",
+          "masks": [{ "x": 100, "y": 12, "width": 1, "height": 20, "reason": "caret" }]
+        },
+        {
+          "action": "expect",
+          "accessibleText": ["Settings"],
+          "fieldValue": "synprefs"
+        }
+      ]
+    },
+    {
+      "name": "settings-root",
+      "description": "Settings entry step with the synthetic profile.",
+      "steps": [
+        { "action": "replace", "text": "settings" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Enter", "guardText": "Settings" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 6000 },
+        { "action": "capture", "name": "settings-root" },
+        {
+          "action": "expect",
+          "accessibleText": ["Choose Theme…", "Window Transparency", "Toggle Hotkey"]
+        }
+      ]
+    },
+    {
+      "name": "theme-preview",
+      "description": "Theme chooser live highlight preview (Light) and Escape revert to Tokyo Night.",
+      "steps": [
+        { "action": "replace", "text": "settings" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Enter", "guardText": "Settings" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "text", "text": "choose theme" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "capture", "name": "settings-filtered-theme" },
+        { "action": "key", "chord": "Enter", "guardText": "Choose Theme…" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 6000 },
+        { "action": "capture", "name": "theme-chooser-initial" },
+        {
+          "action": "expect",
+          "accessibleText": ["Tokyo Night", "Light"]
+        },
+        { "action": "key", "chord": "ArrowDown" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 4000 },
+        { "action": "capture", "name": "theme-preview-light" },
+        {
+          "action": "expect",
+          "accessibleText": ["Light"]
+        },
+        { "action": "key", "chord": "Escape" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        { "action": "capture", "name": "theme-reverted" }
+      ]
+    },
+    {
+      "name": "theme-light-root",
+      "description": "Commit the built-in Light theme, capture root, then restore Tokyo Night.",
+      "steps": [
+        { "action": "replace", "text": "settings" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Enter", "guardText": "Settings" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "text", "text": "choose theme" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "key", "chord": "Enter", "guardText": "Choose Theme…" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "key", "chord": "ArrowDown" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "key", "chord": "Enter", "guardText": "Light" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Escape" },
+        { "action": "wait", "ms": 150 },
+        { "action": "key", "chord": "Escape" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "replace", "text": "" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        { "action": "capture", "name": "light-root" },
+        {
+          "action": "expect",
+          "accessibleText": ["Settings"]
+        },
+        { "action": "replace", "text": "settings" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Enter", "guardText": "Settings" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "text", "text": "choose theme" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "key", "chord": "Enter", "guardText": "Choose Theme…" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Enter", "guardText": "Tokyo Night" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Escape" },
+        { "action": "wait", "ms": 150 },
+        { "action": "key", "chord": "Escape" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "replace", "text": "" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 }
+      ]
+    },
+    {
+      "name": "theme-dark-root",
+      "description": "Built-in dark Tokyo Night root capture.",
+      "steps": [
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        {
+          "action": "capture",
+          "name": "dark-root",
+          "masks": [{ "x": 40, "y": 12, "width": 1, "height": 20, "reason": "caret" }]
+        },
+        {
+          "action": "expect",
+          "accessibleText": ["Settings"]
+        }
+      ]
+    },
+    {
+      "name": "transparency-slider",
+      "description": "Window Transparency slider: 0% -> 50% -> restored to 0% without leaving the palette.",
+      "steps": [
+        { "action": "replace", "text": "settings" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Enter", "guardText": "Settings" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "text", "text": "transparency" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "key", "chord": "Enter", "guardText": "Window Transparency" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        { "action": "capture", "name": "transparency-0" },
+        {
+          "action": "expect",
+          "accessibleText": ["Window Transparency", "0%"]
+        },
+        { "action": "key", "chord": "ArrowRight", "count": 50 },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        { "action": "capture", "name": "transparency-50" },
+        {
+          "action": "expect",
+          "accessibleText": ["50%"]
+        },
+        { "action": "key", "chord": "ArrowLeft", "count": 50 },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        { "action": "capture", "name": "transparency-restored" },
+        {
+          "action": "expect",
+          "accessibleText": ["0%"]
+        }
+      ]
+    },
+    {
+      "name": "scale-1.0",
+      "description": "Default 1.0x scale root and Scale slider at 50%.",
+      "steps": [
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        {
+          "action": "capture",
+          "name": "scale-1.0-root",
+          "masks": [{ "x": 40, "y": 12, "width": 1, "height": 20, "reason": "caret" }]
+        },
+        { "action": "replace", "text": "settings" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Enter", "guardText": "Settings" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "text", "text": "scale" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "key", "chord": "Enter", "guardText": "Scale" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        { "action": "capture", "name": "scale-1.0-slider" },
+        {
+          "action": "expect",
+          "accessibleText": ["Scale", "50%"]
+        }
+      ]
+    },
+    {
+      "name": "scale-1.5",
+      "description": "Scale slider to 100% (1.5x), capture slider and root, then restore 50% (1.0x).",
+      "steps": [
+        { "action": "replace", "text": "settings" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Enter", "guardText": "Settings" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "text", "text": "scale" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "key", "chord": "Enter", "guardText": "Scale" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "key", "chord": "ArrowRight", "count": 50 },
+        { "action": "waitStable", "quietMs": 450, "timeoutMs": 6000 },
+        { "action": "capture", "name": "scale-1.5-slider" },
+        {
+          "action": "expect",
+          "accessibleText": ["100%"]
+        },
+        { "action": "key", "chord": "Enter" },
+        { "action": "wait", "ms": 200 },
+        { "action": "key", "chord": "Escape" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "replace", "text": "" },
+        { "action": "waitStable", "quietMs": 400, "timeoutMs": 6000 },
+        { "action": "capture", "name": "scale-1.5-root" },
+        {
+          "action": "expect",
+          "accessibleText": ["Settings"]
+        },
+        { "action": "replace", "text": "settings" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Enter", "guardText": "Settings" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "text", "text": "scale" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "key", "chord": "Enter", "guardText": "Scale" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "key", "chord": "ArrowLeft", "count": 50 },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        { "action": "capture", "name": "scale-restored" },
+        {
+          "action": "expect",
+          "accessibleText": ["50%"]
+        }
+      ]
+    },
+    {
+      "name": "scale-0.5",
+      "description": "Scale slider to 0% (0.5x), capture slider and root, then restore 50% (1.0x).",
+      "steps": [
+        { "action": "replace", "text": "settings" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Enter", "guardText": "Settings" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "text", "text": "scale" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "key", "chord": "Enter", "guardText": "Scale" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "key", "chord": "ArrowLeft", "count": 50 },
+        { "action": "waitStable", "quietMs": 450, "timeoutMs": 6000 },
+        { "action": "capture", "name": "scale-0.5-slider" },
+        {
+          "action": "expect",
+          "accessibleText": ["0%"]
+        },
+        { "action": "key", "chord": "Enter" },
+        { "action": "wait", "ms": 200 },
+        { "action": "key", "chord": "Escape" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "replace", "text": "" },
+        { "action": "waitStable", "quietMs": 400, "timeoutMs": 6000 },
+        { "action": "capture", "name": "scale-0.5-root" },
+        {
+          "action": "expect",
+          "accessibleText": ["Settings"]
+        },
+        { "action": "replace", "text": "settings" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Enter", "guardText": "Settings" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "text", "text": "scale" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "key", "chord": "Enter", "guardText": "Scale" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "key", "chord": "ArrowRight", "count": 50 },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        { "action": "capture", "name": "scale-restored" },
+        {
+          "action": "expect",
+          "accessibleText": ["50%"]
+        }
+      ]
+    },
+    {
+      "name": "hotkey-step",
+      "description": "Toggle Hotkey input step capture without committing a new global hotkey.",
+      "steps": [
+        { "action": "replace", "text": "settings" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Enter", "guardText": "Settings" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "text", "text": "toggle hotkey" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "key", "chord": "Enter", "guardText": "Toggle Hotkey" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "capture", "name": "hotkey-step" },
+        {
+          "action": "expect",
+          "accessibleText": ["Toggle Hotkey"]
+        },
+        { "action": "text", "text": "Alt+Shift+P" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "capture", "name": "hotkey-step-typed" },
+        {
+          "action": "expect",
+          "fieldValue": "Alt+Shift+P"
+        },
+        { "action": "key", "chord": "Escape" },
+        { "action": "waitStable", "quietMs": 200, "timeoutMs": 3000 }
+      ]
+    },
+    {
+      "name": "quicklink-add-remove",
+      "description": "Add a quick link, find it, delete it from Ctrl+K with the confirmation dialog, and verify removal.",
+      "steps": [
+        { "action": "replace", "text": "Add Quick Link" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "capture", "name": "quicklink-add-row" },
+        {
+          "action": "expect",
+          "accessibleText": ["Add Quick Link"]
+        },
+        { "action": "key", "chord": "Enter", "guardText": "Add Quick Link" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "capture", "name": "quicklink-name-step" },
+        { "action": "text", "text": "Synthetic Parity Link" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "key", "chord": "Enter", "guardText": "Add Quick Link" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "capture", "name": "quicklink-url-step" },
+        { "action": "text", "text": "https://example.test/parity?q={query}" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "key", "chord": "Enter", "guardText": "Add Quick Link URL" },
+        { "action": "wait", "ms": 250 },
+        { "action": "capture", "name": "quicklink-saved-toast" },
+        {
+          "action": "expect",
+          "accessibleText": ["Quick link saved"]
+        },
+        { "action": "replace", "text": "Synthetic Parity Link" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        { "action": "capture", "name": "quicklink-row" },
+        {
+          "action": "expect",
+          "accessibleText": ["Synthetic Parity Link"]
+        },
+        { "action": "key", "chord": "Ctrl+K" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "capture", "name": "quicklink-actions" },
+        {
+          "action": "expect",
+          "accessibleText": ["Delete quick link"]
+        },
+        { "action": "key", "chord": "ArrowDown" },
+        { "action": "key", "chord": "ArrowDown" },
+        { "action": "waitStable", "quietMs": 200, "timeoutMs": 3000 },
+        { "action": "capture", "name": "quicklink-delete-highlighted" },
+        { "action": "key", "chord": "Enter", "guardText": "Delete quick link" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "capture", "name": "delete-confirm" },
+        {
+          "action": "expect",
+          "accessibleText": ["Delete \"Synthetic Parity Link\"?", "This quick link cannot be recovered."]
+        },
+        { "action": "key", "chord": "Enter", "guardText": "This quick link cannot be recovered." },
+        { "action": "wait", "ms": 300 },
+        { "action": "capture", "name": "quicklink-deleted-toast" },
+        {
+          "action": "expect",
+          "accessibleText": ["Quick link deleted"]
+        },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        { "action": "replace", "text": "Synthetic Parity Link" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        { "action": "capture", "name": "quicklink-absent" },
+        {
+          "action": "expect",
+          "accessibleText": ["Search the web for"]
+        }
+      ]
+    },
+    {
+      "name": "notes-add-view",
+      "description": "Create a note through the Add Note input steps, then show it in search and detail.",
+      "steps": [
+        { "action": "replace", "text": "Add Note" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "capture", "name": "note-add-row" },
+        {
+          "action": "expect",
+          "accessibleText": ["Add Note"]
+        },
+        { "action": "key", "chord": "Enter", "guardText": "Add Note" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "capture", "name": "note-title-step" },
+        { "action": "text", "text": "Parity Note" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "key", "chord": "Enter", "guardText": "Add Note" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "capture", "name": "note-content-step" },
+        {
+          "action": "expect",
+          "accessibleText": ["Note Text"]
+        },
+        { "action": "text", "text": "Synthetic note content for parity." },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "key", "chord": "Enter", "guardText": "Note Text" },
+        { "action": "wait", "ms": 250 },
+        { "action": "capture", "name": "note-saved-toast" },
+        {
+          "action": "expect",
+          "accessibleText": ["Note saved"]
+        },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        { "action": "replace", "text": "Parity Note" },
+        { "action": "waitStable", "quietMs": 400, "timeoutMs": 5000 },
+        { "action": "capture", "name": "note-row" },
+        {
+          "action": "expect",
+          "accessibleText": ["Parity Note", "Synthetic note content for parity."]
+        }
+      ]
+    },
+    {
+      "name": "inline-script",
+      "description": "Inline mode script shows captured stdout and manual Enter refresh stays open.",
+      "steps": [
+        { "action": "replace", "text": "Inline Status" },
+        { "action": "wait", "ms": 1200 },
+        { "action": "waitStable", "quietMs": 400, "timeoutMs": 6000 },
+        { "action": "capture", "name": "inline-status" },
+        {
+          "action": "expect",
+          "accessibleText": ["Inline Status", "synthetic-inline-ok"]
+        },
+        { "action": "key", "chord": "Enter", "guardText": "Inline Status" },
+        { "action": "wait", "ms": 300 },
+        { "action": "capture", "name": "inline-refreshed-toast" },
+        {
+          "action": "expect",
+          "accessibleText": ["Refreshed"]
+        },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 }
+      ]
+    },
+    {
+      "name": "form-script",
+      "description": "Script declaring argument1/argument2 metadata; reference parses it but has no argument form UI, so capture the row.",
+      "steps": [
+        { "action": "replace", "text": "Form Script" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        {
+          "action": "capture",
+          "name": "form-script-row",
+          "masks": [{ "x": 120, "y": 12, "width": 1, "height": 20, "reason": "caret" }]
+        },
+        {
+          "action": "expect",
+          "accessibleText": ["Form Script"],
+          "fieldValue": "Form Script"
+        }
+      ]
+    },
+    {
+      "name": "settings-scripts-form",
+      "description": "Settings Scripts Directory FormView with field value and Save Directory button.",
+      "steps": [
+        { "action": "replace", "text": "settings" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Enter", "guardText": "Settings" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "text", "text": "scripts directory" },
+        { "action": "waitStable", "quietMs": 250, "timeoutMs": 4000 },
+        { "action": "key", "chord": "Enter", "guardText": "Scripts Directory…" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        { "action": "capture", "name": "scripts-directory-form" },
+        {
+          "action": "expect",
+          "accessibleText": ["Scripts Directory", "Absolute directory path", "Save Directory"],
+          "fieldValueContains": "/fixtures/scripts"
+        },
+        { "action": "key", "chord": "Escape" },
+        { "action": "waitStable", "quietMs": 200, "timeoutMs": 3000 }
+      ]
+    },
+    {
+      "name": "script-error-toast",
+      "description": "Inline script failing on manual Enter refresh surfaces a Refresh failed toast.",
+      "steps": [
+        { "action": "replace", "text": "Inline Failure" },
+        { "action": "wait", "ms": 1200 },
+        { "action": "waitStable", "quietMs": 400, "timeoutMs": 6000 },
+        { "action": "capture", "name": "inline-failure-row" },
+        {
+          "action": "expect",
+          "accessibleText": ["Inline Failure"]
+        },
+        { "action": "key", "chord": "Enter", "guardText": "Inline Failure" },
+        { "action": "wait", "ms": 350 },
+        { "action": "capture", "name": "script-error-toast" },
+        {
+          "action": "expect",
+          "accessibleText": ["Refresh failed"]
+        },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 4000 }
+      ]
+    },
+    {
+      "name": "volume-mixer",
+      "description": "Open Volume Mixer with Ctrl+M without sending volume/mute keys, then close with Escape.",
+      "steps": [
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "key", "chord": "Ctrl+M" },
+        { "action": "wait", "ms": 1000 },
+        { "action": "waitStable", "quietMs": 400, "timeoutMs": 6000 },
+        { "action": "capture", "name": "volume-mixer" },
+        {
+          "action": "expect",
+          "accessibleText": ["Volume Mixer"]
+        },
+        { "action": "key", "chord": "Escape" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "capture", "name": "volume-mixer-closed" },
+        {
+          "action": "expect",
+          "accessibleText": ["Settings"]
+        }
+      ]
+    },
+    {
+      "name": "find-files",
+      "description": "@find global file search over the synthetic file root.",
+      "steps": [
+        { "action": "replace", "text": "@find synthetic-alpha" },
+        { "action": "wait", "ms": 1200 },
+        { "action": "waitStable", "quietMs": 450, "timeoutMs": 12000 },
+        {
+          "action": "capture",
+          "name": "find-result",
+          "masks": [{ "x": 192, "y": 12, "width": 1, "height": 20, "reason": "caret" }]
+        },
+        {
+          "action": "expect",
+          "accessibleText": ["synthetic-alpha.txt"],
+          "fieldValue": "@find synthetic-alpha"
+        }
+      ]
+    },
+    {
+      "name": "at-search-files",
+      "description": "@search file search over an Explorer window opened on the synthetic file root.",
+      "foreground": "explorer",
+      "steps": [
+        { "action": "replace", "text": "@search synthetic-alpha" },
+        { "action": "wait", "ms": 1500 },
+        { "action": "waitStable", "quietMs": 450, "timeoutMs": 12000 },
+        {
+          "action": "capture",
+          "name": "search-result",
+          "masks": [{ "x": 215, "y": 12, "width": 1, "height": 20, "reason": "caret" }]
+        },
+        {
+          "action": "expect",
+          "accessibleText": ["synthetic-alpha.txt"],
+          "fieldValue": "@search synthetic-alpha"
+        }
+      ]
+    },
+    {
+      "name": "calculator-mode",
+      "description": "@calc arithmetic preview (no Enter, so clipboard is untouched).",
+      "steps": [
+        { "action": "replace", "text": "@calc 6*7" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        {
+          "action": "capture",
+          "name": "calculator-preview",
+          "masks": [{ "x": 100, "y": 12, "width": 1, "height": 20, "reason": "caret" }]
+        },
+        {
+          "action": "expect",
+          "accessibleText": ["42"],
+          "fieldValue": "@calc 6*7"
+        }
+      ]
+    },
+    {
+      "name": "currency-mode",
+      "description": "@calc currency conversion from the cached synthetic rate file.",
+      "steps": [
+        { "action": "replace", "text": "@calc 100 usd in eur" },
+        { "action": "wait", "ms": 800 },
+        { "action": "key", "chord": "Backspace" },
+        { "action": "text", "text": "r" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 6000 },
+        { "action": "capture", "name": "currency-preview" },
+        {
+          "action": "expect",
+          "accessibleText": ["90.00 EUR", "100.00 USD = 90.00 EUR"],
+          "fieldValue": "@calc 100 usd in eur"
+        }
+      ]
+    },
+    {
+      "name": "timezone-mode",
+      "description": "@time timezone conversion preview.",
+      "steps": [
+        { "action": "replace", "text": "@time 4pm bst to est" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        {
+          "action": "capture",
+          "name": "timezone-preview",
+          "masks": [{ "x": 170, "y": 12, "width": 1, "height": 20, "reason": "caret" }]
+        },
+        {
+          "action": "expect",
+          "accessibleText": ["11:00 AM EST", "4:00 PM GMT"],
+          "fieldValue": "@time 4pm bst to est"
+        }
+      ]
+    },
+    {
+      "name": "at-suggestions",
+      "description": "A lone @ lists the supported @ prefixes.",
+      "steps": [
+        { "action": "replace", "text": "@" },
+        { "action": "waitStable", "quietMs": 300, "timeoutMs": 5000 },
+        { "action": "capture", "name": "at-suggestions" },
+        {
+          "action": "expect",
+          "accessibleText": ["@find", "@search", "@web", "@calc", "@time"],
+          "fieldValue": "@"
+        }
+      ]
+    },
+    {
+      "name": "truncation-long-text",
+      "description": "Long script and long file names render with truncation at default scale.",
+      "steps": [
+        { "action": "replace", "text": "Synthetic Extraordinarily Long" },
+        { "action": "waitStable", "quietMs": 350, "timeoutMs": 5000 },
+        {
+          "action": "capture",
+          "name": "long-script-row",
+          "masks": [{ "x": 240, "y": 12, "width": 1, "height": 20, "reason": "caret" }]
+        },
+        {
+          "action": "expect",
+          "accessibleText": ["Synthetic Extraordinarily Long Script Name"]
+        },
+        { "action": "replace", "text": "@find Extraordinarily" },
+        { "action": "wait", "ms": 1200 },
+        { "action": "waitStable", "quietMs": 450, "timeoutMs": 12000 },
+        { "action": "capture", "name": "long-file-row" },
+        {
+          "action": "expect",
+          "accessibleText": ["Synthetic Extraordinarily Long File Name"]
+        }
+      ]
+    }
+  ]
+}
