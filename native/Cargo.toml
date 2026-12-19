@@ -9,6 +9,9 @@ publish = false
 members = ["crates/*"]
 exclude = ["crates/preflight"]
 
+[build-dependencies]
+embed-resource = "3.0"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 anyhow = "1"
 arboard = "3.6"
@@ -22,19 +25,25 @@ commandeer-providers = { path = "crates/providers" }
 commandeer-runtime = { path = "crates/runtime" }
 commandeer-services = { path = "crates/services" }
 commandeer-tools = { path = "crates/tools" }
+commandeer-update = { path = "crates/update", features = ["http"] }
 commandeer-windows = { path = "crates/windows" }
 global-hotkey = "0.7"
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", default-features = false, features = ["windows-manifest"] }
 gpui_platform_windows = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", default-features = false, features = ["d3d11"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 raw-window-handle = "0.6"
+semver = "1"
 serde_json = "1"
+tray-icon = { version = "0.21", default-features = false }
 unicode-segmentation = "1"
+url = "2"
 walkdir = "2"
 windows = { version = "0.62", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
