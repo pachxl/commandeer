@@ -472,8 +472,11 @@ dependencies = [
 name = "commandeer-providers"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "commandeer-core",
+ "commandeer-files",
  "commandeer-services",
+ "commandeer-tools",
  "commandeer-windows",
  "serde",
 ]

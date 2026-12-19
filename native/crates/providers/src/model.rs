@@ -11,11 +11,12 @@ use std::collections::BTreeMap;
 use commandeer_core::{
     palette::{
         Command as CoreCommand, CommandId, CommandSource, FormField, FormValue, ItemPayload,
-        PaletteAccessory, PaletteItem, PaletteMetadata, SliderSpec, Step as CoreStep,
+        LivePreview, PaletteAccessory, PaletteItem, PaletteMetadata, SliderSpec, Step as CoreStep,
         StepCapabilities, StepKind, StepResult as CoreStepResult, command_to_item, search_text_for,
     },
     ranking::{SearchRecord, SearchSource},
 };
+use commandeer_files::Bookmark;
 use commandeer_services::{Note, Quicklink, ScriptInfo};
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +35,25 @@ pub enum CommandData {
     },
     Quicklink(Quicklink),
     Note(Note),
+    App {
+        app: crate::apps::AppInfo,
+    },
+    Clipboard {
+        item: crate::clipboard::ClipboardItem,
+    },
+    Bookmark {
+        bookmark: Bookmark,
+    },
+    Process {
+        group: crate::processes::ProcessGroup,
+    },
+    MonitorInput {
+        monitor_id: String,
+        value: u8,
+    },
+    AudioDevice {
+        device: crate::volume::AudioDevice,
+    },
 }
 
 /// Windows system action ids matching `commands::system::system_action`.
@@ -108,6 +128,23 @@ pub enum CommandAction {
     SetDarkMode {
         enabled: bool,
     },
+    RunApp {
+        path: String,
+    },
+    StartScreenshot {
+        delay_ms: Option<u64>,
+    },
+    ToggleMute {
+        device: Option<String>,
+    },
+    SetMonitorInput {
+        monitor_id: String,
+        value: u8,
+    },
+    KillProcess {
+        pids: Vec<u32>,
+    },
+    ClearClipboardHistory,
 }
 
 /// Actions and nested steps emitted by a provider command.
@@ -261,11 +298,51 @@ impl ProviderCommand {
 
     pub fn to_core_command(&self) -> CoreCommand {
         let data = match &self.data {
-            CommandData::None | CommandData::Quicklink(_) | CommandData::Note(_) => None,
+            CommandData::None => None,
             CommandData::Text(value) | CommandData::Path(value) => {
                 Some(ItemPayload::Text(value.clone()))
             }
             CommandData::Script { script } => Some(ItemPayload::Text(script.path.clone())),
+            CommandData::Quicklink(quicklink) => Some(ItemPayload::Quicklink {
+                id: quicklink.id.clone(),
+                name: quicklink.name.clone(),
+                url: quicklink.url.clone(),
+                icon: quicklink.icon.clone(),
+            }),
+            CommandData::Note(note) => Some(ItemPayload::Note {
+                id: note.id.clone(),
+                title: note.title.clone(),
+                content: note.content.clone(),
+            }),
+            CommandData::App { app } => Some(ItemPayload::App {
+                name: app.name.clone(),
+                path: app.path.clone(),
+            }),
+            CommandData::Clipboard { item } => Some(ItemPayload::Clipboard {
+                id: item.id.clone(),
+                text: item.text.clone(),
+                copied_at: item.copied_at.clone(),
+            }),
+            CommandData::Bookmark { bookmark } => Some(ItemPayload::Bookmark {
+                name: bookmark.name.clone(),
+                url: bookmark.url.clone(),
+                browser: bookmark.browser.clone(),
+            }),
+            CommandData::Process { group } => Some(ItemPayload::Process {
+                name: group.name.clone(),
+                pids: group.pids.clone(),
+                memory: group.memory,
+                exe_path: group.exe_path.clone(),
+            }),
+            CommandData::MonitorInput { monitor_id, value } => Some(ItemPayload::MonitorInput {
+                monitor_id: monitor_id.clone(),
+                value: *value,
+            }),
+            CommandData::AudioDevice { device } => Some(ItemPayload::AudioDevice {
+                id: device.id.clone(),
+                name: device.name.clone(),
+                is_default: device.is_default,
+            }),
         };
         CoreCommand {
             id: CommandId::new(self.id.clone()),
@@ -372,6 +449,25 @@ pub fn execute_action(action: &CommandAction, host: &mut dyn ProviderHost) -> Re
         }
         CommandAction::SystemAction { action } => host.system_action(*action),
         CommandAction::SetDarkMode { enabled } => host.set_dark_mode(*enabled),
+        CommandAction::RunApp { path } => host.run_app(path),
+        CommandAction::StartScreenshot { delay_ms } => host.start_screenshot(*delay_ms),
+        CommandAction::ToggleMute { device } => {
+            let _ = host.toggle_mute(device.as_deref())?;
+            Ok(())
+        }
+        CommandAction::SetMonitorInput { monitor_id, value } => {
+            host.set_monitor_input(monitor_id, *value)
+        }
+        CommandAction::KillProcess { pids } => crate::processes::kill_all(pids, host),
+        CommandAction::ClearClipboardHistory => {
+            let options = crate::clipboard::clear_clipboard_confirm_options();
+            if !host.confirm(&options)? {
+                return Ok(());
+            }
+            host.clear_clipboard_history()?;
+            host.toast("Clipboard history cleared", ToastTone::Success);
+            Ok(())
+        }
     }
 }
 
@@ -397,6 +493,13 @@ pub enum RootStepFactory {
     },
     Settings,
     WebSearchInput,
+    VolumeMixer,
+    VolumeDevices,
+    MonitorInputList,
+    ClipboardHistory,
+    ProcessKill,
+    CalculatorInput,
+    TimezonesInput,
 }
 
 impl RootStepFactory {
@@ -426,6 +529,13 @@ impl RootStepFactory {
             Self::SystemConfirm { action } => ProviderStep::system_confirm(*action),
             Self::Settings => ProviderStep::settings_root(),
             Self::WebSearchInput => ProviderStep::web_search_input(),
+            Self::VolumeMixer => ProviderStep::volume_mixer(),
+            Self::VolumeDevices => ProviderStep::volume_devices(),
+            Self::MonitorInputList => ProviderStep::monitor_input_list(),
+            Self::ClipboardHistory => ProviderStep::clipboard_history(),
+            Self::ProcessKill => ProviderStep::process_kill(),
+            Self::CalculatorInput => ProviderStep::calculator_input(),
+            Self::TimezonesInput => ProviderStep::timezones_input(),
         }
     }
 }
@@ -484,6 +594,22 @@ pub enum StepBehavior {
         current: String,
     },
     WebSearchInput,
+    VolumeMixer,
+    VolumeDevices,
+    VolumeSlider {
+        device: crate::volume::AudioDevice,
+    },
+    MonitorInputList,
+    ClipboardHistory,
+    ProcessKill,
+    CalculatorInput,
+    TimezonesInput,
+    OverrideAlias {
+        command_id: String,
+    },
+    OverrideHotkey {
+        command_id: String,
+    },
     DeepLink {
         command: Box<ProviderCommand>,
     },
@@ -721,6 +847,118 @@ impl ProviderStep {
         )
     }
 
+    pub fn volume_mixer() -> Self {
+        Self::new(
+            crate::volume::VOLUME_MIXER_COMMAND_ID,
+            "Volume Mixer",
+            "Volume Mixer",
+            Some("volume".to_string()),
+            StepBehavior::VolumeMixer,
+        )
+    }
+
+    pub fn volume_devices() -> Self {
+        Self::new(
+            "volume:devices",
+            "Set Volume",
+            "Select an output device...",
+            None,
+            StepBehavior::VolumeDevices,
+        )
+    }
+
+    pub fn volume_slider(device: crate::volume::AudioDevice) -> Self {
+        let label = device.name.clone();
+        let placeholder = format!("Volume — {label}");
+        Self::new(
+            format!("volume:slider:{}", device.id),
+            label,
+            placeholder,
+            Some("volume".to_string()),
+            StepBehavior::VolumeSlider { device },
+        )
+    }
+
+    pub fn monitor_input_list() -> Self {
+        Self::new(
+            "monitor-input:list",
+            "Switch Monitor Input",
+            "Choose an input...",
+            None,
+            StepBehavior::MonitorInputList,
+        )
+    }
+
+    pub fn clipboard_history() -> Self {
+        Self::new(
+            "clipboard:history",
+            "Clipboard History",
+            "Select an item to paste...",
+            None,
+            StepBehavior::ClipboardHistory,
+        )
+    }
+
+    pub fn process_kill() -> Self {
+        Self::new(
+            "process:kill",
+            "Kill Process",
+            "Search processes to kill...",
+            None,
+            StepBehavior::ProcessKill,
+        )
+    }
+
+    pub fn calculator_input() -> Self {
+        Self::new(
+            "calculator:input",
+            "Calculator",
+            "Type an expression (e.g. 40+2, 100 usd to eur)...",
+            None,
+            StepBehavior::CalculatorInput,
+        )
+    }
+
+    pub fn timezones_input() -> Self {
+        Self::new(
+            "timezones:input",
+            "Time Zone Converter",
+            "e.g. 4pm bst to est, 16:30 to tokyo, pst to gmt...",
+            None,
+            StepBehavior::TimezonesInput,
+        )
+    }
+
+    pub fn override_alias_step(
+        command_id: impl Into<String>,
+        item_label: impl Into<String>,
+    ) -> Self {
+        let command_id = command_id.into();
+        let item_label = item_label.into();
+        Self::new(
+            format!("overrides:alias:{command_id}"),
+            format!("Alias: {item_label}"),
+            "Type an alias (leave empty to clear)…",
+            None,
+            StepBehavior::OverrideAlias { command_id },
+        )
+    }
+
+    pub fn override_hotkey_step(
+        command_id: impl Into<String>,
+        item_label: impl Into<String>,
+    ) -> Self {
+        let command_id = command_id.into();
+        let item_label = item_label.into();
+        Self::new(
+            format!("overrides:hotkey:{command_id}"),
+            format!("Hotkey: {item_label}"),
+            "e.g. Ctrl+Alt+L (leave empty to clear)…",
+            None,
+            StepBehavior::OverrideHotkey { command_id },
+        )
+    }
+
     pub fn capabilities(&self) -> StepCapabilities {
         let mut capabilities = StepCapabilities::default();
         match self.behavior {
@@ -730,7 +968,11 @@ impl ProviderStep {
             | StepBehavior::NoteRemove
             | StepBehavior::SystemConfirm { .. }
             | StepBehavior::SettingsRoot
-            | StepBehavior::SettingsSearchRoots => {
+            | StepBehavior::SettingsSearchRoots
+            | StepBehavior::VolumeDevices
+            | StepBehavior::MonitorInputList
+            | StepBehavior::ClipboardHistory
+            | StepBehavior::ProcessKill => {
                 capabilities.has_load = true;
             }
             StepBehavior::QuicklinkInput { .. }
@@ -738,8 +980,14 @@ impl ProviderStep {
             | StepBehavior::QuicklinkAddUrl { .. }
             | StepBehavior::NoteAddTitle
             | StepBehavior::NoteAddContent { .. }
-            | StepBehavior::WebSearchInput => {
+            | StepBehavior::WebSearchInput
+            | StepBehavior::OverrideAlias { .. }
+            | StepBehavior::OverrideHotkey { .. } => {
                 capabilities.has_commit_query = true;
+            }
+            StepBehavior::CalculatorInput | StepBehavior::TimezonesInput => {
+                capabilities.has_commit_query = true;
+                capabilities.has_live_preview = true;
             }
             StepBehavior::SettingsHotkey { .. } | StepBehavior::SettingsScreenshotHotkey { .. } => {
                 capabilities.has_load = true;
@@ -755,6 +1003,12 @@ impl ProviderStep {
                 capabilities.has_on_slider_change = true;
                 capabilities.has_on_exit = true;
             }
+            StepBehavior::VolumeSlider { .. } => {
+                capabilities.has_load = true;
+                capabilities.has_load_slider_value = true;
+                capabilities.has_on_slider_change = true;
+            }
+            StepBehavior::VolumeMixer => {}
             StepBehavior::SettingsScriptsDirectoryForm { .. }
             | StepBehavior::SettingsSearchRootsForm { .. }
             | StepBehavior::DeepLink { .. } => {}
@@ -791,6 +1045,12 @@ impl ProviderStep {
             StepBehavior::SettingsRoot => crate::settings::load_settings_root(host),
             StepBehavior::SettingsChooseTheme => crate::settings::load_choose_theme(host),
             StepBehavior::SettingsSearchRoots => crate::settings::load_search_roots(host),
+            StepBehavior::VolumeDevices => crate::volume::load_devices(host),
+            StepBehavior::MonitorInputList => crate::monitor_input::load_items(host),
+            StepBehavior::ClipboardHistory => crate::clipboard::load_history(host),
+            StepBehavior::ProcessKill => crate::processes::load_kill_items(host),
+            StepBehavior::VolumeMixer => Ok(Vec::new()),
+            StepBehavior::VolumeSlider { .. } => Ok(Vec::new()),
             StepBehavior::SettingsHotkey { .. }
             | StepBehavior::SettingsScreenshotHotkey { .. }
             | StepBehavior::SettingsTransparency { .. }
@@ -802,7 +1062,11 @@ impl ProviderStep {
             | StepBehavior::QuicklinkAddUrl { .. }
             | StepBehavior::NoteAddTitle
             | StepBehavior::NoteAddContent { .. }
-            | StepBehavior::WebSearchInput => Ok(Vec::new()),
+            | StepBehavior::WebSearchInput
+            | StepBehavior::CalculatorInput
+            | StepBehavior::TimezonesInput
+            | StepBehavior::OverrideAlias { .. }
+            | StepBehavior::OverrideHotkey { .. } => Ok(Vec::new()),
             StepBehavior::DeepLink { command } => Ok(vec![command.to_palette_item()]),
         }
     }
@@ -827,6 +1091,12 @@ impl ProviderStep {
             StepBehavior::SettingsRoot => crate::settings::select_settings_root(item, host),
             StepBehavior::SettingsChooseTheme => crate::settings::select_choose_theme(item, host),
             StepBehavior::SettingsSearchRoots => crate::settings::select_search_roots(item, host),
+            StepBehavior::VolumeDevices => crate::volume::select_device(item, host),
+            StepBehavior::MonitorInputList => crate::monitor_input::select_input(item, host),
+            StepBehavior::ClipboardHistory => crate::clipboard::select_history(item, host),
+            StepBehavior::ProcessKill => crate::processes::select_kill(item, host),
+            StepBehavior::VolumeMixer => Ok(ProviderStepResult::Stay),
+            StepBehavior::VolumeSlider { .. } => Ok(ProviderStepResult::Pop),
             StepBehavior::QuicklinkInput { .. }
             | StepBehavior::QuicklinkAddName
             | StepBehavior::QuicklinkAddUrl { .. }
@@ -834,7 +1104,11 @@ impl ProviderStep {
             | StepBehavior::NoteAddContent { .. }
             | StepBehavior::SettingsHotkey { .. }
             | StepBehavior::SettingsScreenshotHotkey { .. }
-            | StepBehavior::WebSearchInput => Ok(ProviderStepResult::Done),
+            | StepBehavior::WebSearchInput
+            | StepBehavior::CalculatorInput
+            | StepBehavior::TimezonesInput
+            | StepBehavior::OverrideAlias { .. }
+            | StepBehavior::OverrideHotkey { .. } => Ok(ProviderStepResult::Done),
             StepBehavior::SettingsTransparency { .. } | StepBehavior::SettingsScale { .. } => {
                 Ok(ProviderStepResult::Pop)
             }
@@ -881,8 +1155,36 @@ impl ProviderStep {
                 crate::settings::commit_screenshot_hotkey_query(query, host)
             }
             StepBehavior::WebSearchInput => crate::scripts::commit_web_search_query(query, host),
+            StepBehavior::CalculatorInput => crate::tools::commit_calculator_query(query, host),
+            StepBehavior::TimezonesInput => crate::tools::commit_timezones_query(query, host),
+            StepBehavior::OverrideAlias { command_id } => {
+                crate::actions::commit_alias_query(command_id, query, host)
+            }
+            StepBehavior::OverrideHotkey { command_id } => {
+                crate::actions::commit_hotkey_query(command_id, query, host)
+            }
             _ => Ok(ProviderStepResult::Stay),
         }
+    }
+
+    /// Live preview for tool input steps (Calculator / Time Zone Converter).
+    pub fn live_preview(
+        &self,
+        query: &str,
+        rates: Option<&commandeer_tools::CurrencyRates>,
+    ) -> Option<LivePreview> {
+        let context = commandeer_tools::ToolsContext::system();
+        self.live_preview_with_context(query, rates, &context)
+    }
+
+    /// Deterministic live preview using an injected time/locale context.
+    pub fn live_preview_with_context(
+        &self,
+        query: &str,
+        rates: Option<&commandeer_tools::CurrencyRates>,
+        context: &commandeer_tools::ToolsContext,
+    ) -> Option<LivePreview> {
+        crate::tools::live_preview_for_behavior(&self.behavior, query, rates, context)
     }
 
     pub fn on_submit(
@@ -918,21 +1220,25 @@ impl ProviderStep {
     }
 
     pub fn load_slider_value(&self, host: &mut dyn ProviderHost) -> Result<f64, String> {
-        match self.behavior {
+        match &self.behavior {
             StepBehavior::SettingsTransparency { .. } => {
                 crate::settings::load_transparency_slider(host)
             }
             StepBehavior::SettingsScale { .. } => crate::settings::load_scale_slider(host),
+            StepBehavior::VolumeSlider { device } => crate::volume::load_slider_value(device, host),
             _ => Err(format!("step {} is not a slider", self.id)),
         }
     }
 
     pub fn on_slider_change(&self, value: f64, host: &mut dyn ProviderHost) -> Result<(), String> {
-        match self.behavior {
+        match &self.behavior {
             StepBehavior::SettingsTransparency { .. } => {
                 crate::settings::change_transparency_slider(value, host)
             }
             StepBehavior::SettingsScale { .. } => crate::settings::change_scale_slider(value, host),
+            StepBehavior::VolumeSlider { device } => {
+                crate::volume::change_slider_value(device, value, host)
+            }
             _ => Err(format!("step {} is not a slider", self.id)),
         }
     }
@@ -948,7 +1254,12 @@ fn step_kind_and_icon(behavior: &StepBehavior, icon: Option<String>) -> (StepKin
         | StepBehavior::SettingsRoot
         | StepBehavior::SettingsChooseTheme
         | StepBehavior::SettingsSearchRoots
+        | StepBehavior::VolumeDevices
+        | StepBehavior::MonitorInputList
+        | StepBehavior::ClipboardHistory
+        | StepBehavior::ProcessKill
         | StepBehavior::DeepLink { .. } => (StepKind::List, icon),
+        StepBehavior::VolumeMixer => (StepKind::VolumeMixer, icon),
         StepBehavior::QuicklinkInput { .. }
         | StepBehavior::QuicklinkAddName
         | StepBehavior::QuicklinkAddUrl { .. }
@@ -956,8 +1267,14 @@ fn step_kind_and_icon(behavior: &StepBehavior, icon: Option<String>) -> (StepKin
         | StepBehavior::NoteAddContent { .. }
         | StepBehavior::SettingsHotkey { .. }
         | StepBehavior::SettingsScreenshotHotkey { .. }
-        | StepBehavior::WebSearchInput => (StepKind::Input, icon),
-        StepBehavior::SettingsTransparency { .. } | StepBehavior::SettingsScale { .. } => (
+        | StepBehavior::WebSearchInput
+        | StepBehavior::CalculatorInput
+        | StepBehavior::TimezonesInput
+        | StepBehavior::OverrideAlias { .. }
+        | StepBehavior::OverrideHotkey { .. } => (StepKind::Input, icon),
+        StepBehavior::SettingsTransparency { .. }
+        | StepBehavior::SettingsScale { .. }
+        | StepBehavior::VolumeSlider { .. } => (
             StepKind::Slider(SliderSpec {
                 min: Some(0.0),
                 max: Some(100.0),

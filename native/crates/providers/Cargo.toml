@@ -6,8 +6,11 @@ rust-version = "1.100"
 publish = false
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 commandeer-core = { path = "../core" }
+commandeer-files = { path = "../files" }
 commandeer-services = { path = "../services" }
+commandeer-tools = { path = "../tools" }
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

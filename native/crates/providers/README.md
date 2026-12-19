@@ -12,14 +12,23 @@ step described below.
 
 Ported from the current reference sources:
 
-| Family                                                                         | Reference source                                                                             | Ported module       |
-| ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | ------------------- |
-| Scripts, folders, metadata, inline live output, web search                     | `src/commands/index.ts`, `src-tauri/src/commands/fs.rs` (via `commandeer-services::scripts`) | `src/scripts.rs`    |
-| Quick Links, `{query}` templates, add/remove flows                             | `src/providers/quicklinks.ts`                                                                | `src/quicklinks.rs` |
-| Notes, add/remove navigation, copy/detail Markdown                             | `src/providers/notes.ts`                                                                     | `src/notes.rs`      |
-| Windows System commands and confirmations                                      | `src/providers/system.ts`                                                                    | `src/system.rs`     |
-| Settings root/sub-steps, forms, paths, hotkeys, themes, sliders, feature gates | `src/commands/settings.ts`, `src/lib/configPaths.ts`, `src/lib/themes.ts`                    | `src/settings.rs`   |
-| Provider registry, priority ordering, root catalog assembly                    | `src/providers/index.ts`, `src/App.tsx`                                                      | `src/registry.rs`   |
+| Family                                                                         | Reference source                                                                             | Ported module           |
+| ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | ----------------------- |
+| Scripts, folders, metadata, inline live output, web search                     | `src/commands/index.ts`, `src-tauri/src/commands/fs.rs` (via `commandeer-services::scripts`) | `src/scripts.rs`        |
+| Quick Links, `{query}` templates, add/remove flows                             | `src/providers/quicklinks.ts`                                                                | `src/quicklinks.rs`     |
+| Notes, add/remove navigation, copy/detail Markdown                             | `src/providers/notes.ts`                                                                     | `src/notes.rs`          |
+| Windows System commands and confirmations                                      | `src/providers/system.ts`                                                                    | `src/system.rs`         |
+| Settings root/sub-steps, forms, paths, hotkeys, themes, sliders, feature gates | `src/commands/settings.ts`, `src/lib/configPaths.ts`, `src/lib/themes.ts`                    | `src/settings.rs`       |
+| Applications, running dots and launch actions                                  | `src/providers/appLauncher.ts`                                                               | `src/apps.rs`           |
+| Region screenshot trigger                                                      | `src/providers/screenshot.ts`                                                                | `src/screenshot.rs`     |
+| Volume mixer, output-device sliders, mute toggle                               | `src/providers/volume.ts`                                                                    | `src/volume.rs`         |
+| Monitor input commands, browse step and direct switches                        | `src/providers/monitorInput.ts`                                                              | `src/monitor_input.rs`  |
+| Clipboard history, paste/copy and clear confirmation                           | `src/providers/clipboard.ts`                                                                 | `src/clipboard.rs`      |
+| Kill Process step, grouping, `kill <name>` inline search                       | `src/providers/processes.ts`                                                                 | `src/processes.rs`      |
+| Calculator/Time Zone input steps, live preview and inline calculator search    | `src/providers/tools.ts`, `src/providers/calculator.ts`                                      | `src/tools.rs`, `src/calculator.rs` |
+| Browser bookmarks list and search                                              | `src/providers/bookmarks.ts`                                                                 | `src/bookmarks.rs`      |
+| Ctrl+K item actions, override steps, destructive confirmations                 | `src/lib/paletteActions.ts`                                                                  | `src/actions.rs`        |
+| Provider registry, priority/search ordering, complete root catalog assembly    | `src/providers/index.ts`, `src/App.tsx`                                                      | `src/registry.rs`       |
 
 Windows-only migration decisions applied:
 
@@ -31,11 +40,10 @@ Windows-only migration decisions applied:
   untouched in `AppConfig` for rollback.
 - `Hibernate`, `settings:per-monitor-alt-tab`, `settings:window-drag`,
   `settings:screenshot-hotkey` and GPU system stats match Windows behavior.
-
-Not implemented in this crate: the other providers (Apps, Screenshot, Volume,
-Monitor Input, Clipboard, Processes, Tools, Calculator, Bookmarks). They are
-accepted as external `ProviderBucket`s by `build_root_catalog` so priority and
-tie ordering remain exact. No stub is presented as wired.
+- All twelve providers are implemented in this crate; `load_root_catalog`
+  assembles the complete `App.tsx` `refresh()` catalog in priority order with
+  per-provider failure isolation. `build_root_catalog` remains the pure builder
+  for host-supplied data providers (`apps`, `monitor-input`, `bookmarks`).
 
 ## Safety model
 
@@ -46,7 +54,7 @@ observable operation is a typed `HostRequest` sent to an injected
 
 ```rust
 let mut host = MemoryHost::new(); // synthetic, in-memory, records every request
-let commands = build_root_catalog(&scripts, &quicklinks, &notes, &features, &external)?;
+let commands = load_root_catalog(&scripts, &mut host, &[])?;
 let outcome = commands[0].activate(&mut host)?;
 ```
 
@@ -78,9 +86,31 @@ Entry points re-exported from `src/lib.rs`:
   - `settings_command`, `scripts_to_commands`, `web_search_command`,
     `quicklink_commands`, `note_commands`, `system_commands`,
     `legacy_root_prefix`.
+  - `screenshot_commands`, `volume_commands`, `clipboard_commands`,
+    `process_commands`, `tools_commands`, `calculator_commands` (none),
+    `app_commands`/`load_app_commands`, `monitor_input_commands`/
+    `load_monitor_input_commands`, `load_bookmark_commands`.
   - `ordered_providers`, `ALL_PROVIDERS`, `ProviderBucket`,
     `build_root_catalog(scripts, quicklinks, notes, features, external)`,
-    `load_root_catalog(scripts, host, external)`.
+    `load_root_catalog(scripts, host, external)`,
+    `search_providers(query, host)`.
+- **Provider helpers**
+  - `apps::{AppInfo, app_command, app_commands, load_app_commands}`.
+  - `volume::{AudioDevice, VOLUME_MIXER_COMMAND_ID, volume_commands}`.
+  - `monitor_input::{MonitorInput, MonitorInputs, monitor_names,
+    monitor_input_commands, load_monitor_input_commands}`.
+  - `clipboard::{ClipboardItem, clipboard_type, clipboard_metadata,
+    clipboard_item_to_palette, clipboard_item_from_item,
+    clear_clipboard_confirm_options}`.
+  - `processes::{ProcessInfo, ProcessGroup, format_memory, group_sublabel,
+    load_process_groups_from, process_group_to_item, process_search, kill_all,
+    parse_kill_query}`.
+  - `tools::{tools_commands, calculator_live_preview, timezones_live_preview,
+    commit_calculator_query(_with_context), commit_timezones_query(_with_context)}`.
+  - `calculator::{calculator_search_commands(_with_context)}`; currency rates
+    use `ProviderHost::get_rates` (daily-cached `RatesService` host mapping).
+  - `bookmarks::{bookmark_command, bookmark_commands, bookmark_search}` using
+    `commandeer_files::Bookmark`.
 - **Commands**
   - `ProviderCommand` carries all legacy `Command` metadata (`id`, `label`,
     `description`, `icon`, `source`, `folder_name`, `is_folder`, `keywords`,
@@ -97,13 +127,35 @@ Entry points re-exported from `src/lib.rs`:
     `to_core_step()`, `load(host)`, `on_select(item, host)`,
     `on_commit_query(query, host)`, `on_submit(values, host)`,
     `on_highlight(item, host)`, `on_exit(host)`,
-    `load_slider_value(host)`, `on_slider_change(value, host)`.
+    `load_slider_value(host)`, `on_slider_change(value, host)`,
+    `live_preview(query, rates)` (tool input steps; deterministic
+    `live_preview_with_context(query, rates, context)` also available).
   - `ProviderStepResult::{Done, Push, Replace, Pop, Stay}` and
     `to_core_step_result()` (prefer retaining the `ProviderStep` for handler
     dispatch; core `Step` alone loses callbacks).
   - Confirmation prompts use `commandeer_core::palette::ConfirmOptions` keys
-    `delete-quicklink` and `delete-note`; destructive System commands use
-    explicit confirm/cancel list steps.
+    `delete-quicklink`, `delete-note` and `clear-clipboard-history`; destructive
+    System commands use explicit confirm/cancel list steps.
+  - Step constructors: `volume_mixer`, `volume_devices`, `volume_slider`,
+    `monitor_input_list`, `clipboard_history`, `process_kill`,
+    `calculator_input`, `timezones_input`, `override_alias_step`,
+    `override_hotkey_step`. `volume_mixer` uses `StepKind::VolumeMixer`.
+- **Item actions (Ctrl+K)**
+  - `ActionContext { item, command, is_root_command, override_ }`,
+    `build_item_actions(&ctx) -> Vec<ItemAction>`,
+    `ItemAction { id, label, shortcut, icon, kind, submenu }`,
+    `ItemActionKind`, `ItemAction::to_core_action_item()`,
+    `find_action(actions, menu_path, action_id)`,
+    `execute_item_action(action, host) -> Result<ActionFlow, String>` where
+    `ActionFlow = Stay | Close | ActivateCommand | SelectItem | Push(ProviderStep)`.
+    Covers file open/reveal/copy submenu, clipboard paste/copy, calculator copy,
+    script/system/bookmark/quicklink/note actions, pin/show-at-root, alias and
+    hotkey steps (`overrides:alias:<id>`, `overrides:hotkey:<id>`), and
+    quicklink/note delete confirmations (refresh commands + reload step).
+- **Item payloads**
+  - `PaletteItem.data` carries additive typed `ItemPayload` variants for apps,
+    clipboard items, bookmarks, quicklinks, notes, processes, monitor inputs
+    and audio devices; `ProviderCommand::to_core_command()` maps them through.
 - **Script metadata/argument requirements**
   - `CommandData::Script { script }` preserves the full `ScriptInfo` metadata.
   - `script_argument_requirements`, `script_required_argument_indexes`,
@@ -139,30 +191,35 @@ does not claim these steps are complete:
 
 1. **Build the root catalog**
    - Discover scripts on a worker with `ScriptService` (or
-     `discover_script_commands`), read quicklinks/notes with `StoreService`
-     (`read_quicklinks` seeds stable default IDs; `read_notes`), derive
-     `FeatureFlags` from native preferences (`game_mode` and the five visibility
-     switches; defaults match `commandeer-preferences`), and pass remaining
-     providers as `ProviderBucket`s to `build_root_catalog`.
+     `discover_script_commands`), derive `FeatureFlags` from native preferences
+     (`game_mode` and the five visibility switches; defaults match
+     `commandeer-preferences`), and call `load_root_catalog(&scripts, host, &[])`:
+     it reads quicklinks/notes/apps/bookmarks/monitor inputs through the host and
+     isolates individual provider failures.
    - Convert rows with `to_palette_item()` / `to_flat_palette_item()` and
      `to_search_record()` / `to_flat_search_record()`; ranking continues to use
      `commandeer_core::ranking` and user alias overrides from `overrides.json`.
-     Static aliases/keywords are already in `search_text`.
+     Static aliases/keywords are already in `search_text`. Root query search uses
+     `search_providers(query, host)`.
 2. **Activate root commands**
    - Check the idle/focus/launching guards, call `ProviderCommand::activate(host)`,
      and map `Done` (record use, close unless `no_close`), `Stay`, and
      `Push(ProviderStep)`; errors surface through palette error state. For
      navigation/deep links use `ProviderCommand::deep_link_step()` so a leaf
      command still requires explicit Enter/click.
-   - `ProviderCommand::data` keeps the typed legacy payload (`ScriptInfo`,
-     `Quicklink`, `Note`); core `PaletteItem.data` remains a string payload
-     because `commandeer_core::palette::ItemPayload` has no custom variants.
-3. **Own step dispatch**
+   - `CommandData` keeps typed records (`ScriptInfo`, `Quicklink`, `Note`, app,
+     clipboard, bookmark, process, monitor-input and audio-device payloads) and
+     `to_core_command()` maps them onto the additive typed `ItemPayload` variants.
+3. **Own step dispatch and Ctrl+K actions**
    - Keep the `ProviderStep` alongside/inside the palette step stack (or keyed by
      step id + instance). Convert metadata only for display via `to_core_step()`;
-     dispatch load/select/query/form/slider/highlight/exit to the matching
-     `ProviderStep` methods. Same-id `Replace` (remove steps, theme step) maps to
-     the core preserve-selection replace behavior.
+     dispatch load/select/query/form/slider/highlight/exit/live-preview to the
+     matching `ProviderStep` methods. Same-id `Replace` (remove steps, theme step)
+     maps to the core preserve-selection replace behavior.
+   - Build the action panel from `build_item_actions(&ActionContext { .. })`,
+     convert items with `to_core_action_item()`, resolve invocations with
+     `find_action(actions, &menu_path, action_id)`, and apply the returned
+     `ActionFlow` from `execute_item_action(action, host)`.
 4. **Implement `ProviderHost` in the composition root**
    - `handle(request)` is the single mapping point:
 
@@ -173,7 +230,7 @@ does not claim these steps are complete:
 | `ReadConfig` / `WriteConfig`                                      | `ConfigService::read_config` / `write_config` (atomic, preserves unknown fields and `ui_style`)                                                                                      |
 | `ReadFeatures` / `SetFeature`                                     | native preference state (`commandeer-preferences` visibility + game mode); applying game mode also re-registers the base/game hotkey; `WebSearch` toggles also refresh root commands |
 | `NewId`                                                           | UUID v4 (`uuid` already used by services)                                                                                                                                            |
-| `Confirm`                                                         | palette confirmation overlay with remembered keys (`delete-note`, `delete-quicklink`)                                                                                                |
+| `Confirm`                                                         | palette confirmation overlay with remembered keys (`delete-note`, `delete-quicklink`, `clear-clipboard-history`)                                                                     |
 | `ReadThemes`                                                      | `StoreService::read_themes` merged with built-in theme names via `theme_catalog_from_store` / `theme_catalog_names` (or native `assets/themes.json`)                                 |
 | `GetAutostart` / `SetAutostart`                                   | composition root's autostart adapter (registry-backed)                                                                                                                               |
 | `SetWindowDrag`                                                   | `commandeer_windows::window_drag::set_window_drag` on a worker; persist config only after success                                                                                    |
@@ -191,11 +248,23 @@ does not claim these steps are complete:
 | `PreviewTheme` / `ApplyTheme` / `ApplyThemeByName` / `ApplyStyle` | theme resolver (`native/src/theme.rs` + user themes; legacy `dark`/`light` names; fallback Tokyo Night) and Default-only style (missing/Default/Onix/unknown -> Default)             |
 | `DataDir`                                                         | `AppPaths::data_dir_string` (creates the data dir through the service), then `OpenPath`                                                                                              |
 | `Toast` / `RefreshCommands`                                       | palette toast surface / rebuild root command catalog                                                                                                                                 |
+| `ListApps` / `RunningAppPaths` / `RunApp`                         | app catalog adapter (`native/src/apps.rs`) / running-process match (`Windows` name normalization) / `apps::launch` on a worker; host owns TTL/cache                      |
+| `ListBookmarks`                                                   | `commandeer_files::BookmarkService::list_bookmarks` on a worker                                                                                                                      |
+| `ReadClipboardHistory` / `ClearClipboardHistory` / `PasteToPrevious` | `ClipboardDb::read_all` / `ClipboardDb::clear` / paste-to-previous flow (hides palette, writes clipboard, refocuses prior window, sends Ctrl+V; returns delivered bool) on a worker |
+| `RevealPath`                                                      | `commandeer_services::reveal_path`                                                                                                                                                   |
+| `ListProcesses` / `KillProcess`                                   | `commandeer_windows::process::{list_processes, kill_process}` on a worker                                                                                                            |
+| `ListAudioDevices` / `GetVolume` / `SetVolume` / `ToggleMute`     | `commandeer_windows::audio::{list_audio_devices, get_volume, set_volume, toggle_mute}` on a worker; mixer page uses `list_audio_sessions`/session setters                          |
+| `CachedMonitorInputs` / `ListMonitorInputs` / `SetMonitorInput`   | `commandeer_windows::monitor_input::{cached_monitor_inputs, list_monitor_inputs, set_monitor_input}` on a worker                                                                     |
+| `StartScreenshot`                                                 | native screenshot overlay start (`delay_ms` or 0), same flow as the Insert hotkey                                                                                                    |
+| `HidePalette` / `ShowHud`                                         | hide the palette window / show the HUD pill with icon (then dismiss after the reference 1 s delay)                                                                                   |
+| `ReadOverrides` / `WriteOverrides` / `SetCommandHotkey` / `ReloadCurrentStep` | `StoreService::{read_overrides, write_overrides}` (update shared override cache)/ `set_command_hotkey` semantics (validate/register/rollback/atomic write, then re-read) / re-run the current step load |
+| `GetRates`                                                        | `RatesService::get_rates` daily-cached offline fallback (synchronous from provider perspective)                                                                                      |
 
-5. **Follow-up providers**
-   - Supply Apps, Screenshot, Volume, Monitor Input, Clipboard, Processes, Tools,
-     Calculator and Bookmarks as `ProviderBucket`s once their crates/adapters are
-     wired; reject duplicates is already enforced by `build_root_catalog`.
+5. **Provider integration**
+   - All providers return typed commands/steps; convert with
+     `to_palette_item()` / `to_flat_palette_item()` and dispatch search through
+     `search_providers(query, host)`. Existing external buckets are no longer
+     needed; `validate_provider_order` rejects them.
 
 ## Known scope boundaries
 
@@ -206,20 +275,28 @@ does not claim these steps are complete:
   this crate supplies the typed requests and state transitions.
 - `System` commands model the Windows target only; Linux/macOS branch vocabulary
   and macOS permission diagnostics are intentionally omitted.
-- `CommandData::Quicklink` / `Note` are not representable in the core
-  `ItemPayload`; host dispatch should use `ProviderCommand.data` and item ids.
+- Clipboard history `Copied` metadata uses the system locale/zone formatting
+  approximation of `Date.toLocaleString()`. Calculator currency rates are
+  requested through `GetRates`; async request coalescing is modeled by
+  `commandeer_tools::CurrencyRatesState` and hosted by the daily `RatesService`.
+- App list/running-path caching TTL is host-owned; providers map the records.
+  Process/audio/monitor provider records mirror the `commandeer-windows` serde
+  records (with `From` conversions on Windows) so the host boundary stays
+  `PartialEq` and cfg-independent.
 
 ## Verification
 
 ```powershell
-$env:CARGO_TARGET_DIR="$env:TEMP\commandeer-providers-target"
-cargo test --manifest-path native/crates/providers/Cargo.toml --offline
-cargo clippy --manifest-path native/crates/providers/Cargo.toml --offline --all-targets -- -D warnings
+$env:CARGO_TARGET_DIR="C:\Users\lunat\.t3\worktrees\commandeer\.cargo-target"
+$env:CARGO_INCREMENTAL="0"
+$env:CARGO_PROFILE_DEV_DEBUG="0"
+cargo test --manifest-path native/Cargo.toml -p commandeer-providers
+cargo clippy --manifest-path native/Cargo.toml -p commandeer-providers --all-targets -- -D warnings
 ```
 
-The focused suite covers 46 synthetic cases across registry order/assembly,
-script metadata/arguments/confirmation/inline refresh, Quick Link templates/add
-/remove/URL encoding, Notes preview/copy/add/remove, Windows System commands and
-confirmations, Settings root/sub-steps/forms/paths/hotkeys/themes/sliders/feature
-gates and request ordering. No production profile, registry, clipboard, shell or
-script is touched.
+The focused suite covers 87 synthetic cases across registry order/assembly and
+failure isolation, provider search, scripts, Quick Links, Notes, System
+commands, Settings, Apps, Screenshot, Volume, Monitor Input, Clipboard,
+Processes, Tools/Calculator, Bookmarks, Ctrl+K actions/overrides, and host
+request ordering. No production profile, registry, clipboard, shell, process or
+script is touched; all host interactions use `MemoryHost`.

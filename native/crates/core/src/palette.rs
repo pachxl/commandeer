@@ -231,6 +231,46 @@ pub enum ItemPayload {
         kind: FallbackKind,
         query: String,
     },
+    App {
+        name: String,
+        path: String,
+    },
+    Clipboard {
+        id: String,
+        text: String,
+        copied_at: String,
+    },
+    Bookmark {
+        name: String,
+        url: String,
+        browser: String,
+    },
+    Quicklink {
+        id: String,
+        name: String,
+        url: String,
+        icon: Option<String>,
+    },
+    Note {
+        id: String,
+        title: String,
+        content: String,
+    },
+    Process {
+        name: String,
+        pids: Vec<u32>,
+        memory: u64,
+        exe_path: Option<String>,
+    },
+    MonitorInput {
+        monitor_id: String,
+        value: u8,
+    },
+    AudioDevice {
+        id: String,
+        name: String,
+        is_default: bool,
+    },
 }
 
 /// Per-command user override relevant to palette item visibility/selection.
