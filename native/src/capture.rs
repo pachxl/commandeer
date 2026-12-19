@@ -1,90 +1,210 @@
 //! Native virtual-desktop capture, selection, and annotation.
+//!
+//! Coordinates and interaction rules mirror `ScreenshotOverlay.tsx`; capture,
+//! save naming, crop clamping, clipboard, and the Win32 window lifecycle
+//! mirror the Windows paths of `src-tauri/src/commands/screenshot.rs`.
 
 mod frame;
+mod geometry;
+mod platform;
 mod raster;
+mod state;
+#[cfg(test)]
+mod tests;
+mod ui;
 
-use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, sync::Arc, time::Duration};
 
 use gpui::{
-    App, Bounds, Context, CursorStyle, FocusHandle, KeyBinding, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, Task, Window,
-    WindowHandle, WindowKind, WindowOptions, actions, canvas, div, fill, img, point, prelude::*,
-    px, rgb, rgba,
+    App, Bounds, Context, FocusHandle, KeyBinding, KeyDownEvent, KeyUpEvent, ModifiersChangedEvent,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Subscription, Task, Window,
+    WindowHandle, WindowKind, WindowOptions, actions, prelude::*,
 };
 use windows::Win32::{
-    Foundation::HWND,
-    Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
     System::Com::CoTaskMemFree,
-    UI::{
-        Shell::{FOLDERID_Pictures, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath},
-        WindowsAndMessaging::{
-            HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
-        },
-    },
+    UI::Shell::{FOLDERID_Pictures, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath},
 };
 
 use crate::shell;
 use frame::DesktopFrame;
+use state::{DownAction, FinishSnapshot, OverlayState};
 
 actions!(capture, [Cancel, Undo, Finish]);
 
-#[derive(Clone, Copy)]
-struct Region {
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
-#[derive(Clone)]
-struct StrokeAnnotation {
-    points: Vec<[f64; 2]>,
-    stroke: f64,
+#[derive(Clone, Debug)]
+pub struct StrokeAnnotation {
+    pub points: Vec<[f64; 2]>,
+    pub stroke: f64,
+}
+
+pub(super) struct FinishJob {
+    pub frame: DesktopFrame,
+    pub region: Region,
+    pub annotations: Vec<StrokeAnnotation>,
+    pub copy_color: Option<String>,
+}
+
+type SaveFn = Arc<dyn Fn(FinishJob) -> Result<PathBuf, String> + Send + Sync>;
+type CaptureFn = Arc<dyn Fn() -> anyhow::Result<DesktopFrame> + Send + Sync>;
+
+struct RestoreSnapshot {
+    frame: DesktopFrame,
+    selection: Bounds<Pixels>,
+    strokes: Vec<Vec<Point<Pixels>>>,
+    copy_color: Option<String>,
 }
 
 pub struct Overlay {
     focus: FocusHandle,
     frame: Option<DesktopFrame>,
-    origin: Option<Point<Pixels>>,
-    pointer: Point<Pixels>,
-    selection: Option<Bounds<Pixels>>,
-    strokes: Vec<Vec<Point<Pixels>>>,
-    drawing: bool,
-    alt: bool,
-    saving: bool,
+    state: OverlayState,
     capturing: bool,
     generation: u64,
-    error: Option<String>,
+    presentation: u64,
+    restore: Option<RestoreSnapshot>,
+    save: SaveFn,
+    capture: CaptureFn,
+    alt_tx: async_channel::Sender<platform::AltSignal>,
+    _alt_task: Task<()>,
+    _subscriptions: Vec<Subscription>,
+    was_active: bool,
 }
 
 impl Overlay {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::create(
+            window,
+            cx,
+            None,
+            default_save(),
+            Arc::new(frame::capture_desktop),
+        )
+    }
+
+    fn create(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        frame: Option<DesktopFrame>,
+        save: SaveFn,
+        capture: CaptureFn,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        let (alt_tx, alt_rx) = async_channel::unbounded();
+        let alt_task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(signal) = alt_rx.recv().await {
+                let _ = this.update_in(cx, |this, window, cx| match signal {
+                    platform::AltSignal::Down => this.set_alt(true, window, cx),
+                    platform::AltSignal::Up => this.set_alt(false, window, cx),
+                });
+            }
+        });
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.window_activation_changed(window, cx);
+        });
+        let blur = cx.on_blur(&focus, window, |this, _window, cx| {
+            this.clear_alt(cx);
+        });
         Self {
-            focus: cx.focus_handle(),
-            frame: None,
-            origin: None,
-            pointer: Point::default(),
-            selection: None,
-            strokes: Vec::new(),
-            drawing: false,
-            alt: false,
-            saving: false,
+            focus,
+            frame,
+            state: OverlayState::new(),
             capturing: false,
             generation: 0,
-            error: None,
+            presentation: 0,
+            restore: None,
+            save,
+            capture,
+            alt_tx,
+            _alt_task: alt_task,
+            _subscriptions: vec![activation, blur],
+            was_active: false,
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn new_for_test(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        frame: DesktopFrame,
+        save: SaveFn,
+    ) -> Self {
+        let overlay = Self::create(
+            window,
+            cx,
+            Some(frame),
+            save,
+            Arc::new(|| -> anyhow::Result<DesktopFrame> {
+                anyhow::bail!("unexpected real capture in test")
+            }),
+        );
+        window.focus(&overlay.focus, cx);
+        overlay
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_test_with_capture(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        frame: DesktopFrame,
+        save: SaveFn,
+        capture: CaptureFn,
+    ) -> Self {
+        let overlay = Self::create(window, cx, Some(frame), save, capture);
+        window.focus(&overlay.focus, cx);
+        overlay
+    }
+
+    /// Trigger a fresh capture. A re-trigger supersedes any pending save,
+    /// restored failure state, or older frame once the previous capture is no
+    /// longer in flight.
     pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.capturing || self.saving {
+        self.start_after(0, window, cx);
+    }
+
+    /// Like [`Self::start`], but honors an explicit delay (matching the
+    /// reference `start_screenshot(delay_ms)` command). When the overlay itself
+    /// was visible, the hide-then-capture delay is raised to 220 ms so the
+    /// compositor can unmap it before GDI freezes the screen.
+    pub fn start_after(&mut self, delay_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.capturing {
             return;
         }
-        self.cancel(window, cx);
+        let was_visible = self.frame.is_some()
+            || self.restore.is_some()
+            || shell::window_id(window).is_ok_and(shell::is_visible);
+        self.generation = self.generation.wrapping_add(1);
+        self.presentation = self.presentation.wrapping_add(1);
+        let pointer = self.state.pointer;
+        self.state.reset_for_new_capture();
+        self.state.pointer = pointer;
+        self.restore = None;
+        self.frame = None;
         self.capturing = true;
+        shell::hide(window);
+        cx.notify();
+
+        let delay_ms = if was_visible {
+            delay_ms.max(220)
+        } else {
+            delay_ms
+        };
         let generation = self.generation;
-        let worker = cx
-            .background_executor()
-            .spawn(async { frame::capture_desktop() });
+        let executor = cx.background_executor().clone();
+        let capture = self.capture.clone();
+        let worker = cx.background_executor().spawn(async move {
+            if delay_ms > 0 {
+                executor.timer(Duration::from_millis(delay_ms)).await;
+            }
+            capture()
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = worker.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -92,31 +212,10 @@ impl Overlay {
                     return;
                 }
                 this.capturing = false;
-                match result.and_then(|frame| show_cloaked(window, &frame).map(|id| (frame, id))) {
-                    Ok((frame, id)) => {
+                match result {
+                    Ok(frame) => {
                         this.frame = Some(frame);
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                        // The first mapped draw runs behind the cloak. A second
-                        // tick reveals only the capture still owning this surface.
-                        let view = cx.entity().downgrade();
-                        window.on_next_frame(move |window, _| {
-                            window.on_next_frame(move |_, cx| {
-                                if view
-                                    .read_with(cx, |view, _| {
-                                        view.generation == generation && view.frame.is_some()
-                                    })
-                                    .unwrap_or(false)
-                                {
-                                    if let Err(error) = cloak(id, false) {
-                                        eprintln!("screenshot reveal: {error:#}");
-                                    }
-                                    unsafe {
-                                        let _ = SetForegroundWindow(HWND(id as *mut _));
-                                    }
-                                }
-                            });
-                        });
+                        this.show_overlay(window, cx);
                     }
                     Err(error) => eprintln!("screenshot capture: {error:#}"),
                 }
@@ -125,279 +224,256 @@ impl Overlay {
         .detach();
     }
 
+    /// Map and focus the overlay behind DWM cloaking, then reveal only after
+    /// two frames when the surface still belongs to this presentation.
+    fn show_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(frame) = self.frame.clone() else {
+            return;
+        };
+        self.presentation = self.presentation.wrapping_add(1);
+        let presentation = self.presentation;
+        let generation = self.generation;
+        window.focus(&self.focus, cx);
+        cx.notify();
+        let Ok(id) = shell::window_id(window) else {
+            return;
+        };
+        platform::set_alt_sender(self.alt_tx.clone());
+        if let Err(error) = platform::show_cloaked(id, &frame) {
+            eprintln!("screenshot show: {error:#}");
+            return;
+        }
+        let view = cx.entity().downgrade();
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |_, cx| {
+                let reveal_now = view
+                    .read_with(cx, |view, _| {
+                        view.generation == generation
+                            && view.presentation == presentation
+                            && view.frame.is_some()
+                            && !view.state.saving
+                    })
+                    .unwrap_or(false);
+                if reveal_now {
+                    platform::reveal(id);
+                }
+            });
+        });
+    }
+
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.state.saving || self.frame.is_none() {
             return;
         }
         self.generation = self.generation.wrapping_add(1);
+        self.presentation = self.presentation.wrapping_add(1);
+        self.state.reset();
+        self.restore = None;
         self.frame = None;
-        self.origin = None;
-        self.selection = None;
-        self.strokes.clear();
-        self.drawing = false;
-        self.capturing = false;
-        self.alt = false;
-        self.error = None;
         shell::hide(window);
         cx.notify();
     }
 
-    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || self.frame.is_none() {
+    fn finish(&mut self, copy_color: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.saving {
             return;
         }
-        self.pointer = event.position;
-        if let Some(selection) = self.selection {
-            if selection.contains(&event.position) {
-                if event.modifiers.alt {
-                    let color = self.color(window);
-                    self.finish(color, window, cx);
-                } else {
-                    self.drawing = true;
-                    self.strokes.push(vec![event.position]);
-                }
-            }
-        } else {
-            self.origin = Some(event.position);
-        }
-        cx.notify();
-    }
-
-    fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.pointer = event.position;
-        self.alt = event.modifiers.alt;
-        if self.drawing
-            && let Some(stroke) = self.strokes.last_mut()
-        {
-            stroke.push(event.position);
-        }
-        cx.notify();
-    }
-
-    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.pointer = event.position;
-        if let Some(origin) = self.origin.take() {
-            let bounds = rectangle(origin, self.pointer);
-            if bounds.size.width >= px(2.) && bounds.size.height >= px(2.) {
-                self.selection = Some(bounds);
-            }
-        }
-        self.drawing = false;
-        cx.notify();
-    }
-
-    fn color(&self, window: &Window) -> Option<String> {
-        let frame = self.frame.as_ref()?;
-        let [x, y] = frame_point(self.pointer, window, frame);
-        Some(frame.color(x as u32, y as u32))
-    }
-
-    fn finish(&mut self, color: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(frame), Some(selection)) = (self.frame.clone(), self.selection) else {
+        let Some(frame) = self.frame.clone() else {
             return;
         };
-        if self.saving {
+        let Some(snapshot) = self.state.begin_finish() else {
             return;
-        }
-        let [x, y] = frame_point(selection.origin, window, &frame);
-        let [right, bottom] = frame_point(selection.bottom_right(), window, &frame);
-        let region = Region {
-            x: x.floor() as u32,
-            y: y.floor() as u32,
-            width: (right.ceil() - x.floor()) as u32,
-            height: (bottom.ceil() - y.floor()) as u32,
         };
-        let strokes: Vec<_> = self
-            .strokes
-            .iter()
-            .map(|points| StrokeAnnotation {
-                points: points
-                    .iter()
-                    .map(|p| frame_point(*p, window, &frame))
-                    .collect(),
-                stroke: 4.0,
-            })
-            .collect();
-        self.saving = true;
-        self.error = None;
-        cx.notify();
-        let worker = cx.background_executor().spawn(async move {
-            let dir = screenshot_directory()?;
-            frame.save_and_copy(region, &strokes, color, &dir)
+        let viewport = window.viewport_size();
+        let region = geometry::region_from_selection(
+            snapshot.selection,
+            viewport,
+            frame.width,
+            frame.height,
+        );
+        let annotations = geometry::annotations_from_strokes(
+            &snapshot.strokes,
+            viewport,
+            frame.width,
+            frame.height,
+        );
+        let generation = self.generation;
+        self.presentation = self.presentation.wrapping_add(1);
+        self.restore = Some(RestoreSnapshot {
+            frame: frame.clone(),
+            selection: snapshot.selection,
+            strokes: snapshot.strokes,
+            copy_color: copy_color.clone(),
         });
+        self.frame = None;
+        shell::hide(window);
+        cx.notify();
+
+        let save = self.save.clone();
+        let job = FinishJob {
+            frame,
+            region,
+            annotations,
+            copy_color,
+        };
+        let worker = cx.background_executor().spawn(async move { save(job) });
         cx.spawn_in(window, async move |this, cx| {
             let result = worker.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.saving = false;
-                match result {
-                    Ok(_) => this.cancel(window, cx),
-                    Err(error) => {
-                        this.error = Some(error.to_string());
-                        cx.notify();
-                    }
+                if this.generation != generation {
+                    return;
                 }
+                this.complete_finish(result, window, cx);
             });
         })
         .detach();
     }
-}
 
-impl Render for Overlay {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let frame = self.frame.as_ref().map(|frame| frame.image.clone());
-        let selection = self
-            .selection
-            .or_else(|| self.origin.map(|origin| rectangle(origin, self.pointer)));
-        let strokes = self.strokes.clone();
-        let picker = (self.alt && self.selection.is_some())
-            .then(|| self.color(window))
-            .flatten();
-        div()
-            .id("screenshot")
-            .key_context("Screenshot")
-            .track_focus(&self.focus)
-            .size_full()
-            .relative()
-            .overflow_hidden()
-            .cursor(CursorStyle::Crosshair)
-            .on_action(cx.listener(|this, _: &Cancel, window, cx| this.cancel(window, cx)))
-            .on_action(cx.listener(|this, _: &Undo, _, cx| {
-                this.strokes.pop();
-                this.drawing = false;
+    fn complete_finish(
+        &mut self,
+        result: Result<PathBuf, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(_) => {
+                self.state.finish_succeeded();
+                self.restore = None;
                 cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &Finish, window, cx| this.finish(None, window, cx)))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
-            .on_mouse_move(cx.listener(Self::mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
-            .on_modifiers_changed(cx.listener(
-                |this, event: &gpui::ModifiersChangedEvent, _, cx| {
-                    this.alt = event.modifiers.alt;
-                    cx.notify();
-                },
-            ))
-            .children(frame.map(|frame| {
-                img(frame)
-                    .absolute()
-                    .size_full()
-                    .object_fit(ObjectFit::Fill)
-            }))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, _| {
-                        let veil = rgba(0x00000068);
-                        if let Some(selection) = selection {
-                            for panel in [
-                                rectangle(bounds.origin, point(bounds.right(), selection.top())),
-                                rectangle(
-                                    point(bounds.left(), selection.bottom()),
-                                    bounds.bottom_right(),
-                                ),
-                                rectangle(
-                                    point(bounds.left(), selection.top()),
-                                    point(selection.left(), selection.bottom()),
-                                ),
-                                rectangle(
-                                    point(selection.right(), selection.top()),
-                                    point(bounds.right(), selection.bottom()),
-                                ),
-                            ] {
-                                window.paint_quad(fill(panel, veil));
-                            }
-                            window.with_content_mask(
-                                Some(gpui::ContentMask { bounds: selection }),
-                                |window| {
-                                    for stroke in &strokes {
-                                        let Some((&first, rest)) = stroke.split_first() else {
-                                            continue;
-                                        };
-                                        let mut builder = PathBuilder::stroke(px(4.));
-                                        builder.move_to(first);
-                                        for point in rest {
-                                            builder.line_to(*point);
-                                        }
-                                        if rest.is_empty() {
-                                            builder.line_to(first + point(px(0.1), px(0.1)));
-                                        }
-                                        if let Ok(path) = builder.build() {
-                                            window.paint_path(path, rgb(0xff3b30));
-                                        }
-                                    }
-                                },
-                            );
-                        } else {
-                            window.paint_quad(fill(bounds, veil));
-                        }
-                    },
-                )
-                .absolute()
-                .size_full(),
-            )
-            .children(picker.map(|color| {
-                div()
-                    .absolute()
-                    .left(self.pointer.x + px(12.))
-                    .top(self.pointer.y + px(14.))
-                    .bg(rgb(0x171821))
-                    .text_color(rgb(0xffffff))
-                    .p(px(6.))
-                    .child(color)
-            }))
-            .children(self.selection.map(|region| {
-                div()
-                    .id("capture-toolbar")
-                    .absolute()
-                    .flex()
-                    .gap(px(8.))
-                    .p(px(6.))
-                    .top((region.bottom() + px(6.)).min(window.viewport_size().height - px(37.)))
-                    .left((region.right() - px(145.)).max(px(0.)))
-                    .rounded(px(5.))
-                    .bg(rgb(0x1a1b26))
-                    .text_color(rgb(0xffffff))
-                    .text_size(px(12.))
-                    .child(
-                        div()
-                            .id("save")
-                            .cursor_pointer()
-                            .child(if self.saving {
-                                "Saving…"
-                            } else {
-                                "Save  ↵"
-                            })
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.finish(None, window, cx)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("undo")
-                            .cursor_pointer()
-                            .child("Undo")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.strokes.pop();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("cancel")
-                            .cursor_pointer()
-                            .child("Cancel")
-                            .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
-                    )
-            }))
-            .children(self.error.clone().map(|error| {
-                div()
-                    .absolute()
-                    .top(px(16.))
-                    .left(px(16.))
-                    .p(px(10.))
-                    .bg(rgb(0x41202a))
-                    .text_color(rgb(0xffffff))
-                    .child(error)
-            }))
+            }
+            Err(error) => {
+                let Some(restore) = self.restore.take() else {
+                    self.state.finish_succeeded();
+                    return;
+                };
+                let snapshot = FinishSnapshot {
+                    selection: restore.selection,
+                    strokes: restore.strokes,
+                };
+                self.state
+                    .finish_failed(snapshot, &error, restore.copy_color);
+                self.frame = Some(restore.frame);
+                self.show_overlay(window, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn undo_action(&mut self, cx: &mut Context<Self>) {
+        self.state.undo();
+        cx.notify();
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.frame.is_none() || self.state.saving {
+            return;
+        }
+        match self.state.mouse_down(event.position, event.modifiers.alt) {
+            DownAction::SampleAndFinish(position) => {
+                if let Some(frame) = self.frame.clone() {
+                    let (x, y) = geometry::sample_pixel(
+                        position,
+                        window.viewport_size(),
+                        frame.width,
+                        frame.height,
+                    );
+                    let color = frame.color(x, y);
+                    self.finish(Some(color), window, cx);
+                }
+            }
+            DownAction::StartDrag | DownAction::StartStroke => cx.notify(),
+            DownAction::Ignored => {}
+        }
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.mouse_move(event.position, event.modifiers.alt);
+        if self.state.needs_sample() {
+            self.sample_picker(window);
+        }
+        cx.notify();
+    }
+
+    fn mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.mouse_up(event.position);
+        cx.notify();
+    }
+
+    fn modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_alt(event.modifiers.alt, window, cx);
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "alt" {
+            window.prevent_default();
+            if !event.is_held {
+                self.set_alt(true, window, cx);
+            }
+        }
+    }
+
+    fn key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "alt" {
+            self.set_alt(false, window, cx);
+        }
+    }
+
+    fn set_alt(&mut self, held: bool, window: &Window, cx: &mut Context<Self>) {
+        if held {
+            if self.frame.is_some() {
+                let sample = self.state.alt_down();
+                if sample {
+                    self.sample_picker(window);
+                }
+                cx.notify();
+            }
+        } else if self.state.alt_held {
+            self.state.alt_up();
+            cx.notify();
+        }
+    }
+
+    fn clear_alt(&mut self, cx: &mut Context<Self>) {
+        if self.state.alt_held {
+            self.state.alt_up();
+            cx.notify();
+        }
+    }
+
+    fn sample_picker(&mut self, window: &Window) {
+        let Some(pointer) = self.state.pointer else {
+            return;
+        };
+        let Some(frame) = self.frame.as_ref() else {
+            return;
+        };
+        let (x, y) =
+            geometry::sample_pixel(pointer, window.viewport_size(), frame.width, frame.height);
+        self.state.pick_color = Some(frame.color(x, y));
+    }
+
+    fn window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.is_window_active() {
+            self.was_active = true;
+            return;
+        }
+        let was_active = std::mem::replace(&mut self.was_active, false);
+        let had_alt = self.state.alt_held;
+        self.state.alt_up();
+        if was_active
+            && self.frame.is_some()
+            && !self.state.saving
+            && std::env::var_os("COMMANDEER_NO_AUTOHIDE").is_none()
+        {
+            self.cancel(window, cx);
+        } else if had_alt {
+            cx.notify();
+        }
     }
 }
 
@@ -418,53 +494,17 @@ pub fn open(cx: &mut App) -> Task<anyhow::Result<WindowHandle<Overlay>>> {
             is_minimizable: false,
             ..Default::default()
         },
-        |_, cx| cx.new(Overlay::new),
+        |window, cx| cx.new(|cx| Overlay::new(window, cx)),
     )
 }
 
-fn rectangle(a: Point<Pixels>, b: Point<Pixels>) -> Bounds<Pixels> {
-    Bounds::from_corners(
-        point(a.x.min(b.x), a.y.min(b.y)),
-        point(a.x.max(b.x), a.y.max(b.y)),
-    )
-}
-
-fn frame_point(pointer: Point<Pixels>, window: &Window, frame: &DesktopFrame) -> [f64; 2] {
-    let viewport = window.viewport_size();
-    [
-        f64::from((pointer.x / viewport.width).clamp(0., 1.)) * f64::from(frame.width),
-        f64::from((pointer.y / viewport.height).clamp(0., 1.)) * f64::from(frame.height),
-    ]
-}
-
-fn cloak(id: isize, hidden: bool) -> anyhow::Result<()> {
-    let state = u32::from(hidden);
-    unsafe {
-        DwmSetWindowAttribute(
-            HWND(id as *mut _),
-            DWMWA_CLOAK,
-            (&raw const state).cast(),
-            4,
-        )?;
-    }
-    Ok(())
-}
-
-fn show_cloaked(window: &Window, frame: &DesktopFrame) -> anyhow::Result<isize> {
-    let id = shell::window_id(window)?;
-    cloak(id, true)?;
-    unsafe {
-        SetWindowPos(
-            HWND(id as *mut _),
-            Some(HWND_TOPMOST),
-            frame.origin.0,
-            frame.origin.1,
-            frame.width as i32,
-            frame.height as i32,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE,
-        )?;
-    }
-    Ok(id)
+fn default_save() -> SaveFn {
+    Arc::new(|job: FinishJob| {
+        let directory = screenshot_directory().map_err(|error| error.to_string())?;
+        job.frame
+            .save_and_copy(job.region, &job.annotations, job.copy_color, &directory)
+            .map_err(|error| error.to_string())
+    })
 }
 
 fn screenshot_directory() -> anyhow::Result<PathBuf> {
