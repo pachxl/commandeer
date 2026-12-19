@@ -366,7 +366,7 @@ fn hwnd(window: &Window) -> anyhow::Result<HWND> {
     Ok(HWND(raw.hwnd.get() as *mut _))
 }
 
-fn set_foreground(window: HWND) {
+pub(crate) fn set_foreground(window: HWND) {
     unsafe {
         if SetForegroundWindow(window).as_bool() {
             return;

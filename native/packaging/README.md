@@ -110,7 +110,11 @@ runs before file staging, registry writes or any file replacement:
    ```
 
 3. Any failure to extract/start the helper or any non-zero exit code sets NSIS
-   error level `2` and aborts. Only helper exit code `0` counts as success.
+   error level `2` and aborts. Only helper exit code `0` counts as success. When
+   the helper exits non-zero, its report is copied from `$PLUGINSDIR` to
+   `$TEMP\commandeer-preflight-report.json` and the failure message names that
+   path. A cancelled "close the running app" prompt aborts directly, without
+   offering to skip the preference import.
 4. The old app is **not uninstalled** by this package at any point. The
    helper must treat the old app as read-only (except for writing its
    report/handoff artifacts) and must not delete, replace or uninstall it. If

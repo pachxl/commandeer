@@ -68,7 +68,6 @@ pub struct MigrationReport {
 #[serde(rename_all = "camelCase")]
 pub struct ErrorReport {
     pub code: String,
-    pub message: String,
 }
 
 impl ReportDocument {
@@ -127,9 +126,10 @@ impl ReportDocument {
             migration: None,
             warnings: Vec::new(),
             ignored_entries: 0,
+            // Only the stable error code is persisted: Display text can embed
+            // raw values from malformed JSON, which a saved report must not keep.
             error: Some(ErrorReport {
                 code: error.code().to_string(),
-                message: error.to_string(),
             }),
         }
     }

@@ -12,8 +12,8 @@ use windows::Win32::{
         Dwm::DwmFlush,
         Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
-            CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HDC, ROP_CODE,
-            ReleaseDC, SRCCOPY, SelectObject,
+            CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HDC,
+            ROP_CODE, ReleaseDC, SRCCOPY, SelectObject,
         },
     },
     UI::WindowsAndMessaging::{
@@ -103,6 +103,8 @@ pub fn capture_desktop() -> anyhow::Result<DesktopFrame> {
             )
             .map_err(anyhow::Error::from)
             .map(|()| {
+                // Make sure GDI has finished writing the DIB before reading it.
+                let _ = GdiFlush();
                 let mut pixels = std::slice::from_raw_parts(bits.cast::<u8>(), size).to_vec();
                 for pixel in pixels.as_chunks_mut::<4>().0 {
                     pixel[3] = 255;

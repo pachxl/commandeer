@@ -16,6 +16,7 @@ use crate::{
     tray::Tray,
     usage_panels::UsagePanels,
     views::DetailContent,
+    window_frame,
 };
 
 impl Palette {
@@ -123,6 +124,9 @@ impl Palette {
         palette.layout_height = desired;
         palette.runtime.set_height(desired);
         if palette.os_shell && palette.window_id != 0 {
+            if let Err(error) = window_frame::use_borderless_popup(palette.window_id) {
+                eprintln!("palette frame: {error:#}");
+            }
             if let Some(transparency) = palette.transparency
                 && let Err(error) = shell::set_transparency(palette.window_id, transparency)
             {

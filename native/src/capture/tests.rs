@@ -529,6 +529,59 @@ fn window_deactivation_clears_the_picker_and_cancels() {
 }
 
 #[test]
+fn close_request_cancels_overlay_without_closing_window_and_ignores_saving() {
+    let mut cx = TestAppContext::single();
+    let queue = SaveQueue::new(vec![Ok(PathBuf::from("C:/synthetic/next.png"))]);
+    let capture_calls = Arc::new(AtomicUsize::new(0));
+    let capture: CaptureFn = {
+        let capture_calls = capture_calls.clone();
+        Arc::new(move || {
+            capture_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(synthetic_frame(800, 600))
+        })
+    };
+    let window = cx.open_window(size(px(800.), px(600.)), |window, cx| {
+        Overlay::new_for_test_with_capture(
+            window,
+            cx,
+            synthetic_frame(800, 600),
+            queue.save_fn(),
+            capture,
+        )
+    });
+    let overlay = window.root(&mut cx).unwrap();
+    let any: AnyWindowHandle = window.into();
+    let mut visual = VisualTestContext::from_window(any, &cx);
+
+    assert!(frame_present(&overlay, &mut visual));
+    // Alt+F4 (WM_CLOSE) cancels like Escape, but the window survives.
+    assert!(!visual.simulate_close());
+    assert!(!frame_present(&overlay, &mut visual));
+    assert!(!visual.simulate_close());
+
+    // The surviving window accepts a new capture.
+    visual.update(|window, cx| {
+        overlay.update(cx, |overlay, cx| overlay.start_after(0, window, cx));
+    });
+    visual.run_until_parked();
+    assert_eq!(capture_calls.load(Ordering::SeqCst), 1);
+    assert!(frame_present(&overlay, &mut visual));
+
+    // A close request while saving is ignored and lets the save complete.
+    drag(&mut visual, p(100., 100.), p(300., 200.));
+    assert!(selection(&overlay, &mut visual).is_some());
+    visual.update(|window, cx| {
+        window.dispatch_action(Finish.boxed_clone(), cx);
+    });
+    assert!(visual.update(|_, app| overlay.read(app).state.saving));
+    assert!(!visual.simulate_close());
+    assert!(visual.update(|_, app| overlay.read(app).state.saving));
+    visual.run_until_parked();
+    assert!(!visual.update(|_, app| overlay.read(app).state.saving));
+    assert_eq!(queue.jobs().len(), 1);
+}
+
+#[test]
 fn toolbar_clicks_never_start_a_stroke() {
     let mut cx = TestAppContext::single();
     let queue = SaveQueue::new(vec![]);

@@ -66,7 +66,7 @@ unsafe extern "system" fn indicator_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-pub(super) unsafe fn create_indicator(hinst: HINSTANCE) {
+pub(super) unsafe fn create_indicator(hinst: HINSTANCE) -> Option<HWND> {
     let class = w!("CommandeerDragQuadrant");
     let wc = WNDCLASSW {
         lpfnWndProc: Some(indicator_proc),
@@ -91,20 +91,34 @@ pub(super) unsafe fn create_indicator(hinst: HINSTANCE) {
         hinst,
         None,
     );
-    let Ok(hwnd) = hwnd else { return };
+    let Ok(hwnd) = hwnd else {
+        return None;
+    };
     IND_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+    IND_VISIBLE.store(false, Ordering::Relaxed);
+    IND_TARGET.store(0, Ordering::Relaxed);
     IND_LL.store(i32::MIN, Ordering::Relaxed);
     IND_LACT.store(i32::MIN, Ordering::Relaxed);
     SetTimer(hwnd, IND_TIMER, 16, None);
+    Some(hwnd)
 }
 
-pub(super) unsafe fn destroy_indicator() {
-    IND_VISIBLE.store(false, Ordering::Relaxed);
-    IND_TARGET.store(0, Ordering::Relaxed);
-    let hwnd = HWND(IND_HWND.swap(0, Ordering::Relaxed) as *mut _);
-    if !hwnd.0.is_null() {
-        let _ = DestroyWindow(hwnd);
+/// Destroy only the indicator created by this hook thread. An older hook
+/// thread can outlive `disable`'s bounded wait after a newer session has
+/// already created its own indicator, so never touch the newer window or its
+/// global state.
+pub(super) unsafe fn destroy_indicator(indicator: Option<HWND>) {
+    let Some(hwnd) = indicator else {
+        return;
+    };
+    if IND_HWND
+        .compare_exchange(hwnd.0 as isize, 0, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        IND_VISIBLE.store(false, Ordering::Relaxed);
+        IND_TARGET.store(0, Ordering::Relaxed);
     }
+    let _ = DestroyWindow(hwnd);
 }
 
 pub(super) unsafe fn hide_indicator() {

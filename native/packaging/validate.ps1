@@ -246,6 +246,9 @@ try {
   Assert-True (-not [regex]::IsMatch($installerText, '(?i)\b(msiexec\s+/x|ExecWait[^\r\n]*uninstall|UninstallString[^\r\n]*/UPDATE)')) 'installer must not invoke an old uninstaller'
   Assert-True (-not $installerText.Contains('WebView2')) 'native package must not depend on WebView2'
   Assert-True $installerText.Contains('commandeer-preflight.exe" --preflight --install-dir "$INSTDIR"') 'installer must invoke the preflight exporter before replacing files'
+  Assert-True ($installerText.Contains('CopyFiles /SILENT "$PLUGINSDIR\commandeer-preflight-report.json" "$TEMP"')) 'failed preflight report must be copied out of the temporary plugin directory'
+  Assert-True ($installerText -match '(?s)CopyFiles /SILENT "\$PLUGINSDIR\\commandeer-preflight-report\.json" "\$TEMP".*?StrCpy \$R9 "[^"\r\n]*\$TEMP\\commandeer-preflight-report\.json"') 'preflight failure message must name the preserved report path'
+  Assert-True ($installerText -match '(?s)Delete "\$PLUGINSDIR\\commandeer-preflight\.exe".*?Goto preflight_fatal') 'a cancelled process close during preflight must abort directly without the leftover-import prompt'
   $buildText = [System.IO.File]::ReadAllText($buildPath)
   Assert-True (-not [regex]::IsMatch($buildText, '(?i)(Registry::|Get-ItemProperty|reg\.exe|\breg\s+query\b|Start-Process)')) 'build script must not access the registry or launch installers'
   Assert-True $buildText.Contains('--features production-profile') 'native build must enable the production-profile feature'

@@ -32,12 +32,6 @@ its engine, the screenshot overlay and the visual parity harness.
 
 ## In progress
 
-- The branch from the task "Fix capture, window drag and installer review
-  findings", based on `df5e689`: eleven fixes from the second review.
-  `git worktree list` shows its worktree. Merge it with `git merge --no-ff`, then
-  apply `window_frame::use_borderless_popup` to every other PopUp window. GPUI
-  creates them with a hidden caption that takes 8 px from the left, right and
-  bottom of the client area.
 - The independent review of the palette, the engine, and the preflight files
   `extractor.rs`, `profile.rs` and `webview2.rs`.
 
@@ -75,7 +69,7 @@ cargo test --workspace
 powershell -File packaging/validate.ps1
 ```
 
-The last full run, at the palette merge, had 690 passing tests. The C: drive has only
+The last full run, after the second review's fixes, had 692 passing tests. The C: drive has only
 about 8 GB free, so avoid release builds and extra target directories.
 
 ## Keeping this document current
