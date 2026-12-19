@@ -1,0 +1,32 @@
+[package]
+name = "commandeer-engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+async-channel = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+commandeer-core = { path = "../core" }
+commandeer-files = { path = "../files" }
+commandeer-preferences = { path = "../preferences" }
+commandeer-providers = { path = "../providers" }
+commandeer-services = { path = "../services" }
+commandeer-tools = { path = "../tools" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+commandeer-windows = { path = "../windows" }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"

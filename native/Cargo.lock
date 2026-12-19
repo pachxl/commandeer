@@ -416,6 +416,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "commandeer-engine"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "chrono",
+ "commandeer-core",
+ "commandeer-files",
+ "commandeer-preferences",
+ "commandeer-providers",
+ "commandeer-services",
+ "commandeer-tools",
+ "commandeer-windows",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "walkdir",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "commandeer-files"
 version = "0.1.0"
 dependencies = [

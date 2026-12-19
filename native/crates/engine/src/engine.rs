@@ -1,0 +1,2167 @@
+//! Palette orchestration engine connecting the pure reducer to typed providers
+//! and injected services. GPUI-free.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use async_channel::{Receiver, Sender};
+use commandeer_core::palette::{
+    CacheKey, Command, Effect, FIND_DEBOUNCE_MS, ItemId, Key, KeyEvent, LivePreview,
+    OperationOutcome, PROVIDER_DEBOUNCE_MS, PaletteAction, PaletteItem, PaletteState, PaletteView,
+    RequestId, RequestLane, SessionId, Step, StepId, StepInstanceId, StepResult,
+};
+use commandeer_providers::actions::ActionFlow;
+use commandeer_providers::host::ProviderHost;
+use commandeer_providers::model::{ProviderCommand, ProviderStep, ProviderStepResult, ToastTone};
+use commandeer_providers::scripts::{InlineScript, inline_scripts};
+use commandeer_providers::{
+    ActionContext, FeatureFlags, FeatureToggle, build_item_actions, execute_action,
+    execute_item_action, find_action, load_root_catalog, search_providers,
+};
+use commandeer_services::CommandOverride as StoreCommandOverride;
+
+use crate::catalog::Catalog;
+use crate::host::{NativeHost, UiReply, UiRequest};
+use crate::services::HostServices;
+use crate::view_model::{
+    ViewModel, ViewModelCache, ViewModelInput, compute, flat_cache_items, root_cache_items,
+    root_tools_preview,
+};
+
+#[derive(Debug)]
+pub enum EngineEvent {
+    Action(PaletteAction),
+    UiRequest(UiRequest),
+    CatalogChanged {
+        revision: u64,
+    },
+    InlineOutput {
+        key: String,
+        output: Result<String, String>,
+    },
+    SliderFailed {
+        session: SessionId,
+        step_id: StepId,
+        step_instance: StepInstanceId,
+        error: String,
+    },
+    FeaturesChanged(FeatureFlags),
+    UsageChanged,
+}
+
+#[derive(Default)]
+struct RequestState {
+    flags: HashMap<RequestId, Arc<AtomicBool>>,
+    latest: HashMap<RequestLane, RequestId>,
+}
+
+fn replaceable_lane(lane: RequestLane) -> bool {
+    matches!(
+        lane,
+        RequestLane::StepLoad
+            | RequestLane::FolderLoad
+            | RequestLane::GlobalFind
+            | RequestLane::ProviderSearch
+            | RequestLane::SliderLoad
+    )
+}
+
+#[derive(Default)]
+struct CatalogRefreshState {
+    generation: u64,
+    running: bool,
+}
+
+enum InteractionOp {
+    Highlight {
+        instance: StepInstanceId,
+        step: ProviderStep,
+        item: Box<PaletteItem>,
+    },
+    Slider {
+        session: SessionId,
+        step_id: StepId,
+        instance: StepInstanceId,
+        step: ProviderStep,
+        value: f64,
+    },
+    Exit {
+        step: ProviderStep,
+    },
+}
+
+struct InteractionState {
+    queue: VecDeque<InteractionOp>,
+    shutdown: bool,
+}
+
+struct InteractionLane {
+    state: Arc<(Mutex<InteractionState>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl InteractionLane {
+    fn new() -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(InteractionState {
+                    queue: VecDeque::new(),
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn start(&self, shared: &Arc<EngineShared>) {
+        let state = Arc::clone(&self.state);
+        let weak: Weak<EngineShared> = Arc::downgrade(shared);
+        let handle = thread::Builder::new()
+            .name("commandeer-interactions".into())
+            .spawn(move || interaction_worker(weak, state))
+            .ok();
+        *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = handle;
+    }
+
+    fn enqueue_highlight(&self, instance: StepInstanceId, step: ProviderStep, item: PaletteItem) {
+        let (lock, cv) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(InteractionOp::Highlight {
+            item: queued_item,
+            step: queued_step,
+            ..
+        }) = state.queue.iter_mut().find(|op| {
+            matches!(op, InteractionOp::Highlight { instance: queued, .. } if *queued == instance)
+        }) {
+            **queued_item = item;
+            *queued_step = step;
+        } else {
+            state.queue.push_back(InteractionOp::Highlight {
+                instance,
+                step,
+                item: Box::new(item),
+            });
+        }
+        cv.notify_all();
+    }
+
+    fn enqueue_slider(
+        &self,
+        session: SessionId,
+        step_id: StepId,
+        instance: StepInstanceId,
+        step: ProviderStep,
+        value: f64,
+    ) {
+        let (lock, cv) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(InteractionOp::Slider {
+            value: queued,
+            step: queued_step,
+            ..
+        }) = state.queue.iter_mut().find(|op| {
+            matches!(op, InteractionOp::Slider { instance: queued, .. } if *queued == instance)
+        }) {
+            *queued = value;
+            *queued_step = step;
+        } else {
+            state.queue.push_back(InteractionOp::Slider {
+                session,
+                step_id,
+                instance,
+                step,
+                value,
+            });
+        }
+        cv.notify_all();
+    }
+
+    fn enqueue_exit(&self, instance: StepInstanceId, step: ProviderStep) {
+        let (lock, cv) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.queue.retain(|op| {
+            !(matches!(op, InteractionOp::Highlight { instance: queued, .. } if *queued == instance))
+        });
+        let _ = instance;
+        state.queue.push_back(InteractionOp::Exit { step });
+        cv.notify_all();
+    }
+
+    fn stop(&self) {
+        {
+            let (lock, cv) = &*self.state;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn interaction_worker(weak: Weak<EngineShared>, lane: Arc<(Mutex<InteractionState>, Condvar)>) {
+    let (lock, cv) = &*lane;
+    loop {
+        let op = {
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(op) = state.queue.pop_front() {
+                    break Some(op);
+                }
+                if state.shutdown {
+                    break None;
+                }
+                state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let Some(op) = op else { break };
+        let Some(shared) = weak.upgrade() else { break };
+        match op {
+            InteractionOp::Highlight { step, item, .. } => {
+                let mut host = shared.host.clone();
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    step.on_highlight(&item, &mut host);
+                }));
+            }
+            InteractionOp::Slider {
+                session,
+                step_id,
+                instance,
+                step,
+                value,
+            } => {
+                let mut host = shared.host.clone();
+                let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    step.on_slider_change(value, &mut host)
+                }));
+                let result = match result {
+                    Ok(result) => result,
+                    Err(payload) => Err(format!(
+                        "Provider panicked: {}",
+                        crate::panic_text(payload.as_ref())
+                    )),
+                };
+                if let Err(error) = result {
+                    let _ = shared.emit(EngineEvent::SliderFailed {
+                        session,
+                        step_id,
+                        step_instance: instance,
+                        error,
+                    });
+                }
+            }
+            InteractionOp::Exit { step } => {
+                let mut host = shared.host.clone();
+                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    step.on_exit(&mut host);
+                }));
+            }
+        }
+    }
+}
+
+struct InlinePollState {
+    scripts: Vec<InlineScript>,
+    visible: bool,
+    next_due: HashMap<String, Instant>,
+    shutdown: bool,
+}
+
+struct InlinePoller {
+    state: Arc<(Mutex<InlinePollState>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl InlinePoller {
+    fn new() -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(InlinePollState {
+                    scripts: Vec::new(),
+                    visible: false,
+                    next_due: HashMap::new(),
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn start(&self, shared: &Arc<EngineShared>) {
+        let state = Arc::clone(&self.state);
+        let weak = Arc::downgrade(shared);
+        let handle = thread::Builder::new()
+            .name("commandeer-inline-poller".into())
+            .spawn(move || inline_poll_worker(weak, state))
+            .ok();
+        *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = handle;
+    }
+
+    fn set_scripts(&self, scripts: Vec<InlineScript>) {
+        let (lock, cv) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.scripts = scripts;
+        state.next_due.clear();
+        if state.visible {
+            let now = Instant::now();
+            let scripts = state.scripts.clone();
+            for script in scripts {
+                let jitter = hash_str(&script.path) % 500;
+                state
+                    .next_due
+                    .insert(script.path.clone(), now + Duration::from_millis(jitter));
+            }
+        }
+        cv.notify_all();
+    }
+
+    fn set_visible(&self, visible: bool) {
+        let (lock, cv) = &*self.state;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.visible = visible;
+        state.next_due.clear();
+        if visible {
+            let now = Instant::now();
+            let scripts = state.scripts.clone();
+            for script in scripts {
+                let jitter = hash_str(&script.path) % 500;
+                state
+                    .next_due
+                    .insert(script.path.clone(), now + Duration::from_millis(jitter));
+            }
+        }
+        cv.notify_all();
+    }
+
+    fn stop(&self) {
+        {
+            let (lock, cv) = &*self.state;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.shutdown = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn hash_str(value: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn inline_poll_worker(weak: Weak<EngineShared>, state: Arc<(Mutex<InlinePollState>, Condvar)>) {
+    let (lock, cv) = &*state;
+    loop {
+        let due_paths: Vec<String> = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if guard.shutdown {
+                    return;
+                }
+                if !guard.visible || guard.scripts.is_empty() {
+                    guard.next_due.clear();
+                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                let now = Instant::now();
+                let earliest = guard.next_due.values().min().copied();
+                let Some(earliest) = earliest else {
+                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
+                if earliest <= now {
+                    let scripts = guard.scripts.clone();
+                    let mut due = Vec::new();
+                    for script in scripts {
+                        if guard
+                            .next_due
+                            .get(&script.path)
+                            .is_some_and(|at| *at <= now)
+                        {
+                            due.push(script.path.clone());
+                            guard.next_due.insert(
+                                script.path,
+                                now + Duration::from_secs(script.refresh_seconds.max(1)),
+                            );
+                        }
+                    }
+                    break due;
+                }
+                let timeout = earliest.saturating_duration_since(now);
+                let (next, _) = cv
+                    .wait_timeout(guard, timeout)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+            }
+        };
+        let Some(shared) = weak.upgrade() else { return };
+        for path in due_paths {
+            shared.spawn_inline_refresh(path, false);
+        }
+    }
+}
+
+#[derive(Default)]
+struct HighlightTracker {
+    instance: Option<StepInstanceId>,
+    ready: bool,
+    last_item: Option<ItemId>,
+}
+
+struct EngineShared {
+    services: HostServices,
+    host: NativeHost,
+    events: Sender<EngineEvent>,
+    catalog: RwLock<Arc<Catalog>>,
+    overrides: RwLock<HashMap<String, StoreCommandOverride>>,
+    frecency: RwLock<commandeer_core::ranking::FrecencyStore>,
+    last_command: RwLock<Option<String>>,
+    features: RwLock<FeatureFlags>,
+    inline_outputs: RwLock<HashMap<String, String>>,
+    inline_in_flight: Mutex<HashSet<String>>,
+    inline_scripts: RwLock<Vec<InlineScript>>,
+    inline_poller: InlinePoller,
+    interaction: InteractionLane,
+    steps: Mutex<HashMap<StepInstanceId, ProviderStep>>,
+    pending_steps: Mutex<HashMap<String, ProviderStep>>,
+    provider_results: RwLock<Vec<ProviderCommand>>,
+    request_state: Mutex<RequestState>,
+    catalog_refresh: Mutex<CatalogRefreshState>,
+    view_cache: Mutex<ViewModelCache>,
+    rates: RwLock<Option<commandeer_tools::CurrencyRates>>,
+    highlight_tracker: Mutex<HighlightTracker>,
+    revision: AtomicU64,
+}
+
+impl Drop for EngineShared {
+    fn drop(&mut self) {
+        self.stop_lanes();
+    }
+}
+
+impl EngineShared {
+    fn stop_lanes(&self) {
+        self.inline_poller.stop();
+        self.interaction.stop();
+    }
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    crate::panic_text(payload)
+}
+
+/// Public palette orchestration handle.
+pub struct Engine {
+    shared: Arc<EngineShared>,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Stop the ordered lanes before releasing the strong handle so their
+        // shutdown/join never runs on a lane thread holding the last Arc.
+        self.shared.stop_lanes();
+    }
+}
+
+impl Engine {
+    pub fn new(services: HostServices) -> (Self, Receiver<EngineEvent>) {
+        let (ui_tx, ui_rx) = async_channel::unbounded::<UiRequest>();
+        let (events_tx, events_rx) = async_channel::unbounded::<EngineEvent>();
+        let host = NativeHost::new(services.clone(), ui_tx);
+        host.mark_engine_attached();
+
+        let suppressed = services
+            .preferences
+            .suppressed_confirms()
+            .unwrap_or_default();
+        host.seed_suppressed_confirms(suppressed);
+        let frecency = services.preferences.frecency().unwrap_or_default();
+        let last_command = services.preferences.last_command().unwrap_or(None);
+        let features = services.preferences.read_features().unwrap_or_default();
+        let overrides = services.store.read_overrides().unwrap_or_default();
+
+        let shared = Arc::new(EngineShared {
+            services: services.clone(),
+            host: host.clone(),
+            events: events_tx,
+            catalog: RwLock::new(Arc::new(Catalog::empty(0))),
+            overrides: RwLock::new(overrides),
+            frecency: RwLock::new(frecency),
+            last_command: RwLock::new(last_command),
+            features: RwLock::new(features),
+            inline_outputs: RwLock::new(HashMap::new()),
+            inline_in_flight: Mutex::new(HashSet::new()),
+            inline_scripts: RwLock::new(Vec::new()),
+            inline_poller: InlinePoller::new(),
+            interaction: InteractionLane::new(),
+            steps: Mutex::new(HashMap::new()),
+            pending_steps: Mutex::new(HashMap::new()),
+            provider_results: RwLock::new(Vec::new()),
+            request_state: Mutex::new(RequestState::default()),
+            catalog_refresh: Mutex::new(CatalogRefreshState::default()),
+            view_cache: Mutex::new(ViewModelCache::default()),
+            rates: RwLock::new(None),
+            highlight_tracker: Mutex::new(HighlightTracker::default()),
+            revision: AtomicU64::new(0),
+        });
+
+        shared.inline_poller.start(&shared);
+        shared.interaction.start(&shared);
+        spawn_ui_forwarder(Arc::downgrade(&shared), ui_rx);
+
+        // Fetch rates in the background for calculator previews.
+        {
+            let shared_rates = Arc::downgrade(&shared);
+            let rates_backend = Arc::clone(&services.rates);
+            let _ = thread::Builder::new()
+                .name("commandeer-rates".into())
+                .spawn(move || {
+                    if let Ok(rates) = rates_backend.get_rates()
+                        && let Some(shared) = shared_rates.upgrade()
+                    {
+                        *shared.rates.write().unwrap_or_else(|e| e.into_inner()) = Some(rates);
+                    }
+                });
+        }
+        shared.request_catalog_refresh();
+        (Self { shared }, events_rx)
+    }
+
+    pub fn catalog(&self) -> Arc<Catalog> {
+        self.shared
+            .catalog
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn features(&self) -> FeatureFlags {
+        *self
+            .shared
+            .features
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn overrides(&self) -> HashMap<String, StoreCommandOverride> {
+        self.shared
+            .overrides
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn last_command(&self) -> Option<String> {
+        self.shared
+            .last_command
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn suppressed_confirms(&self) -> Vec<String> {
+        self.shared.host.suppressed_confirms()
+    }
+
+    pub fn rates(&self) -> Option<commandeer_tools::CurrencyRates> {
+        self.shared
+            .rates
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn view_model(&self, state: &PaletteState) -> ViewModel {
+        self.shared.view_model(state)
+    }
+
+    pub fn refresh_catalog(&self) {
+        self.shared.request_catalog_refresh();
+    }
+
+    pub fn refresh_inline_scripts(&self) {
+        self.shared.refresh_all_inline_scripts();
+    }
+
+    pub fn refresh_now(&self) {
+        self.shared.refresh_all_inline_scripts();
+        self.shared.request_catalog_refresh();
+    }
+
+    /// Call before showing the palette (every show refreshes the catalog and
+    /// captures the foreground Explorer folder for `@search`).
+    pub fn palette_shown(&self, foreground_hwnd: Option<isize>) {
+        self.shared.services.files.capture_folder(foreground_hwnd);
+        self.shared.inline_poller.set_visible(true);
+        self.shared.request_catalog_refresh();
+    }
+
+    pub fn palette_hidden(&self) {
+        self.shared.inline_poller.set_visible(false);
+    }
+
+    pub fn apply_action(&self, state: &mut PaletteState, action: PaletteAction) {
+        let effects = state.apply(action);
+        self.shared.dispatch_effects(effects, state);
+    }
+
+    pub fn dispatch(&self, effects: Vec<Effect>, state: &PaletteState) {
+        self.shared.dispatch_effects(effects, state);
+    }
+
+    pub fn observe(&self, state: &PaletteState) {
+        self.shared.dispatch_effects(Vec::new(), state);
+    }
+
+    /// Complete key dispatch: projects the view model, runs the pure reducer
+    /// keyboard state machine, and dispatches the resulting effects.
+    pub fn handle_key(&self, state: &mut PaletteState, event: KeyEvent) -> bool {
+        if event.ctrl
+            && let Key::Character(character) = event.key
+            && character.eq_ignore_ascii_case(&'r')
+        {
+            self.refresh_now();
+            return true;
+        }
+        let vm = self.shared.view_model(state);
+        let visible_items: Vec<PaletteItem> = vm.rows.iter().map(|row| row.item.clone()).collect();
+        let mut action_items = Vec::new();
+        if event.ctrl
+            && let Key::Character(character) = event.key
+            && character.eq_ignore_ascii_case(&'k')
+            && let Some(selected) = vm.selected_item.as_ref()
+        {
+            action_items = self
+                .shared
+                .core_action_items(selected)
+                .into_iter()
+                .map(|action| action.to_core_action_item())
+                .collect();
+        }
+        let catalog = self.catalog();
+        let commands = catalog.core_commands();
+        let mut view = PaletteView::new(&visible_items, &action_items, commands);
+        if let Some(preview) = vm.live_preview.as_ref() {
+            view = view.with_live_preview(preview);
+        }
+        let outcome = state.handle_key(event, &view);
+        self.shared.dispatch_effects(outcome.effects, state);
+        outcome.handled
+    }
+
+    /// Trusted per-command global hotkey: run the command's action or push its
+    /// root step, even while the palette is hidden.
+    pub fn command_hotkey(&self, command_id: &str) {
+        let shared = Arc::clone(&self.shared);
+        shared.activate_command_hotkey(command_id.to_owned());
+    }
+
+    /// Untrusted external `commandeer://command/<id>` navigation.
+    pub fn deep_link(&self, command_id: &str) {
+        let shared = Arc::clone(&self.shared);
+        shared.activate_deep_link(command_id.to_owned());
+    }
+}
+
+fn spawn_ui_forwarder(weak: Weak<EngineShared>, ui_rx: Receiver<UiRequest>) {
+    let _ = thread::Builder::new()
+        .name("commandeer-ui-forwarder".into())
+        .spawn(move || {
+            while let Ok(request) = ui_rx.recv_blocking() {
+                let Some(shared) = weak.upgrade() else {
+                    request.fail("Engine is stopped");
+                    continue;
+                };
+                match &request {
+                    UiRequest::Confirm { options, .. } => {
+                        let action = PaletteAction::RequestConfirm {
+                            options: options.clone(),
+                        };
+                        if let Err(error) = shared.events.try_send(EngineEvent::Action(action)) {
+                            drop(error);
+                            request.fail("UI event receiver is closed");
+                            continue;
+                        }
+                    }
+                    UiRequest::RefreshCommands { .. } => {
+                        shared.request_catalog_refresh();
+                    }
+                    UiRequest::ReloadCurrentStep { .. } => {
+                        if let Err(error) = shared
+                            .events
+                            .try_send(EngineEvent::Action(PaletteAction::ReloadStep))
+                        {
+                            drop(error);
+                            request.fail("UI event receiver is closed");
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                if let Err(error) = shared.events.try_send(EngineEvent::UiRequest(request))
+                    && let EngineEvent::UiRequest(request) = error.into_inner()
+                {
+                    request.fail("UI event receiver is closed");
+                }
+            }
+        });
+}
+
+impl EngineShared {
+    fn emit(&self, event: EngineEvent) -> bool {
+        self.events.try_send(event).is_ok()
+    }
+
+    fn emit_action(&self, action: PaletteAction) -> bool {
+        self.emit(EngineEvent::Action(action))
+    }
+
+    fn emit_ui_request(&self, make: impl FnOnce(UiReply<()>) -> UiRequest) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let request = make(UiReply::new(tx));
+        let _ = self.emit(EngineEvent::UiRequest(request));
+        drop(rx);
+    }
+
+    fn next_revision(&self) -> u64 {
+        self.revision.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn view_model(&self, state: &PaletteState) -> ViewModel {
+        let catalog = self
+            .catalog
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let overrides = self
+            .overrides
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let frecency = self
+            .frecency
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let last_command = self
+            .last_command
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let inline_outputs = self
+            .inline_outputs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let features = *self.features.read().unwrap_or_else(|e| e.into_inner());
+        let rates = self.rates.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let live_preview = self.current_preview(state, rates.as_ref());
+        let mut cache = self.view_cache.lock().unwrap_or_else(|e| e.into_inner());
+        compute(
+            ViewModelInput {
+                state,
+                catalog: &catalog,
+                overrides: &overrides,
+                frecency: &frecency,
+                now_ms: self.services.clock.now_ms() as f64,
+                last_command: last_command.as_deref(),
+                inline_outputs: &inline_outputs,
+                features,
+                live_preview: live_preview.as_ref(),
+            },
+            &mut cache,
+        )
+    }
+
+    fn current_preview(
+        &self,
+        state: &PaletteState,
+        rates: Option<&commandeer_tools::CurrencyRates>,
+    ) -> Option<LivePreview> {
+        if let Some(step) = state.current_step() {
+            if step.capabilities.has_live_preview {
+                let provider_step = {
+                    let instance = state.current_step_instance()?;
+                    self.steps
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&instance)
+                        .cloned()
+                };
+                if let Some(provider_step) = provider_step {
+                    return provider_step.live_preview(&state.query, rates);
+                }
+            }
+            None
+        } else {
+            root_tools_preview(&state.query, rates)
+        }
+    }
+
+    fn core_action_items(
+        &self,
+        item: &PaletteItem,
+    ) -> Vec<commandeer_providers::actions::ItemAction> {
+        let catalog = self
+            .catalog
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let overrides = self.overrides.read().unwrap_or_else(|e| e.into_inner());
+        let command = catalog.find(item.id.as_str());
+        let override_ = overrides.get(item.id.as_str());
+        build_item_actions(&ActionContext {
+            item,
+            command,
+            is_root_command: command.is_some(),
+            override_,
+        })
+    }
+
+    fn request_flag(&self, request: RequestId, lane: RequestLane) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut state = self.request_state.lock().unwrap_or_else(|e| e.into_inner());
+        if replaceable_lane(lane)
+            && let Some(old) = state.latest.insert(lane, request)
+            && old != request
+            && let Some(old_flag) = state.flags.get(&old)
+        {
+            old_flag.store(true, Ordering::SeqCst);
+        } else {
+            state.latest.insert(lane, request);
+        }
+        state.flags.insert(request, Arc::clone(&flag));
+        flag
+    }
+
+    fn cancel_request(&self, request: RequestId) {
+        let state = self.request_state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = state.flags.get(&request) {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn finish_request(&self, request: RequestId, lane: RequestLane) {
+        let mut state = self.request_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.flags.remove(&request);
+        if state.latest.get(&lane) == Some(&request) {
+            state.latest.remove(&lane);
+        }
+    }
+
+    fn request_catalog_refresh(self: &Arc<Self>) {
+        {
+            let mut state = self
+                .catalog_refresh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.generation += 1;
+            if state.running {
+                return;
+            }
+            state.running = true;
+        }
+        let shared = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("commandeer-catalog".into())
+            .spawn(move || shared.catalog_refresh_loop());
+    }
+
+    fn catalog_refresh_loop(self: &Arc<Self>) {
+        loop {
+            let generation = {
+                let state = self
+                    .catalog_refresh
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                state.generation
+            };
+            let config = self.services.config.read_config().unwrap_or_default();
+            let scripts = self
+                .services
+                .scripts
+                .list_scripts(&config.scripts_dir)
+                .unwrap_or_default();
+            let mut host = self.host.clone();
+            let commands_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                load_root_catalog(&scripts, &mut host, &[])
+            }));
+            let commands = match commands_result {
+                Ok(Ok(commands)) => Some(commands),
+                Ok(Err(_)) | Err(_) => None,
+            };
+            if let Some(commands) = commands {
+                let latest_generation = {
+                    let state = self
+                        .catalog_refresh
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    state.generation
+                };
+                if generation != latest_generation {
+                    continue;
+                }
+                let revision = self.next_revision();
+                let catalog = Arc::new(Catalog::build(commands, revision));
+                *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = catalog.clone();
+                let features = self
+                    .services
+                    .preferences
+                    .read_features()
+                    .unwrap_or_else(|_| *self.features.read().unwrap_or_else(|e| e.into_inner()));
+                let features_changed = {
+                    let mut guard = self.features.write().unwrap_or_else(|e| e.into_inner());
+                    let changed = *guard != features;
+                    *guard = features;
+                    changed
+                };
+                let inline = inline_scripts(&scripts);
+                *self
+                    .inline_scripts
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = inline.clone();
+                self.inline_poller.set_scripts(inline);
+                let overrides = self
+                    .overrides
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let last = self
+                    .last_command
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let root_items = root_cache_items(&catalog, &overrides, last.as_deref());
+                let flat_items = flat_cache_items(&catalog, &overrides);
+                let _ = self.emit_action(PaletteAction::SetItems {
+                    target: CacheKey::Root,
+                    items: root_items,
+                    preserve_selection: true,
+                });
+                let _ = self.emit_action(PaletteAction::SetItems {
+                    target: CacheKey::RootFlat,
+                    items: flat_items,
+                    preserve_selection: true,
+                });
+                let _ = self.emit(EngineEvent::CatalogChanged { revision });
+                if features_changed {
+                    let _ = self.emit(EngineEvent::FeaturesChanged(features));
+                }
+            }
+            let mut state = self
+                .catalog_refresh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if generation == state.generation {
+                state.running = false;
+                break;
+            }
+        }
+    }
+
+    fn refresh_overrides_from_host(&self) {
+        let Ok(next) = self.services.store.read_overrides() else {
+            return;
+        };
+        let changed = {
+            let mut guard = self.overrides.write().unwrap_or_else(|e| e.into_inner());
+            if *guard == next {
+                false
+            } else {
+                *guard = next.clone();
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        self.next_revision();
+        let catalog = self
+            .catalog
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let last = self
+            .last_command
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let root_items = root_cache_items(&catalog, &next, last.as_deref());
+        let flat_items = flat_cache_items(&catalog, &next);
+        let _ = self.emit_action(PaletteAction::SetItems {
+            target: CacheKey::Root,
+            items: root_items,
+            preserve_selection: true,
+        });
+        let _ = self.emit_action(PaletteAction::SetItems {
+            target: CacheKey::RootFlat,
+            items: flat_items,
+            preserve_selection: true,
+        });
+        let _ = self.emit(EngineEvent::CatalogChanged {
+            revision: catalog.revision,
+        });
+    }
+
+    fn refresh_features_from_host(&self) {
+        let Ok(features) = self.services.preferences.read_features() else {
+            return;
+        };
+        let changed = {
+            let mut guard = self.features.write().unwrap_or_else(|e| e.into_inner());
+            let changed = *guard != features;
+            *guard = features;
+            changed
+        };
+        if changed {
+            let _ = self.emit(EngineEvent::FeaturesChanged(features));
+        }
+    }
+
+    fn prepare_step(&self, step: ProviderStep) -> Step {
+        let core = step.to_core_step();
+        self.pending_steps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(step.id.clone(), step);
+        core
+    }
+
+    fn register_step(&self, step_id: &StepId, instance: StepInstanceId) -> Option<ProviderStep> {
+        let pending = self
+            .pending_steps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(step_id.as_str());
+        let mut steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(step) = pending {
+            steps.insert(instance, step.clone());
+            Some(step)
+        } else {
+            steps.get(&instance).cloned()
+        }
+    }
+
+    fn provider_step(&self, instance: StepInstanceId) -> Option<ProviderStep> {
+        self.steps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&instance)
+            .cloned()
+    }
+
+    fn resolve_command(&self, id: &str) -> Option<ProviderCommand> {
+        if let Some(command) = self
+            .catalog
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .find(id)
+            .cloned()
+        {
+            return Some(command);
+        }
+        self.provider_results
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|command| command.id == id)
+            .cloned()
+    }
+
+    fn record_use_direct(self: &Arc<Self>, id: &str) {
+        let now = self.services.clock.now_ms() as f64;
+        {
+            let mut frecency = self.frecency.write().unwrap_or_else(|e| e.into_inner());
+            frecency.record_use(id, now);
+            frecency.prune_to_limit(now);
+        }
+        let preferences = Arc::clone(&self.services.preferences);
+        let id = id.to_string();
+        let _ = thread::Builder::new()
+            .name("commandeer-pref-record".into())
+            .spawn(move || {
+                let _ = preferences.record_use(&id, false, now);
+            });
+        let _ = self.emit(EngineEvent::UsageChanged);
+    }
+
+    fn record_last_command_direct(self: &Arc<Self>, id: &str) {
+        *self.last_command.write().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
+        let preferences = Arc::clone(&self.services.preferences);
+        let id = id.to_string();
+        let _ = thread::Builder::new()
+            .name("commandeer-pref-last".into())
+            .spawn(move || {
+                let _ = preferences.record_last_command(&id);
+            });
+        let _ = self.emit(EngineEvent::UsageChanged);
+    }
+
+    fn spawn_inline_refresh(self: &Arc<Self>, path: String, manual: bool) {
+        {
+            let mut in_flight = self
+                .inline_in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !in_flight.insert(path.clone()) {
+                return;
+            }
+        }
+        let shared = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("commandeer-inline-refresh".into())
+            .spawn(move || {
+                let mut host = shared.host.clone();
+                let result =
+                    std::panic::catch_unwind(AssertUnwindSafe(|| host.run_script_capture(&path)));
+                let result = match result {
+                    Ok(result) => result,
+                    Err(payload) => Err(format!(
+                        "Provider panicked: {}",
+                        panic_text(payload.as_ref())
+                    )),
+                };
+                let changed = match &result {
+                    Ok(output) => {
+                        let mut outputs = shared
+                            .inline_outputs
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if outputs.get(&path) == Some(output) {
+                            false
+                        } else {
+                            outputs.insert(path.clone(), output.clone());
+                            true
+                        }
+                    }
+                    Err(_) => {
+                        let mut outputs = shared
+                            .inline_outputs
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if outputs.contains_key(&path) {
+                            false
+                        } else {
+                            outputs.insert(path.clone(), "…".to_string());
+                            true
+                        }
+                    }
+                };
+                if changed {
+                    let _ = shared.emit(EngineEvent::InlineOutput {
+                        key: path.clone(),
+                        output: result.clone(),
+                    });
+                }
+                if manual {
+                    match result {
+                        Ok(_) => shared.emit_ui_request(|reply| UiRequest::Toast {
+                            message: "Refreshed".to_string(),
+                            tone: ToastTone::Info,
+                            reply,
+                        }),
+                        Err(error) => shared.emit_ui_request(|reply| UiRequest::Toast {
+                            message: format!("Refresh failed: {error}"),
+                            tone: ToastTone::Error,
+                            reply,
+                        }),
+                    }
+                }
+                shared
+                    .inline_in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&path);
+            });
+    }
+
+    fn refresh_all_inline_scripts(self: &Arc<Self>) {
+        let scripts = self
+            .inline_scripts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for script in scripts {
+            self.spawn_inline_refresh(script.path, false);
+        }
+    }
+
+    fn dispatch_effects(self: &Arc<Self>, effects: Vec<Effect>, state: &PaletteState) {
+        for effect in effects {
+            self.handle_effect(effect, state);
+        }
+        self.observe_state(state);
+    }
+
+    fn observe_state(self: &Arc<Self>, state: &PaletteState) {
+        // Drop provider steps that are no longer on the stack.
+        {
+            let mut steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
+            steps.retain(|instance, _| state.step_instances.contains(instance));
+        }
+        if state.provider_commands.is_empty() {
+            self.provider_results
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        let vm = self.view_model(state);
+        if vm.selection_needs_reconcile {
+            let _ = self.emit_action(PaletteAction::ReconcileSelection {
+                visible_len: vm.rows.len(),
+            });
+        }
+        // Highlight lifecycle (first highlight after step mount is skipped).
+        let current_instance = state.current_step_instance();
+        if let Some(instance) = current_instance {
+            let provider_step = self.provider_step(instance);
+            let has_highlight = provider_step
+                .as_ref()
+                .is_some_and(|step| step.capabilities().has_on_highlight);
+            let selected = vm.selected_item.filter(|_| has_highlight);
+            let mut tracker = self
+                .highlight_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if tracker.instance != Some(instance) {
+                tracker.instance = Some(instance);
+                tracker.ready = false;
+                tracker.last_item = None;
+            }
+            if let Some(item) = selected {
+                if !tracker.ready {
+                    tracker.ready = true;
+                    tracker.last_item = Some(item.id.clone());
+                } else if tracker.last_item.as_ref() != Some(&item.id) {
+                    tracker.last_item = Some(item.id.clone());
+                    drop(tracker);
+                    if let Some(step) = provider_step {
+                        self.interaction.enqueue_highlight(instance, step, item);
+                    }
+                }
+            }
+        } else {
+            let mut tracker = self
+                .highlight_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tracker.instance = None;
+            tracker.ready = false;
+            tracker.last_item = None;
+        }
+    }
+
+    fn handle_effect(self: &Arc<Self>, effect: Effect, state: &PaletteState) {
+        match effect {
+            Effect::HidePalette => {
+                self.inline_poller.set_visible(false);
+                self.emit_ui_request(|reply| UiRequest::HidePalette { reply });
+            }
+            Effect::LoadStepItems {
+                request,
+                step_id,
+                step_instance,
+                ..
+            } => {
+                let Some(step) = self.register_step(&step_id, step_instance) else {
+                    let _ = self.emit_action(PaletteAction::CompleteStepLoad {
+                        request,
+                        result: Err(format!("Step '{}' is unavailable", step_id)),
+                    });
+                    return;
+                };
+                let flag = self.request_flag(request, RequestLane::StepLoad);
+                let shared = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("commandeer-step-load".into())
+                    .spawn(move || {
+                        if flag.load(Ordering::SeqCst) {
+                            shared.finish_request(request, RequestLane::StepLoad);
+                            return;
+                        }
+                        let mut host = shared.host.clone();
+                        let result =
+                            std::panic::catch_unwind(AssertUnwindSafe(|| step.load(&mut host)));
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(payload) => Err(format!(
+                                "Provider panicked: {}",
+                                panic_text(payload.as_ref())
+                            )),
+                        };
+                        if !flag.load(Ordering::SeqCst) {
+                            let _ = shared
+                                .emit_action(PaletteAction::CompleteStepLoad { request, result });
+                        }
+                        shared.finish_request(request, RequestLane::StepLoad);
+                    });
+            }
+            Effect::LoadFolderItems { request, .. } => {
+                let flag = self.request_flag(request, RequestLane::FolderLoad);
+                let shared = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("commandeer-folder-load".into())
+                    .spawn(move || {
+                        if flag.load(Ordering::SeqCst) {
+                            shared.finish_request(request, RequestLane::FolderLoad);
+                            return;
+                        }
+                        let result = shared.services.files.list_folder();
+                        if !flag.load(Ordering::SeqCst) {
+                            let _ = shared
+                                .emit_action(PaletteAction::CompleteFolderLoad { request, result });
+                        }
+                        shared.finish_request(request, RequestLane::FolderLoad);
+                    });
+            }
+            Effect::LoadGlobalFiles { request, query, .. } => {
+                let flag = self.request_flag(request, RequestLane::GlobalFind);
+                let shared = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("commandeer-global-find".into())
+                    .spawn(move || {
+                        let started = Instant::now();
+                        thread::sleep(Duration::from_millis(16));
+                        if flag.load(Ordering::SeqCst) {
+                            shared.finish_request(request, RequestLane::GlobalFind);
+                            return;
+                        }
+                        let indexed = shared.services.files.indexed(&query);
+                        let result = match indexed {
+                            Some(result) => result,
+                            None => {
+                                let debounce = Duration::from_millis(FIND_DEBOUNCE_MS);
+                                let remaining = debounce.saturating_sub(started.elapsed());
+                                if !remaining.is_zero() {
+                                    thread::sleep(remaining);
+                                }
+                                if flag.load(Ordering::SeqCst) {
+                                    shared.finish_request(request, RequestLane::GlobalFind);
+                                    return;
+                                }
+                                shared.services.files.global(&query)
+                            }
+                        };
+                        if !flag.load(Ordering::SeqCst) {
+                            let _ = shared
+                                .emit_action(PaletteAction::CompleteGlobalFind { request, result });
+                        }
+                        shared.finish_request(request, RequestLane::GlobalFind);
+                    });
+            }
+            Effect::SearchProviders {
+                request,
+                session: _,
+                query,
+            } => {
+                let flag = self.request_flag(request, RequestLane::ProviderSearch);
+                let shared = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("commandeer-provider-search".into())
+                    .spawn(move || {
+                        thread::sleep(Duration::from_millis(PROVIDER_DEBOUNCE_MS));
+                        if flag.load(Ordering::SeqCst) {
+                            shared.finish_request(request, RequestLane::ProviderSearch);
+                            return;
+                        }
+                        let mut host = shared.host.clone();
+                        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            search_providers(&query, &mut host)
+                        }));
+                        if flag.load(Ordering::SeqCst) {
+                            shared.finish_request(request, RequestLane::ProviderSearch);
+                            return;
+                        }
+                        match result {
+                            Ok(commands) => {
+                                *shared
+                                    .provider_results
+                                    .write()
+                                    .unwrap_or_else(|e| e.into_inner()) = commands.clone();
+                                let core_commands: Vec<Command> = commands
+                                    .iter()
+                                    .map(ProviderCommand::to_core_command)
+                                    .collect();
+                                let _ = shared.emit_action(PaletteAction::CompleteProviderSearch {
+                                    request,
+                                    result: Ok(core_commands),
+                                });
+                            }
+                            Err(payload) => {
+                                let _ = shared.emit_action(PaletteAction::CompleteProviderSearch {
+                                    request,
+                                    result: Err(format!(
+                                        "Provider panicked: {}",
+                                        panic_text(payload.as_ref())
+                                    )),
+                                });
+                            }
+                        }
+                        shared.finish_request(request, RequestLane::ProviderSearch);
+                    });
+            }
+            Effect::LoadSliderValue {
+                request,
+                step_id,
+                step_instance,
+                ..
+            } => {
+                let Some(step) = self.provider_step(step_instance) else {
+                    let _ = self.emit_action(PaletteAction::CompleteSliderLoad {
+                        request,
+                        result: Err(format!("Step '{}' is unavailable", step_id)),
+                    });
+                    return;
+                };
+                let flag = self.request_flag(request, RequestLane::SliderLoad);
+                let shared = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("commandeer-slider-load".into())
+                    .spawn(move || {
+                        let mut host = shared.host.clone();
+                        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            step.load_slider_value(&mut host)
+                        }));
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(payload) => Err(format!(
+                                "Provider panicked: {}",
+                                panic_text(payload.as_ref())
+                            )),
+                        };
+                        if !flag.load(Ordering::SeqCst) {
+                            let _ = shared
+                                .emit_action(PaletteAction::CompleteSliderLoad { request, result });
+                        }
+                        shared.finish_request(request, RequestLane::SliderLoad);
+                    });
+            }
+            Effect::CancelRequest { request, .. } => self.cancel_request(request),
+            Effect::StepExited { step_instance, .. } => {
+                let step = self
+                    .steps
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&step_instance);
+                if let Some(step) = step {
+                    self.interaction.enqueue_exit(step_instance, step);
+                }
+            }
+            Effect::SelectStepItem {
+                request,
+                step_id,
+                step_instance,
+                item_id,
+                ..
+            } => {
+                let item = state
+                    .cached_items(&CacheKey::Step(step_id.clone()))
+                    .iter()
+                    .find(|item| item.id == item_id)
+                    .cloned();
+                let Some(step) = self.provider_step(step_instance) else {
+                    let _ = self.emit_action(PaletteAction::CompleteOperation {
+                        request,
+                        outcome: OperationOutcome::Failed(format!(
+                            "Step '{}' is unavailable",
+                            step_id
+                        )),
+                    });
+                    return;
+                };
+                let Some(item) = item else {
+                    let _ = self.emit_action(PaletteAction::CompleteOperation {
+                        request,
+                        outcome: OperationOutcome::Failed("Selected item is unavailable".into()),
+                    });
+                    return;
+                };
+                let flag = self.request_flag(request, RequestLane::StepOperation);
+                let shared = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("commandeer-step-select".into())
+                    .spawn(move || {
+                        let mut host = shared.host.clone();
+                        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            step.on_select(&item, &mut host)
+                        }));
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(payload) => Err(format!(
+                                "Provider panicked: {}",
+                                panic_text(payload.as_ref())
+                            )),
+                        };
+                        let outcome = match result {
+                            Ok(result) => {
+                                if matches!(
+                                    step.behavior,
+                                    commandeer_providers::StepBehavior::DeepLink { .. }
+                                ) {
+                                    shared.record_use_direct(item.id.as_str());
+                                }
+                                OperationOutcome::StepResult(shared.step_result_to_core(result))
+                            }
+                            Err(error) => OperationOutcome::Failed(error),
+                        };
+                        if !flag.load(Ordering::SeqCst) {
+                            let _ = shared
+                                .emit_action(PaletteAction::CompleteOperation { request, outcome });
+                            shared.refresh_overrides_from_host();
+                            shared.refresh_features_from_host();
+                        }
+                        shared.finish_request(request, RequestLane::StepOperation);
+                    });
+            }
+            Effect::CommitQuery {
+                request,
+                step_id,
+                step_instance,
+                query,
+                ..
+            } => {
+                let Some(step) = self.provider_step(step_instance) else {
+                    let _ = self.emit_action(PaletteAction::CompleteOperation {
+                        request,
+                        outcome: OperationOutcome::Failed(format!(
+                            "Step '{}' is unavailable",
+                            step_id
+                        )),
+                    });
+                    return;
+                };
+                let flag = self.request_flag(request, RequestLane::StepOperation);
+                let shared = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("commandeer-commit-query".into())
+                    .spawn(move || {
+                        let mut host = shared.host.clone();
+                        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            step.on_commit_query(&query, &mut host)
+                        }));
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(payload) => Err(format!(
+                                "Provider panicked: {}",
+                                panic_text(payload.as_ref())
+                            )),
+                        };
+                        let outcome = match result {
+                            Ok(result) => {
+                                OperationOutcome::StepResult(shared.step_result_to_core(result))
+                            }
+                            Err(error) => OperationOutcome::Failed(error),
+                        };
+                        if !flag.load(Ordering::SeqCst) {
+                            let _ = shared
+                                .emit_action(PaletteAction::CompleteOperation { request, outcome });
+                            shared.refresh_overrides_from_host();
+                            shared.refresh_features_from_host();
+                        }
+                        shared.finish_request(request, RequestLane::StepOperation);
+                    });
+            }
+            Effect::RunCommandAction {
+                request,
+                command_id,
+                ..
+            } => {
+                let Some(command) = self.resolve_command(command_id.as_str()) else {
+                    let _ = self.emit_action(PaletteAction::CompleteOperation {
+                        request,
+                        outcome: OperationOutcome::Failed(format!(
+                            "Command '{}' is unavailable",
+                            command_id
+                        )),
+                    });
+                    return;
+                };
+                let flag = self.request_flag(request, RequestLane::CommandAction);
+                let shared = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("commandeer-command-action".into())
+                    .spawn(move || {
+                        let mut host = shared.host.clone();
+                        let result =
+                            std::panic::catch_unwind(AssertUnwindSafe(|| match &command.action {
+                                Some(action) => execute_action(action, &mut host),
+                                None => Err("Command has no action".to_string()),
+                            }));
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(payload) => Err(format!(
+                                "Provider panicked: {}",
+                                panic_text(payload.as_ref())
+                            )),
+                        };
+                        let outcome = match result {
+                            Ok(()) => OperationOutcome::Succeeded,
+                            Err(error) => OperationOutcome::Failed(error),
+                        };
+                        if !flag.load(Ordering::SeqCst) {
+                            let _ = shared
+                                .emit_action(PaletteAction::CompleteOperation { request, outcome });
+                            shared.refresh_features_from_host();
+                        }
+                        shared.finish_request(request, RequestLane::CommandAction);
+                    });
+            }
+            Effect::CreateRootStep { command_id, .. } => {
+                let Some(command) = self.resolve_command(command_id.as_str()) else {
+                    return;
+                };
+                if let Some(factory) = command.root_step.as_ref() {
+                    let provider_step = factory.build();
+                    let core = self.prepare_step(provider_step);
+                    let _ = self.emit_action(PaletteAction::PushStep { step: core });
+                }
+            }
+            Effect::OpenUrl { request, url, .. } => {
+                let flag = self.request_flag(request, RequestLane::ExternalAction);
+                let shared = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("commandeer-open-url".into())
+                    .spawn(move || {
+                        let mut host = shared.host.clone();
+                        let result =
+                            std::panic::catch_unwind(AssertUnwindSafe(|| host.open_url(&url)));
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(payload) => Err(format!(
+                                "Provider panicked: {}",
+                                panic_text(payload.as_ref())
+                            )),
+                        };
+                        let outcome = match result {
+                            Ok(()) => OperationOutcome::Succeeded,
+                            Err(error) => OperationOutcome::Failed(error),
+                        };
+                        if !flag.load(Ordering::SeqCst) {
+                            let _ = shared
+                                .emit_action(PaletteAction::CompleteOperation { request, outcome });
+                        }
+                        shared.finish_request(request, RequestLane::ExternalAction);
+                    });
+            }
+            Effect::OpenFile {
+                request, item_id, ..
+            } => {
+                let path = state
+                    .item_cache
+                    .values()
+                    .flat_map(|items| items.iter())
+                    .find(|item| item.id == item_id)
+                    .map(|item| match &item.data {
+                        commandeer_core::palette::ItemPayload::Text(path) => path.clone(),
+                        _ => item.id.as_str().trim_start_matches("file:").to_string(),
+                    })
+                    .unwrap_or_else(|| item_id.as_str().trim_start_matches("file:").to_string());
+                let flag = self.request_flag(request, RequestLane::ExternalAction);
+                let shared = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("commandeer-open-file".into())
+                    .spawn(move || {
+                        let mut host = shared.host.clone();
+                        let result =
+                            std::panic::catch_unwind(AssertUnwindSafe(|| host.open_path(&path)));
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(payload) => Err(format!(
+                                "Provider panicked: {}",
+                                panic_text(payload.as_ref())
+                            )),
+                        };
+                        let outcome = match result {
+                            Ok(()) => OperationOutcome::Succeeded,
+                            Err(error) => OperationOutcome::Failed(error),
+                        };
+                        if !flag.load(Ordering::SeqCst) {
+                            let _ = shared
+                                .emit_action(PaletteAction::CompleteOperation { request, outcome });
+                        }
+                        shared.finish_request(request, RequestLane::ExternalAction);
+                    });
+            }
+            Effect::RefreshInlineOutput { key } => {
+                self.spawn_inline_refresh(key, true);
+            }
+            Effect::CopyText { text } => {
+                let shared = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("commandeer-copy-text".into())
+                    .spawn(move || {
+                        let mut host = shared.host.clone();
+                        let result =
+                            std::panic::catch_unwind(AssertUnwindSafe(|| host.copy_text(&text)));
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(payload) => Err(format!(
+                                "Provider panicked: {}",
+                                panic_text(payload.as_ref())
+                            )),
+                        };
+                        match result {
+                            Ok(()) => {
+                                shared.emit_ui_request(|reply| UiRequest::Toast {
+                                    message: "Copied to clipboard".to_string(),
+                                    tone: ToastTone::Success,
+                                    reply,
+                                });
+                            }
+                            Err(error) => {
+                                let _ = shared
+                                    .emit_action(PaletteAction::SetError { error: Some(error) });
+                            }
+                        }
+                    });
+            }
+            Effect::RecordUse { item_id } => {
+                self.record_use_direct(item_id.as_str());
+            }
+            Effect::RecordLastCommand { command_id } => {
+                self.record_last_command_direct(command_id.as_str());
+            }
+            Effect::ConfirmationResolved { accepted, .. } => {
+                self.host.resolve_pending_confirm(accepted);
+            }
+            Effect::PersistSuppressedConfirm { key } => {
+                self.host.add_suppressed_confirm(&key);
+                let preferences = Arc::clone(&self.services.preferences);
+                let _ = thread::Builder::new()
+                    .name("commandeer-pref-confirm".into())
+                    .spawn(move || {
+                        let _ = preferences.suppress_confirm(&key);
+                    });
+            }
+            Effect::InvokeActionHandler {
+                selected_item_id,
+                action_id,
+                menu_path,
+            } => {
+                let selected = selected_item_id.as_ref().and_then(|id| {
+                    let vm = self.view_model(state);
+                    vm.selected_item
+                        .filter(|item| item.id == *id)
+                        .or_else(|| {
+                            vm.rows
+                                .iter()
+                                .find(|row| row.item.id == *id)
+                                .map(|row| row.item.clone())
+                        })
+                        .or_else(|| {
+                            state
+                                .item_cache
+                                .values()
+                                .flat_map(|items| items.iter())
+                                .find(|item| item.id == *id)
+                                .cloned()
+                        })
+                });
+                let Some(item) = selected else {
+                    return;
+                };
+                let actions = self.core_action_items(&item);
+                let Some(action) = find_action(&actions, &menu_path, &action_id).cloned() else {
+                    return;
+                };
+                let current_step_id = state.current_step().map(|step| step.id.clone());
+                let current_instance = state.current_step_instance();
+                let shared = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("commandeer-item-action".into())
+                    .spawn(move || {
+                        let mut host = shared.host.clone();
+                        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                            execute_item_action(&action, &mut host)
+                        }));
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(payload) => Err(format!(
+                                "Provider panicked: {}",
+                                panic_text(payload.as_ref())
+                            )),
+                        };
+                        match result {
+                            Ok(flow) => {
+                                shared.apply_action_flow(
+                                    flow,
+                                    &item,
+                                    current_step_id,
+                                    current_instance,
+                                );
+                            }
+                            Err(error) => {
+                                let _ = shared
+                                    .emit_action(PaletteAction::SetError { error: Some(error) });
+                            }
+                        }
+                        shared.refresh_overrides_from_host();
+                        shared.refresh_features_from_host();
+                    });
+            }
+            Effect::SliderChanged {
+                session,
+                step_id,
+                step_instance,
+                value,
+            } => {
+                if let Some(step) = self.provider_step(step_instance) {
+                    self.interaction
+                        .enqueue_slider(session, step_id, step_instance, step, value);
+                } else {
+                    let _ = self.emit(EngineEvent::SliderFailed {
+                        session,
+                        step_id,
+                        step_instance,
+                        error: "Slider step is no longer active".to_string(),
+                    });
+                }
+            }
+            Effect::ToggleGameMode => {
+                let shared = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("commandeer-toggle-game-mode".into())
+                    .spawn(move || {
+                        let features = *shared.features.read().unwrap_or_else(|e| e.into_inner());
+                        let next = !features.game_mode;
+                        let mut host = shared.host.clone();
+                        let result = host.set_feature(FeatureToggle::GameMode, next);
+                        if let Err(error) = result {
+                            let _ =
+                                shared.emit_action(PaletteAction::SetError { error: Some(error) });
+                        }
+                        shared.refresh_features_from_host();
+                    });
+            }
+            Effect::OpenSettings => {
+                if let Some(command) =
+                    self.resolve_command(commandeer_core::palette::SETTINGS_COMMAND_ID)
+                    && let Some(factory) = command.root_step.as_ref()
+                {
+                    let core = self.prepare_step(factory.build());
+                    let _ = self.emit_action(PaletteAction::PushStep { step: core });
+                }
+            }
+            Effect::OpenVolumeMixer => {
+                if let Some(command) =
+                    self.resolve_command(commandeer_core::palette::VOLUME_MIXER_COMMAND_ID)
+                    && let Some(factory) = command.root_step.as_ref()
+                {
+                    let core = self.prepare_step(factory.build());
+                    let _ = self.emit_action(PaletteAction::PushStep { step: core });
+                }
+            }
+        }
+    }
+
+    fn step_result_to_core(&self, result: ProviderStepResult) -> StepResult {
+        match result {
+            ProviderStepResult::Done => StepResult::Done,
+            ProviderStepResult::Stay => StepResult::Stay,
+            ProviderStepResult::Pop => StepResult::Pop,
+            ProviderStepResult::Push(step) => StepResult::Push(self.prepare_step(step)),
+            ProviderStepResult::Replace(step) => StepResult::Replace(self.prepare_step(step)),
+        }
+    }
+
+    fn apply_action_flow(
+        self: &Arc<Self>,
+        flow: ActionFlow,
+        item: &PaletteItem,
+        current_step_id: Option<StepId>,
+        current_instance: Option<StepInstanceId>,
+    ) {
+        match flow {
+            ActionFlow::Stay => {}
+            ActionFlow::Close => {
+                let _ = self.emit_action(PaletteAction::Reset);
+                self.emit_ui_request(|reply| UiRequest::HidePalette { reply });
+            }
+            ActionFlow::Push(step) => {
+                let core = self.prepare_step(*step);
+                let _ = self.emit_action(PaletteAction::PushStep { step: core });
+            }
+            ActionFlow::ActivateCommand => {
+                let Some(command) = self.resolve_command(item.id.as_str()) else {
+                    return;
+                };
+                let shared = Arc::clone(self);
+                let _ = thread::Builder::new()
+                    .name("commandeer-action-activate".into())
+                    .spawn(move || {
+                        let mut host = shared.host.clone();
+                        let result =
+                            std::panic::catch_unwind(AssertUnwindSafe(|| match &command.action {
+                                Some(action) => execute_action(action, &mut host),
+                                None => Err("Command has no action".to_string()),
+                            }));
+                        let result = match result {
+                            Ok(result) => result,
+                            Err(payload) => Err(format!(
+                                "Provider panicked: {}",
+                                panic_text(payload.as_ref())
+                            )),
+                        };
+                        match result {
+                            Ok(()) => {
+                                if !command.no_close {
+                                    let _ = shared.emit_action(PaletteAction::Reset);
+                                    shared
+                                        .emit_ui_request(|reply| UiRequest::HidePalette { reply });
+                                }
+                            }
+                            Err(error) => {
+                                let _ = shared
+                                    .emit_action(PaletteAction::SetError { error: Some(error) });
+                            }
+                        }
+                        shared.refresh_overrides_from_host();
+                        shared.refresh_features_from_host();
+                    });
+            }
+            ActionFlow::SelectItem => {
+                let shared = Arc::clone(self);
+                let item = item.clone();
+                let _ = thread::Builder::new()
+                    .name("commandeer-action-select".into())
+                    .spawn(move || {
+                        shared.select_item_standalone(item, current_step_id, current_instance);
+                    });
+            }
+        }
+    }
+
+    fn select_item_standalone(
+        self: &Arc<Self>,
+        item: PaletteItem,
+        current_step_id: Option<StepId>,
+        current_instance: Option<StepInstanceId>,
+    ) {
+        let mut host = self.host.clone();
+        if let Some(step_id) = current_step_id {
+            let Some(instance) = current_instance else {
+                return;
+            };
+            let Some(step) = self.provider_step(instance) else {
+                return;
+            };
+            let result =
+                std::panic::catch_unwind(AssertUnwindSafe(|| step.on_select(&item, &mut host)));
+            let result = match result {
+                Ok(result) => result,
+                Err(payload) => Err(format!(
+                    "Provider panicked: {}",
+                    panic_text(payload.as_ref())
+                )),
+            };
+            match result {
+                Ok(result) => {
+                    if matches!(
+                        step.behavior,
+                        commandeer_providers::StepBehavior::DeepLink { .. }
+                    ) {
+                        self.record_use_direct(item.id.as_str());
+                    }
+                    let preserve = matches!(
+                        &result,
+                        ProviderStepResult::Replace(next) if next.id == step_id.as_str()
+                    );
+                    let action = match result {
+                        ProviderStepResult::Done => PaletteAction::Dismiss,
+                        ProviderStepResult::Stay => return,
+                        ProviderStepResult::Pop => PaletteAction::PopStep,
+                        ProviderStepResult::Push(next) => PaletteAction::PushStep {
+                            step: self.prepare_step(next),
+                        },
+                        ProviderStepResult::Replace(next) => PaletteAction::ReplaceStep {
+                            step: self.prepare_step(next),
+                            preserve_selection: preserve,
+                        },
+                    };
+                    let _ = self.emit_action(action);
+                }
+                Err(error) => {
+                    let _ = self.emit_action(PaletteAction::SetError { error: Some(error) });
+                }
+            }
+            self.refresh_overrides_from_host();
+            self.refresh_features_from_host();
+            return;
+        }
+
+        let id = item.id.as_str().to_owned();
+        if let Some(token) = id.strip_prefix("at:") {
+            let value = match &item.data {
+                commandeer_core::palette::ItemPayload::AtPrefix(token)
+                | commandeer_core::palette::ItemPayload::Text(token) => token.clone(),
+                _ => token.to_owned(),
+            };
+            let _ = self.emit_action(PaletteAction::SetQuery {
+                query: format!("{value} "),
+            });
+            return;
+        }
+        if id == "calc:result" || id == "time:result" {
+            let text = match &item.data {
+                commandeer_core::palette::ItemPayload::Text(text) => text.clone(),
+                _ => item.label.clone(),
+            };
+            let _ = host.copy_text(&text);
+            self.emit_ui_request(|reply| UiRequest::Toast {
+                message: "Copied to clipboard".to_string(),
+                tone: ToastTone::Success,
+                reply,
+            });
+            return;
+        }
+        if id.starts_with("web:") {
+            let query = match &item.data {
+                commandeer_core::palette::ItemPayload::WebQuery(query)
+                | commandeer_core::palette::ItemPayload::Text(query) => query.clone(),
+                _ => id.trim_start_matches("web:").to_owned(),
+            };
+            let url = format!(
+                "https://www.google.com/search?q={}",
+                commandeer_core::palette::encode_uri_component(&query)
+            );
+            if let Err(error) = host.open_url(&url) {
+                let _ = self.emit_action(PaletteAction::SetError { error: Some(error) });
+            } else {
+                let _ = self.emit_action(PaletteAction::Dismiss);
+            }
+            return;
+        }
+        if id.starts_with("file:") {
+            let path = match &item.data {
+                commandeer_core::palette::ItemPayload::Text(path) => path.clone(),
+                _ => id.trim_start_matches("file:").to_owned(),
+            };
+            match host.open_path(&path) {
+                Ok(()) => {
+                    self.record_use_direct(&id);
+                    let _ = self.emit_action(PaletteAction::Dismiss);
+                }
+                Err(error) => {
+                    let _ = self.emit_action(PaletteAction::SetError { error: Some(error) });
+                }
+            }
+            return;
+        }
+        if let Some(key) = item.live_output_key.clone() {
+            self.spawn_inline_refresh(key, true);
+            return;
+        }
+        if id.starts_with("fallback:") {
+            if let commandeer_core::palette::ItemPayload::Fallback { kind, query } = &item.data {
+                match kind {
+                    commandeer_core::palette::FallbackKind::Files => {
+                        let _ = self.emit_action(PaletteAction::SetQuery {
+                            query: format!("@find {query}"),
+                        });
+                    }
+                    commandeer_core::palette::FallbackKind::Web
+                    | commandeer_core::palette::FallbackKind::GitHub => {
+                        let url = match kind {
+                            commandeer_core::palette::FallbackKind::GitHub => format!(
+                                "https://github.com/search?q={}",
+                                commandeer_core::palette::encode_uri_component(query)
+                            ),
+                            _ => format!(
+                                "https://www.google.com/search?q={}",
+                                commandeer_core::palette::encode_uri_component(query)
+                            ),
+                        };
+                        match host.open_url(&url) {
+                            Ok(()) => {
+                                self.record_use_direct(&id);
+                                let _ = self.emit_action(PaletteAction::Dismiss);
+                            }
+                            Err(error) => {
+                                let _ = self
+                                    .emit_action(PaletteAction::SetError { error: Some(error) });
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let Some(command) = self.resolve_command(&id) else {
+            return;
+        };
+        if let Some(action) = command.action.as_ref() {
+            match execute_action(action, &mut host) {
+                Ok(()) => {
+                    if !command.no_close {
+                        let _ = self.emit_action(PaletteAction::Dismiss);
+                    }
+                }
+                Err(error) => {
+                    let _ = self.emit_action(PaletteAction::SetError { error: Some(error) });
+                }
+            }
+            return;
+        }
+        if let Some(factory) = command.root_step.as_ref() {
+            let core = self.prepare_step(factory.build());
+            let _ = self.emit_action(PaletteAction::PushStep { step: core });
+        }
+    }
+
+    fn activate_command_hotkey(self: &Arc<Self>, command_id: String) {
+        let Some(command) = self.resolve_command(&command_id) else {
+            return;
+        };
+        let shared = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("commandeer-command-hotkey".into())
+            .spawn(move || {
+                if let Some(action) = command.action.as_ref() {
+                    let mut host = shared.host.clone();
+                    match execute_action(action, &mut host) {
+                        Ok(()) => {
+                            shared.record_use_direct(&command.id);
+                            if !command.no_close {
+                                let _ = shared.emit_action(PaletteAction::Reset);
+                                shared.emit_ui_request(|reply| UiRequest::HidePalette { reply });
+                            }
+                        }
+                        Err(error) => {
+                            let _ =
+                                shared.emit_action(PaletteAction::SetError { error: Some(error) });
+                        }
+                    }
+                    return;
+                }
+                if let Some(factory) = command.root_step.as_ref() {
+                    shared.record_use_direct(&command.id);
+                    let core = shared.prepare_step(factory.build());
+                    let _ = shared.emit_action(PaletteAction::Reset);
+                    let _ = shared.emit_action(PaletteAction::PushStep { step: core });
+                }
+            });
+    }
+
+    fn activate_deep_link(self: &Arc<Self>, command_id: String) {
+        let Some(command) = self.resolve_command(&command_id) else {
+            return;
+        };
+        let Some(provider_step) = command.deep_link_step() else {
+            return;
+        };
+        let core = self.prepare_step(provider_step);
+        let _ = self.emit_action(PaletteAction::Reset);
+        let _ = self.emit_action(PaletteAction::PushStep { step: core });
+    }
+}

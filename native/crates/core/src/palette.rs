@@ -490,6 +490,7 @@ pub struct Step {
     pub id: StepId,
     pub label: String,
     pub placeholder: String,
+    pub icon: Option<String>,
     pub kind: StepKind,
     pub capabilities: StepCapabilities,
 }
@@ -505,6 +506,7 @@ impl Step {
             id: id.into(),
             label: label.into(),
             placeholder: placeholder.into(),
+            icon: None,
             kind,
             capabilities: StepCapabilities::default(),
         }
