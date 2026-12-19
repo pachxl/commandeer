@@ -193,7 +193,7 @@ or an internal UI event.
 |  50 | `commands::palette_surface::set_palette_surface`  | Onix native surface handoff                   | —                                             | Retired by scope  |
 |  51 | `commands::window::resize_palette_window`         | macOS animated Onix resize                    | —                                             | Retired by scope  |
 |  52 | `commands::window::set_window_transparency`       | `shell::set_transparency`                     | Layered composition probe                     | In progress       |
-|  53 | `commands::window_drag::set_window_drag`          | `window_drag::set_window_drag`                | Geometry and overlay tests                    | Service extracted |
+|  53 | `commands::window_drag::set_window_drag`          | `window_drag::set_window_drag`                | Geometry, overlay and on/off toggle tests     | Service extracted |
 |  54 | `commands::alt_tab::set_per_monitor_alt_tab`      | `alt_tab::set_per_monitor_alt_tab`            | Switcher and selection tests                  | Service extracted |
 |  55 | `commands::alt_tab::set_alt_tab_theme`            | `alt_tab::set_alt_tab_theme`                  | Compile verified                              | Service extracted |
 |  56 | `commands::screenshot::start_screenshot`          | `Overlay::start`                              | Synthetic desktop smoke                       | In progress       |
