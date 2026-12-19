@@ -116,6 +116,12 @@ runs before file staging, registry writes or any file replacement:
    report/handoff artifacts) and must not delete, replace or uninstall it. If
    the preflight or a later step fails, `ResumePreviousApp` starts the previous
    app again when setup closed it or when a passive/silent update passed `/R`.
+   An in-app update shows the reason. After a second failure of the same version
+   the old app stays closed, since it would download the same update again.
+   An import that the native app never used is replaced on the next attempt, so a
+   failed or reverted upgrade does not freeze the old preferences.
+   Preferences left by an uninstalled Tauri app are imported too; a failure there
+   does not block setup.
 5. Once preflight succeeds, the installer stops `commandeer.exe` if it was
    started again,
    stages `commandeer.exe.new` and `uninstall.exe.new`, records a durable
@@ -283,9 +289,9 @@ production-profile` and `COMMANDEER_RELEASE_VERSION` set to the resolved
   built with the production feature and embed the same release version. The
   script validates the PE header and the `ProductVersion` resource, and packages it as
   `commandeer.exe`.
-- `-PreflightHelperPath` (optional) is an x64 Windows PE helper embedded into
-  the installer. Omit it to build a fail-closed package that aborts all legacy
-  upgrades while still allowing fresh installs and native GPUI updates.
+- `-PreflightHelperPath` is the x64 migration helper embedded into the installer.
+  It is required for a real build. `-AllowMissingPreflight` builds a local test
+  package that aborts all legacy upgrades.
 - `-Version` is required unless `RELEASE_VERSION` or an exact numeric Git tag
   supplies the explicit release version; `package.json` is not a packaging
   fallback. It must be SemVer; the fourth `VIProductVersion` component comes

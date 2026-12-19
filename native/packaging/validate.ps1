@@ -42,7 +42,8 @@ function New-SyntheticPe {
   param(
     [Parameter(Mandatory = $true)][string]$Path,
     [uint16]$Machine = 0x8664,
-    [string]$VersionText
+    [string]$VersionText,
+    [string]$StorageProfile = 'production'
   )
   $bytes = New-Object byte[] 512
   $bytes[0] = 0x4D
@@ -54,7 +55,7 @@ function New-SyntheticPe {
   $bytes[0x83] = 0x00
   [BitConverter]::GetBytes($Machine).CopyTo($bytes, 0x84)
   if (-not [string]::IsNullOrWhiteSpace($VersionText)) {
-    $versionBytes = [System.Text.Encoding]::Unicode.GetBytes("ProductVersion`0$VersionText`0")
+    $versionBytes = [System.Text.Encoding]::Unicode.GetBytes("ProductVersion`0$VersionText`0StorageProfile`0$StorageProfile`0")
     if ((0xA0 + $versionBytes.Length) -gt $bytes.Length) {
       throw 'Synthetic PE version text is too long'
     }
@@ -341,7 +342,7 @@ try {
   Assert-True $installerText.Contains('"PriorNative" "$TxPriorNativeMarker"') 'journal must record whether the prior install was already native'
   Assert-True $installerText.Contains('The backup files and existing installation were left unchanged.') 'backups without a journal must be preserved fail-closed'
   Assert-True ($installerText -match '(?s)\$\{If\} \$LegacyMsiInstall = 1.*?Goto init_abort') 'legacy MSI migration must remain blocked'
-  Assert-True ($installerText -match '(?s)!if "\$\{PREFLIGHT_HELPER_PATH\}" == ""\s+StrCpy \$R9 "A legacy Commandeer installation was found.*?Goto preflight_abort') 'legacy preflight must remain fail-closed without a helper'
+  Assert-True ($installerText -match '(?s)!if "\$\{PREFLIGHT_HELPER_PATH\}" == ""\s+\$\{If\} \$IsLegacyInstall <> 1[^!]*?\$\{EndIf\}\s+StrCpy \$R9 "A legacy Commandeer installation was found.*?Goto preflight_abort') 'legacy preflight must remain fail-closed without a helper'
 
   # Negative fixtures: tampering with each critical hardening rule must fail.
   $journalCallLine = "  Call WriteInstallerJournal`n"
@@ -464,6 +465,27 @@ try {
   }
   Assert-True ($versionMismatchExit -ne 0) 'executable with mismatched embedded version must fail packaging validation'
   Assert-True ($outputVersionMismatch -match 'does not embed release version 3\.2\.1') 'version mismatch must produce a clear embedded-version error'
+
+  $previewExe = Join-Path $fixtureDir 'preview-profile.exe'
+  New-SyntheticPe -Path $previewExe -VersionText '3.2.1' -StorageProfile 'preview'
+  $rejectedBuilds = @(
+    @{ Exe = $previewExe; ValidateOnly = $true; Pattern = 'production-profile'; Name = 'executable using the preview profile' },
+    @{ Exe = $fixtureExe; ValidateOnly = $false; Pattern = 'needs -PreflightHelperPath'; Name = 'package without a migration helper' }
+  )
+  foreach ($rejected in $rejectedBuilds) {
+    $rejectedArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $buildPath, '-ExePath', $rejected.Exe, '-IconPath', $fixtureIcon, '-OutputDirectory', $fixtureOut, '-Version', '3.2.1')
+    if ($rejected.ValidateOnly) { $rejectedArgs += '-ValidateOnly' }
+    try {
+      $ErrorActionPreference = 'Continue'
+      $outputRejected = (& $hostExe @rejectedArgs 2>&1 | Out-String)
+      $rejectedExit = $LASTEXITCODE
+    }
+    finally {
+      $ErrorActionPreference = $previousErrorAction
+    }
+    Assert-True ($rejectedExit -ne 0) ("{0} must be rejected" -f $rejected.Name)
+    Assert-True ($outputRejected -match $rejected.Pattern) ("{0} must be rejected with a clear error" -f $rejected.Name)
+  }
 
   $missingVersionArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $buildPath, '-ExePath', $fixtureExe, '-IconPath', $fixtureIcon, '-OutputDirectory', $fixtureOut, '-ValidateOnly')
   try {

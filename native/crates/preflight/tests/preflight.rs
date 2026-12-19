@@ -618,6 +618,9 @@ fn existing_valid_native_state_is_preserved_over_profile() {
     fixture.write_export(1_000, entries);
     let bridge = PreferenceBridge::new(&fixture.state_path, &fixture.export_path, TAURI_ORIGIN);
     bridge.import(2_000).unwrap();
+    bridge
+        .update_native(2_500, |preferences| preferences.game_mode = false)
+        .unwrap();
     fs::remove_file(&fixture.export_path).unwrap();
     let state_before = fs::read(&fixture.state_path).unwrap();
     let profile_before = fixture.read_profile_bytes();
@@ -633,6 +636,38 @@ fn existing_valid_native_state_is_preserved_over_profile() {
 }
 
 #[test]
+fn unused_import_is_replaced_by_newer_legacy_preferences() {
+    let fixture = Fixture::new();
+    fixture.write_synthetic_profile();
+    let config = fixture.config();
+    let first = FakeExtractor::returning(BTreeMap::from([(
+        "commandeer:last".to_string(),
+        "first".to_string(),
+    )]));
+    run_preflight(&config, &first, 1_000).unwrap();
+
+    // Setup failed after this preflight and the user kept using the old app.
+    let second = FakeExtractor::returning(BTreeMap::from([(
+        "commandeer:last".to_string(),
+        "second".to_string(),
+    )]));
+    let report = run_preflight(&config, &second, 9_000).unwrap();
+    assert_eq!(report.action, Action::LegacyProfileImported);
+    assert!(report.migration.unwrap().previous_state_replaced);
+    let bridge = PreferenceBridge::new(&fixture.state_path, &fixture.export_path, TAURI_ORIGIN);
+    let state = bridge.load_native(9_000).unwrap().unwrap();
+    assert_eq!(state.preferences.last_command.as_deref(), Some("second"));
+
+    // Once the native app has written state, it is never replaced.
+    bridge
+        .update_native(10_000, |preferences| preferences.game_mode = true)
+        .unwrap();
+    let forbidden = FakeExtractor::forbidden();
+    let report = run_preflight(&config, &forbidden, 11_000).unwrap();
+    assert_eq!(report.action, Action::StaleExportPreserved);
+}
+
+#[test]
 fn stale_export_never_overwrites_newer_native_state_and_preserves_bytes() {
     let fixture = Fixture::new();
     fixture.write_synthetic_profile();
@@ -642,6 +677,9 @@ fn stale_export_never_overwrites_newer_native_state_and_preserves_bytes() {
     );
     let bridge = PreferenceBridge::new(&fixture.state_path, &fixture.export_path, TAURI_ORIGIN);
     bridge.import(2_000).unwrap();
+    bridge
+        .update_native(2_500, |preferences| preferences.game_mode = false)
+        .unwrap();
     let stale_export = RawTauriExport::new(
         TAURI_ORIGIN,
         1_500,

@@ -22,6 +22,7 @@ param(
   [string]$OutputDirectory,
   [string]$MakensisPath,
   [string]$IconPath,
+  [switch]$AllowMissingPreflight,
   [switch]$ValidateOnly,
   [switch]$KeepWorkDirectory
 )
@@ -145,17 +146,18 @@ function Test-ProductionProfileManifest {
   }
 }
 
-function Test-ExecutableEmbedsVersion {
+function Test-VersionInfoEntry {
   param(
     [Parameter(Mandatory = $true)][string]$Path,
-    [Parameter(Mandatory = $true)][string]$Version
+    [Parameter(Mandatory = $true)][string]$Name,
+    [Parameter(Mandatory = $true)][string]$Value
   )
-  # Match the VERSIONINFO "ProductVersion" entry, which native/build.rs writes
-  # from COMMANDEER_RELEASE_VERSION. A plain search for the version text could
+  # Match a VERSIONINFO entry written by native/build.rs. Names need an even
+  # length, so that the value follows the terminator without padding. A plain search for the version text could
   # match an unrelated dependency version inside the executable.
   $latin1 = [System.Text.Encoding]::GetEncoding(28591)
   $image = $latin1.GetString([System.IO.File]::ReadAllBytes($Path))
-  $entry = $latin1.GetString([System.Text.Encoding]::Unicode.GetBytes("ProductVersion`0$Version`0"))
+  $entry = $latin1.GetString([System.Text.Encoding]::Unicode.GetBytes("$Name`0$Value`0"))
   return ($image.IndexOf($entry, [System.StringComparison]::Ordinal) -ge 0)
 }
 
@@ -288,6 +290,10 @@ function Test-InstallerDefinition {
     'WriteRegDWORD HKCU "${UNINSTKEY}" "NoRepair" "1"',
     'WriteRegStr HKCU "${UNINSTKEY}" "MainBinaryName" "${MAINBINARYNAME}.exe"',
     'WriteRegStr HKCU "${UNINSTKEY}" "CommandeerPackaging" "${PACKAGING_ID}"',
+    'WriteRegStr HKCU "${UNINSTKEY}" "CommandeerPackagingVersion" "${VERSION}"',
+    '${If} $R4 != $R3',
+    'ReadRegStr $R0 HKCU "${MANUPRODUCTKEY}" "FailedUpdate"',
+    'DeleteRegValue HKCU "${MANUPRODUCTKEY}" "FailedUpdate"',
     'WriteRegStr HKCU "Software\Classes\${PROTOCOL}" "URL Protocol" ""',
     'WriteRegStr HKCU "Software\Classes\${PROTOCOL}" "" "URL:${BUNDLEID} protocol"',
     'WriteRegStr HKCU "Software\Classes\${PROTOCOL}\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"',
@@ -586,6 +592,7 @@ function Invoke-BuildMain {
     [string]$OutputDirectory,
     [string]$MakensisPath,
     [string]$IconPath,
+    [switch]$AllowMissingPreflight,
     [switch]$ValidateOnly,
     [switch]$KeepWorkDirectory
   )
@@ -642,11 +649,18 @@ function Invoke-BuildMain {
   if (-not (Test-PeX64 $resolvedExe)) {
     throw "Native executable is not an x64 Windows PE file: $resolvedExe"
   }
-  if (-not (Test-ExecutableEmbedsVersion -Path $resolvedExe -Version $packageVersion)) {
+  if (-not (Test-VersionInfoEntry -Path $resolvedExe -Name 'ProductVersion' -Value $packageVersion)) {
     throw "Native executable does not embed release version $packageVersion. Build with COMMANDEER_RELEASE_VERSION=$packageVersion and --features production-profile."
   }
 
+  if (-not (Test-VersionInfoEntry -Path $resolvedExe -Name 'StorageProfile' -Value 'production')) {
+    throw 'Native executable was not built with --release --features production-profile; installed, it would open a temporary profile instead of the user''s data.'
+  }
+
   $resolvedHelper = ''
+  if ([string]::IsNullOrWhiteSpace($PreflightHelperPath) -and (-not $ValidateOnly) -and (-not $AllowMissingPreflight)) {
+    throw 'A package needs -PreflightHelperPath: without the migration helper every upgrade from the Tauri app aborts. Pass -AllowMissingPreflight only for local test packages.'
+  }
   if (-not [string]::IsNullOrWhiteSpace($PreflightHelperPath)) {
     if (-not (Test-Path -LiteralPath $PreflightHelperPath -PathType Leaf)) {
       throw "Preflight helper not found: $PreflightHelperPath"
@@ -828,5 +842,5 @@ function Invoke-BuildMain {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-  Invoke-BuildMain -ExePath $ExePath -BuildNative:$BuildNative -PreflightHelperPath $PreflightHelperPath -Version $Version -OutputDirectory $OutputDirectory -MakensisPath $MakensisPath -IconPath $IconPath -ValidateOnly:$ValidateOnly -KeepWorkDirectory:$KeepWorkDirectory
+  Invoke-BuildMain -ExePath $ExePath -BuildNative:$BuildNative -PreflightHelperPath $PreflightHelperPath -Version $Version -OutputDirectory $OutputDirectory -MakensisPath $MakensisPath -IconPath $IconPath -AllowMissingPreflight:$AllowMissingPreflight -ValidateOnly:$ValidateOnly -KeepWorkDirectory:$KeepWorkDirectory
 }

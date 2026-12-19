@@ -120,6 +120,10 @@ The updater, `profile::APP_VERSION` and the executable's version resource all us
 release must be newer than the last Tauri release, or the updater will install
 that release over it.
 
+The native app reads the same update feed as the Tauri app, and every push to
+`main` publishes a higher Tauri version there. Stop the Tauri release workflow in
+the same change that ships the first native release.
+
 ## Installer evidence
 
 On 2026-12-19 `build.ps1 -BuildNative` built the `production-profile` executable

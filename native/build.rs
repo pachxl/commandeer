@@ -21,6 +21,10 @@ fn main() {
         .or_else(|_| env::var("CARGO_PKG_VERSION"))
         .expect("package version");
     let numbers = version_numbers(&version);
+    // `build.ps1` refuses to package an executable without this entry.
+    let production = env::var_os("CARGO_FEATURE_PRODUCTION_PROFILE").is_some()
+        && env::var("PROFILE").as_deref() == Ok("release");
+    let storage_profile = if production { "production" } else { "preview" };
     let icon = manifest_dir
         .join("assets")
         .join("commandeer.ico")
@@ -49,6 +53,7 @@ BEGIN
       VALUE "OriginalFilename", "commandeer.exe"
       VALUE "ProductName", "commandeer"
       VALUE "ProductVersion", "{version}"
+      VALUE "StorageProfile", "{storage_profile}"
     END
   END
   BLOCK "VarFileInfo"

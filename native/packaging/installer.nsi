@@ -82,6 +82,7 @@ Var TxUninstallerOriginallyPresent
 Var TxPriorNativeMarker
 Var InstallFailureMessage
 Var AppWasRunning
+Var ImportLeftover
 
 ; Installer pages.
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
@@ -151,6 +152,7 @@ Function ReportFailure
       FileWrite $0 "$R9$\r$\n"
     ${EndIf}
   ${ElseIf} $PassiveMode = 1
+  ${AndIf} $UpdateMode <> 1
     System::Call 'kernel32::AttachConsole(i -1)i.r0'
     ${If} $0 <> 0
       System::Call 'kernel32::GetStdHandle(i -11)i.r0'
@@ -171,6 +173,7 @@ Function un.ReportFailure
       FileWrite $0 "$R9$\r$\n"
     ${EndIf}
   ${ElseIf} $PassiveMode = 1
+  ${AndIf} $UpdateMode <> 1
     System::Call 'kernel32::AttachConsole(i -1)i.r0'
     ${If} $0 <> 0
       System::Call 'kernel32::GetStdHandle(i -11)i.r0'
@@ -253,7 +256,9 @@ FunctionEnd
 Function EnsureAppStopped
   StrCpy $R8 0
   StrCpy $R9 ""
-  nsExec::ExecToStack 'tasklist.exe /FI "IMAGENAME eq commandeer.exe" /FO CSV /NH'
+  ReadEnvStr $7 USERDOMAIN
+  ReadEnvStr $8 USERNAME
+  nsExec::ExecToStack 'tasklist.exe /FI "IMAGENAME eq commandeer.exe" /FI "USERNAME eq $7\$8" /FO CSV /NH'
   Pop $0
   Pop $1
   StrCpy $6 ""
@@ -277,7 +282,7 @@ Function EnsureAppStopped
     ${EndIf}
     MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "Commandeer is running. Click OK to close it and continue, or Cancel to stop without changing the installation." IDOK kill_app IDCANCEL app_cancel
   kill_app:
-    nsExec::ExecToStack 'taskkill.exe /IM commandeer.exe /F'
+    nsExec::ExecToStack 'taskkill.exe /FI "USERNAME eq $7\$8" /IM commandeer.exe /F'
     Pop $0
     Pop $1
     ${If} $0 = 0
@@ -291,7 +296,7 @@ Function EnsureAppStopped
     Return
   verify_kill:
     Sleep 500
-    nsExec::ExecToStack 'tasklist.exe /FI "IMAGENAME eq commandeer.exe" /FO CSV /NH'
+    nsExec::ExecToStack 'tasklist.exe /FI "IMAGENAME eq commandeer.exe" /FI "USERNAME eq $7\$8" /FO CSV /NH'
     Pop $0
     Pop $1
     StrCpy $6 ""
@@ -321,29 +326,12 @@ Function EnsureAppStopped
     Return
 FunctionEnd
 
-; After a failed setup, starts the untouched or restored previous app again if
-; setup closed it, or if an in-app update exited it and asked for a restart.
-Function ResumePreviousApp
-  ${If} $AppWasRunning <> 1
-    ${If} $PassiveMode <> 1
-    ${AndIfNot} ${Silent}
-      Return
-    ${EndIf}
-    ClearErrors
-    ${GetOptions} $CMDLINE "/R" $R0
-    ${If} ${Errors}
-      Return
-    ${EndIf}
-  ${EndIf}
-  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-    Exec '"$INSTDIR\${MAINBINARYNAME}.exe"'
-  ${EndIf}
-FunctionEnd
-
 Function un.EnsureAppStopped
   StrCpy $R8 0
   StrCpy $R9 ""
-  nsExec::ExecToStack 'tasklist.exe /FI "IMAGENAME eq commandeer.exe" /FO CSV /NH'
+  ReadEnvStr $7 USERDOMAIN
+  ReadEnvStr $8 USERNAME
+  nsExec::ExecToStack 'tasklist.exe /FI "IMAGENAME eq commandeer.exe" /FI "USERNAME eq $7\$8" /FO CSV /NH'
   Pop $0
   Pop $1
   StrCpy $6 ""
@@ -367,7 +355,7 @@ Function un.EnsureAppStopped
     ${EndIf}
     MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "Commandeer is running. Click OK to close it and continue uninstalling, or Cancel to stop without removing anything." IDOK un_kill_app IDCANCEL un_app_cancel
   un_kill_app:
-    nsExec::ExecToStack 'taskkill.exe /IM commandeer.exe /F'
+    nsExec::ExecToStack 'taskkill.exe /FI "USERNAME eq $7\$8" /IM commandeer.exe /F'
     Pop $0
     Pop $1
     ${If} $0 = 0
@@ -381,7 +369,7 @@ Function un.EnsureAppStopped
     Return
   un_verify_kill:
     Sleep 500
-    nsExec::ExecToStack 'tasklist.exe /FI "IMAGENAME eq commandeer.exe" /FO CSV /NH'
+    nsExec::ExecToStack 'tasklist.exe /FI "IMAGENAME eq commandeer.exe" /FI "USERNAME eq $7\$8" /FO CSV /NH'
     Pop $0
     Pop $1
     StrCpy $6 ""
@@ -778,6 +766,7 @@ Function .onInit
   StrCpy $ExistingInstall 0
   StrCpy $IsLegacyInstall 0
   StrCpy $AppWasRunning 0
+  StrCpy $ImportLeftover 0
   StrCpy $LegacyMsiInstall 0
   StrCpy $LegacyVersion "unknown"
   StrCpy $LegacyInstallDir ""
@@ -829,6 +818,13 @@ Function .onInit
     StrCpy $LegacyVersion $R3
   ${EndIf}
 
+  ; A Tauri setup run over a native one updates DisplayVersion but leaves the
+  ; native marker behind, so the marker only counts for its own version.
+  ReadRegStr $R4 HKCU "${UNINSTKEY}" "CommandeerPackagingVersion"
+  ${If} $R4 != $R3
+    StrCpy $R0 ""
+  ${EndIf}
+
   ; A provisional marker written by an uncommitted transaction must not bypass
   ; legacy preflight on a retry. The pending journal records whether this was
   ; already a native install before the interrupted transition.
@@ -867,6 +863,13 @@ Function .onInit
     Goto init_abort
   ${EndIf}
 
+  ; The old app may have been uninstalled with its data kept.
+  ${If} $IsLegacyInstall <> 1
+  ${AndIf} ${FileExists} "$LOCALAPPDATA\${BUNDLEID}\EBWebView\Default\Local Storage\leveldb\CURRENT"
+  ${AndIfNot} ${FileExists} "$APPDATA\${BUNDLEID}\ui-state-v1.json"
+    StrCpy $ImportLeftover 1
+  ${EndIf}
+
   Goto init_done
   init_abort:
     Call ReportFailure
@@ -879,7 +882,12 @@ FunctionEnd
 ; registry write, or old-app teardown. Only the process stop precedes the helper.
 Section "Preflight"
   ${If} $IsLegacyInstall = 1
+  ${OrIf} $ImportLeftover = 1
     !if "${PREFLIGHT_HELPER_PATH}" == ""
+      ${If} $IsLegacyInstall <> 1
+        DetailPrint "Preferences from an earlier Commandeer version were not imported: this package has no migration helper."
+        Goto preflight_done
+      ${EndIf}
       StrCpy $R9 "A legacy Commandeer installation was found at $INSTDIR. This package was built without a migration preflight helper, so setup stopped before changing or uninstalling it."
       Goto preflight_abort
     !else
@@ -921,6 +929,14 @@ Section "Preflight"
   ${EndIf}
   Goto preflight_done
   preflight_abort:
+    ; No installation depends on leftover data, so it must not block setup.
+    ${If} $ImportLeftover = 1
+      DetailPrint "$R9"
+      ${If} $PassiveMode = 1
+        Goto preflight_done
+      ${EndIf}
+      MessageBox MB_YESNO|MB_ICONEXCLAMATION "$R9$\r$\n$\r$\nInstall Commandeer without the preferences of the earlier version?" /SD IDYES IDYES preflight_done
+    ${EndIf}
     Call ReportFailure
     Call ResumePreviousApp
     SetErrorLevel ${FAILURE_EXIT_CODE}
@@ -1076,6 +1092,10 @@ Section "Install"
 
   ClearErrors
   WriteRegStr HKCU "${UNINSTKEY}" "MainBinaryName" "${MAINBINARYNAME}.exe"
+  IfErrors registration_failed
+
+  ClearErrors
+  WriteRegStr HKCU "${UNINSTKEY}" "CommandeerPackagingVersion" "${VERSION}"
   IfErrors registration_failed
 
   ClearErrors
@@ -1247,6 +1267,8 @@ Section "Install"
 SectionEnd
 
 Function .onInstSuccess
+  DeleteRegValue HKCU "${MANUPRODUCTKEY}" "FailedUpdate"
+
   ; `/R` and `/ARGS` are only honoured for silent and passive installs,
   ; matching the Tauri NSIS template. The GUI finish page uses its own run
   ; checkbox instead.
@@ -1262,6 +1284,35 @@ Function .onInstSuccess
       ${EndIf}
       Exec '"$INSTDIR\${MAINBINARYNAME}.exe" $R1'
     ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+; After a failed setup, starts the untouched or restored previous app again if
+; setup closed it, or if an in-app update exited it and asked for a restart. The
+; old app installs updates by itself, so the second failure of the same version
+; leaves it closed instead of looping between updating and restarting.
+Function ResumePreviousApp
+  ${If} $UpdateMode = 1
+    ReadRegStr $R0 HKCU "${MANUPRODUCTKEY}" "FailedUpdate"
+    WriteRegStr HKCU "${MANUPRODUCTKEY}" "FailedUpdate" "${VERSION}"
+    ${If} $R0 == "${VERSION}"
+      MessageBox MB_OK|MB_ICONINFORMATION "This Commandeer update has failed before, so Commandeer was not started again. Your installed version still works: start it from the Start menu and turn off automatic updates in its settings to keep using it." /SD IDOK
+      Return
+    ${EndIf}
+  ${EndIf}
+  ${If} $AppWasRunning <> 1
+    ${If} $PassiveMode <> 1
+    ${AndIfNot} ${Silent}
+      Return
+    ${EndIf}
+    ClearErrors
+    ${GetOptions} $CMDLINE "/R" $R0
+    ${If} ${Errors}
+      Return
+    ${EndIf}
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    Exec '"$INSTDIR\${MAINBINARYNAME}.exe"'
   ${EndIf}
 FunctionEnd
 

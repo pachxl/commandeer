@@ -624,7 +624,13 @@ impl PreferenceBridge {
         let lock = path_lock(&self.state_path);
         let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
         let _ = self.recover_interrupted_unlocked(now_ms)?;
-        let existing = self.load_state_unlocked(now_ms)?;
+        let mut existing = self.load_state_unlocked(now_ms)?;
+        if existing.is_none() {
+            // Creating default state here would make an export that startup
+            // could not read yet look stale for good.
+            let _ = self.import_unlocked(now_ms)?;
+            existing = self.load_state_unlocked(now_ms)?;
+        }
         let mut state = existing.unwrap_or_else(|| NativeUiState {
             updated_at_ms: now_ms,
             preferences: NativeUiPreferences::default(),
@@ -996,6 +1002,21 @@ mod tests {
             fs::create_dir_all(self.state_path.parent().unwrap()).unwrap();
             fs::write(self.bridge.journal_path(), bytes).unwrap();
         }
+    }
+
+    #[test]
+    fn first_native_write_imports_a_pending_export() {
+        let profile = Profile::new();
+        profile.write_export(1000, "first", "true");
+        let state = profile
+            .bridge
+            .update_native(2000, |preferences| {
+                preferences.suppress_confirmation("synthetic");
+            })
+            .unwrap();
+        assert_eq!(state.preferences.last_command.as_deref(), Some("first"));
+        assert!(state.preferences.game_mode);
+        assert!(state.import.is_some());
     }
 
     #[test]

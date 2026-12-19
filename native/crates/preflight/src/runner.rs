@@ -208,7 +208,7 @@ fn verify_export_file_unchanged(path: &Path, expected: &[u8]) -> Result<(), Pref
     Ok(())
 }
 
-fn write_new_export(path: &Path, bytes: &[u8]) -> Result<(), PreflightError> {
+fn write_export(path: &Path, bytes: &[u8], replace: bool) -> Result<(), PreflightError> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -248,9 +248,17 @@ fn write_new_export(path: &Path, bytes: &[u8]) -> Result<(), PreflightError> {
             operation: "sync raw export temp file",
             message: error.to_string(),
         })?;
-    match temp.persist_noclobber(path) {
+    let persisted = if replace {
+        temp.persist(path)
+    } else {
+        temp.persist_noclobber(path)
+    };
+    match persisted {
         Ok(_) => Ok(()),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists || path.exists() => {
+        Err(error)
+            if !replace
+                && (error.error.kind() == std::io::ErrorKind::AlreadyExists || path.exists()) =>
+        {
             Err(PreflightError::ExportConflict {
                 path: path.to_path_buf(),
             })
@@ -310,10 +318,23 @@ fn handle_interrupted(
         ImportStatus::CleanInstall => {
             // Recovery resolved a leftover journal with no state/export; fall
             // through to the ordinary legacy profile path.
-            migrate_legacy_profile(config, bridge, extractor, now_ms, true)
+            migrate_legacy_profile(config, bridge, extractor, now_ms, true, false)
         }
         ImportStatus::BadExport(reason) => Err(PreflightError::ExportRejected(reason.clone())),
     }
+}
+
+/// True when the native state is still exactly what an earlier preflight
+/// imported. The native app was then never used: setup failed afterwards, or the
+/// user went back to the legacy app, which has the newer preferences.
+fn import_is_unused(bridge: &PreferenceBridge, now_ms: u64) -> Result<bool, PreflightError> {
+    let state = bridge.load_native(now_ms).map_err(PreflightError::Bridge)?;
+    Ok(state.is_some_and(|state| {
+        now_ms > state.updated_at_ms
+            && state.import.as_ref().is_some_and(|import| {
+                state.updated_at_ms == import.imported_at_ms.max(import.exported_at_ms)
+            })
+    }))
 }
 
 fn migrate_legacy_profile(
@@ -322,6 +343,7 @@ fn migrate_legacy_profile(
     extractor: &dyn ProfileExtractor,
     now_ms: u64,
     interruption_recovered: bool,
+    replace_import: bool,
 ) -> Result<PreflightReport, PreflightError> {
     let snapshot = match create_snapshot(&config.udf_dir, SnapshotLimits::default())? {
         SnapshotOutcome::NoLegacyProfile {
@@ -389,20 +411,17 @@ fn migrate_legacy_profile(
         .map_err(PreflightError::ExportRejected)?;
     let extracted_entry_count = document.entries.len();
 
-    write_new_export(&config.export_path, &export_bytes)?;
+    write_export(&config.export_path, &export_bytes, replace_import)?;
 
     let post_write = bridge.preflight_at(now_ms);
     match post_write.status {
         PreflightStatus::ImportReady {
-            native_state_present: false,
+            native_state_present,
             ..
-        } => {}
-        PreflightStatus::ImportReady {
-            native_state_present: true,
-            ..
-        } => {
+        } if native_state_present == replace_import => {}
+        PreflightStatus::ImportReady { .. } => {
             return Err(PreflightError::StateVerification(
-                "native state appeared concurrently; refusing to overwrite".to_string(),
+                "native state changed concurrently; refusing to overwrite".to_string(),
             ));
         }
         PreflightStatus::BadExport(reason) => {
@@ -473,6 +492,17 @@ pub fn run_preflight(
 ) -> Result<PreflightReport, PreflightError> {
     let bridge = PreferenceBridge::new(&config.state_path, &config.export_path, TAURI_ORIGIN);
     let preflight = bridge.preflight_at(now_ms);
+    if matches!(
+        preflight.status,
+        PreflightStatus::NativeStateOnly { .. } | PreflightStatus::StaleExport { .. }
+    ) && import_is_unused(&bridge, now_ms)?
+    {
+        let report = migrate_legacy_profile(config, &bridge, extractor, now_ms, false, true)?;
+        // Without a legacy profile there is nothing newer to read.
+        if report.action != Action::CleanInstall {
+            return Ok(report);
+        }
+    }
     match preflight.status {
         PreflightStatus::NativeStateOnly { updated_at_ms } => {
             verify_native_state(&bridge, now_ms, Some(updated_at_ms))?;
@@ -558,7 +588,7 @@ pub fn run_preflight(
         PreflightStatus::NativeStateError(error) => Err(PreflightError::NativeStateRejected(error)),
         PreflightStatus::Interrupted(_) => handle_interrupted(config, &bridge, extractor, now_ms),
         PreflightStatus::CleanInstall => {
-            migrate_legacy_profile(config, &bridge, extractor, now_ms, false)
+            migrate_legacy_profile(config, &bridge, extractor, now_ms, false, false)
         }
     }
 }
