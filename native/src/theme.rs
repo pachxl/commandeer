@@ -1,5 +1,7 @@
 //! Color tokens for the Default palette, retaining the reference theme names.
 
+use std::collections::HashSet;
+
 use commandeer_services::Theme;
 use gpui::{Rgba, rgb, rgba};
 
@@ -27,22 +29,7 @@ impl Default for PaletteTheme {
 }
 
 impl PaletteTheme {
-    pub fn resolve(name: Option<&str>, custom: Vec<Theme>) -> Self {
-        let name = name.unwrap_or("Tokyo Night");
-        let name = if name.eq_ignore_ascii_case("dark") {
-            "Tokyo Night"
-        } else {
-            name
-        };
-        let builtins: Vec<Theme> = serde_json::from_str(include_str!("../assets/themes.json"))
-            .expect("checked-in built-in themes are valid JSON");
-        let Some(theme) = builtins
-            .into_iter()
-            .chain(custom)
-            .find(|theme| theme.name.eq_ignore_ascii_case(name))
-        else {
-            return Self::default();
-        };
+    fn from_theme(theme: &Theme) -> Self {
         let defaults = Self::default();
         let color = |name: &str, fallback| {
             theme
@@ -60,6 +47,40 @@ impl PaletteTheme {
             border: color("--border-strong", defaults.border),
         }
     }
+}
+
+pub type ThemeChoices = Vec<(String, PaletteTheme)>;
+
+pub fn choices(custom: Vec<Theme>) -> ThemeChoices {
+    let builtins: Vec<Theme> = serde_json::from_str(include_str!("../assets/themes.json"))
+        .expect("checked-in built-in themes are valid JSON");
+    let mut seen = HashSet::new();
+    builtins
+        .into_iter()
+        .chain(custom)
+        .filter(|theme| !theme.name.is_empty() && seen.insert(theme.name.to_lowercase()))
+        .map(|theme| {
+            let colors = PaletteTheme::from_theme(&theme);
+            (theme.name, colors)
+        })
+        .collect()
+}
+
+pub fn current_name(name: Option<&str>) -> &str {
+    match name {
+        None => "Tokyo Night",
+        Some(name) if name.eq_ignore_ascii_case("dark") => "Tokyo Night",
+        Some(name) => name,
+    }
+}
+
+pub fn resolve(name: Option<&str>, themes: &ThemeChoices) -> PaletteTheme {
+    let name = current_name(name).to_lowercase();
+    themes
+        .iter()
+        .find(|(label, _)| label.to_lowercase() == name)
+        .map(|(_, colors)| *colors)
+        .unwrap_or_default()
 }
 
 fn parse_color(value: &str) -> Option<Rgba> {
@@ -101,14 +122,14 @@ mod tests {
 
     #[test]
     fn built_in_and_custom_names_resolve_case_insensitively() {
-        let light = PaletteTheme::resolve(Some("light"), Vec::new());
+        let light = resolve(Some("light"), &choices(Vec::new()));
         assert_eq!(light.foreground, rgb(0x2e3440));
         let custom = Theme {
             name: "Fixture".into(),
             variables: [("--accent".into(), "#123456".into())].into(),
         };
         assert_eq!(
-            PaletteTheme::resolve(Some("fixture"), vec![custom]).accent,
+            resolve(Some("fixture"), &choices(vec![custom])).accent,
             rgb(0x123456)
         );
     }

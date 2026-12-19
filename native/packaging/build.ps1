@@ -237,6 +237,11 @@ function Test-InstallerDefinition {
     '!define MANUKEY "Software\${MANUFACTURER}"',
     '!define MANUPRODUCTKEY "${MANUKEY}\${PRODUCTNAME}"',
     '!define FAILURE_EXIT_CODE 2',
+    '!define TX_SECTION "commandeer-install"',
+    '!define TX_JOURNAL "commandeer-install-journal.ini"',
+    '!define TX_JOURNAL_TMP "commandeer-install-journal.tmp"',
+    '!define TX_COMMIT "commandeer-install-committed.ini"',
+    '!define TX_COMMIT_TMP "commandeer-install-committed.tmp"',
     'SetRegView 64',
     'SetShellVarContext current',
     'WriteRegStr HKCU "${MANUPRODUCTKEY}" "" $INSTDIR',
@@ -278,6 +283,31 @@ function Test-InstallerDefinition {
     'Rename "$INSTDIR\uninstall.exe.new" "$INSTDIR\uninstall.exe"',
     'Rename "$INSTDIR\${MAINBINARYNAME}.exe.old" "$INSTDIR\${MAINBINARYNAME}.exe"',
     'Rename "$INSTDIR\uninstall.exe.old" "$INSTDIR\uninstall.exe"',
+    'WriteINIStr "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "State" "prepared"',
+    'WriteINIStr "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "OldExe" "$TxExeOriginallyPresent"',
+    'WriteINIStr "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "OldUninstaller" "$TxUninstallerOriginallyPresent"',
+    'WriteINIStr "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "PriorNative" "$TxPriorNativeMarker"',
+    'Rename "$INSTDIR\${TX_JOURNAL_TMP}" "$INSTDIR\${TX_JOURNAL}"',
+    'WriteINIStr "$INSTDIR\${TX_COMMIT_TMP}" "${TX_SECTION}" "State" "committed"',
+    'Rename "$INSTDIR\${TX_COMMIT_TMP}" "$INSTDIR\${TX_COMMIT}"',
+    'Call RecoverInstallerTransaction',
+    'Call WriteInstallerJournal',
+    'Call WriteInstallerCommit',
+    'IfErrors registration_failed',
+    'registration_failed:',
+    'registration_verified:',
+    'ReadRegStr $0 HKCU "${UNINSTKEY}" "CommandeerPackaging"',
+    'StrCmp $0 "${PACKAGING_ID}" 0 registration_failed',
+    'ReadRegStr $0 HKCU "${UNINSTKEY}" "UninstallString"',
+    'StrCmp $0 "$\"$INSTDIR\uninstall.exe$\"" 0 registration_failed',
+    'ReadRegStr $0 HKCU "Software\Classes\${PROTOCOL}\shell\open\command" ""',
+    'ReadRegStr $0 HKCU "${UNINSTKEY}" "CommandeerPackaging"',
+    'DeleteRegValue HKCU "${UNINSTKEY}" "CommandeerPackaging"',
+    'ReadINIStr $7 "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "PriorNative"',
+    'tx_recover_bad_journal:',
+    'tx_recover_bad_commit:',
+    'tx_recover_committed:',
+    'tx_recover_failed:',
     '${GetOptions} $CMDLINE "/P"',
     '${GetOptions} $CMDLINE "/UPDATE"',
     '${GetOptions} $CMDLINE "/NS"',
@@ -311,6 +341,126 @@ function Test-InstallerDefinition {
     elseif (($preflightIndex -ge $stopIndex) -or ($preflightIndex -ge $stageIndex) -or ($preflightIndex -ge $registryWriteIndex)) {
       $errors.Add('The legacy preflight section must precede process stop, staging, and registry writes.')
     }
+  }
+
+  $installSectionEnd = if ($installIndex -ge 0) { $script.IndexOf('Function .onInstSuccess', $installIndex) } else { -1 }
+  if (($installIndex -lt 0) -or ($installSectionEnd -le $installIndex)) {
+    $errors.Add('Could not isolate the Install section for transaction checks.')
+  }
+  else {
+    $installBody = $script.Substring($installIndex, $installSectionEnd - $installIndex)
+    $stopInInstall = $installBody.IndexOf('Call EnsureAppStopped')
+    $recoverInInstall = $installBody.IndexOf('Call RecoverInstallerTransaction')
+    $stageInInstall = $installBody.IndexOf('File /nonfatal "/oname=${MAINBINARYNAME}.exe.new"')
+    $journalInInstall = $installBody.IndexOf('Call WriteInstallerJournal')
+    $exeBackupInInstall = $installBody.IndexOf('Rename "$INSTDIR\${MAINBINARYNAME}.exe" "$INSTDIR\${MAINBINARYNAME}.exe.old"')
+    $uninstallerBackupInInstall = $installBody.IndexOf('Rename "$INSTDIR\uninstall.exe" "$INSTDIR\uninstall.exe.old"')
+    $exeActivateInInstall = $installBody.IndexOf('Rename "$INSTDIR\${MAINBINARYNAME}.exe.new" "$INSTDIR\${MAINBINARYNAME}.exe"')
+    $uninstallerActivateInInstall = $installBody.IndexOf('Rename "$INSTDIR\uninstall.exe.new" "$INSTDIR\uninstall.exe"')
+    $commitInInstall = $installBody.IndexOf('Call WriteInstallerCommit')
+    if (($stopInInstall -lt 0) -or ($recoverInInstall -lt 0) -or ($stageInInstall -lt 0) -or
+        ($journalInInstall -lt 0) -or ($exeBackupInInstall -lt 0) -or ($uninstallerBackupInInstall -lt 0) -or
+        ($exeActivateInInstall -lt 0) -or ($uninstallerActivateInInstall -lt 0) -or ($commitInInstall -lt 0)) {
+      $errors.Add('Could not locate all transaction instructions in the Install section.')
+    }
+    else {
+      if ($recoverInInstall -le $stopInInstall) {
+        $errors.Add('Transaction recovery must run after the process-stop check.')
+      }
+      if ($recoverInInstall -ge $stageInInstall) {
+        $errors.Add('Transaction recovery must run before staging new payload files.')
+      }
+      if ($journalInInstall -le $stageInInstall) {
+        $errors.Add('Transaction intent must be recorded after staging and before touching destinations.')
+      }
+      if (($journalInInstall -ge $exeBackupInInstall) -or ($journalInInstall -ge $uninstallerBackupInInstall) -or
+          ($journalInInstall -ge $exeActivateInInstall) -or ($journalInInstall -ge $uninstallerActivateInInstall)) {
+        $errors.Add('Transaction intent must be recorded before any destination rename.')
+      }
+
+      $lastRegWriteInInstall = [Math]::Max($installBody.LastIndexOf('WriteRegStr HKCU'), $installBody.LastIndexOf('WriteRegDWORD HKCU'))
+      $lastRegReadInInstall = [Math]::Max($installBody.LastIndexOf('ReadRegStr'), $installBody.LastIndexOf('ReadRegDWORD'))
+      if (($lastRegWriteInInstall -lt 0) -or ($lastRegReadInInstall -lt 0)) {
+        $errors.Add('Could not locate registration writes and verification reads in the Install section.')
+      }
+      else {
+        if ($commitInInstall -le $lastRegWriteInInstall) {
+          $errors.Add('The installer commit marker must be written after all registration writes.')
+        }
+        if ($commitInInstall -le $lastRegReadInInstall) {
+          $errors.Add('The installer commit marker must be written after registration verification reads.')
+        }
+      }
+
+      $regWrites = [regex]::Matches($installBody, '(?m)^[ \t]*WriteReg(?:Str|DWORD) HKCU\b')
+      $checkedRegWrites = [regex]::Matches($installBody, '(?m)^[ \t]*ClearErrors\r?\n[ \t]*WriteReg(?:Str|DWORD) HKCU [^\r\n]+\r?\n[ \t]*IfErrors registration_failed[ \t]*\r?$')
+      if (($regWrites.Count -lt 16) -or ($checkedRegWrites.Count -ne $regWrites.Count)) {
+        $errors.Add("Every registration write must be immediately checked with IfErrors registration_failed ($($checkedRegWrites.Count)/$($regWrites.Count) checked).")
+      }
+
+      $oldBackupDeletes = [regex]::Matches($installBody, '(?m)^[ \t]*Delete "\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe\.old"[ \t]*\r?$')
+      $oldUninstallerDeletes = [regex]::Matches($installBody, '(?m)^[ \t]*Delete "\$INSTDIR\\uninstall\.exe\.old"[ \t]*\r?$')
+      if (($oldBackupDeletes.Count -ne 1) -or ($oldUninstallerDeletes.Count -ne 1)) {
+        $errors.Add('The Install section must contain exactly one post-commit cleanup deletion for each .old backup.')
+      }
+      elseif (($oldBackupDeletes[0].Index -le $commitInInstall) -or ($oldUninstallerDeletes[0].Index -le $commitInInstall)) {
+        $errors.Add('Old backups must not be deleted before the transaction is marked committed.')
+      }
+    }
+  }
+
+  $recoverFunctionStart = $script.IndexOf('Function RecoverInstallerTransaction')
+  if ($recoverFunctionStart -lt 0) {
+    $errors.Add('Missing RecoverInstallerTransaction function.')
+  }
+  else {
+    $recoverFunctionEnd = $script.IndexOf('FunctionEnd', $recoverFunctionStart)
+    if ($recoverFunctionEnd -le $recoverFunctionStart) {
+      $errors.Add('Could not isolate RecoverInstallerTransaction.')
+    }
+    else {
+      $recoverBody = $script.Substring($recoverFunctionStart, $recoverFunctionEnd - $recoverFunctionStart)
+      $committedLabel = $recoverBody.IndexOf('tx_recover_committed:')
+      if ($committedLabel -lt 0) {
+        $errors.Add('RecoverInstallerTransaction is missing its committed-cleanup branch.')
+      }
+      else {
+        $rollbackBody = $recoverBody.Substring(0, $committedLabel)
+        if ([regex]::IsMatch($rollbackBody, 'Delete[^\r\n]*\.old')) {
+          $errors.Add('Uncommitted recovery must never delete .old backups.')
+        }
+        $exeRestore = $rollbackBody.IndexOf('Rename "$INSTDIR\${MAINBINARYNAME}.exe.old" "$INSTDIR\${MAINBINARYNAME}.exe"')
+        $uninstallerRestore = $rollbackBody.IndexOf('Rename "$INSTDIR\uninstall.exe.old" "$INSTDIR\uninstall.exe"')
+        $markerDelete = $rollbackBody.IndexOf('DeleteRegValue HKCU "${UNINSTKEY}" "CommandeerPackaging"')
+        $journalDelete = $rollbackBody.IndexOf('Delete "$INSTDIR\${TX_JOURNAL}"')
+        if (($exeRestore -lt 0) -or ($uninstallerRestore -lt 0) -or ($markerDelete -lt 0) -or ($journalDelete -lt 0)) {
+          $errors.Add('Uncommitted recovery must restore both .old backups, clear a provisional marker, and remove the pending journal.')
+        }
+        elseif (($markerDelete -le $uninstallerRestore) -or ($journalDelete -le $markerDelete)) {
+          $errors.Add('Recovery must restore both files before clearing the provisional marker and pending journal.')
+        }
+      }
+    }
+  }
+
+  $onInitStart = $script.IndexOf('Function .onInit')
+  $onInitEnd = if ($onInitStart -ge 0) { $script.IndexOf('Section "Preflight"', $onInitStart) } else { -1 }
+  if (($onInitStart -lt 0) -or ($onInitEnd -le $onInitStart)) {
+    $errors.Add('Could not isolate .onInit for legacy-preflight journal checks.')
+  }
+  else {
+    $onInitBody = $script.Substring($onInitStart, $onInitEnd - $onInitStart)
+    $priorJournalIndex = $onInitBody.IndexOf('ReadINIStr $7 "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "PriorNative"')
+    $markerCompareIndex = $onInitBody.IndexOf('${If} $R0 == "${PACKAGING_ID}"')
+    if (($priorJournalIndex -lt 0) -or ($markerCompareIndex -lt 0) -or ($priorJournalIndex -ge $markerCompareIndex) -or (-not $onInitBody.Contains('StrCpy $R0 ""'))) {
+      $errors.Add('A pending journal must suppress a provisional native marker before legacy classification.')
+    }
+  }
+
+  $preflightCallIndex = $script.IndexOf('Section "Preflight"')
+  $recoverCallIndex = $script.IndexOf('Call RecoverInstallerTransaction')
+  if (($preflightCallIndex -lt 0) -or ($recoverCallIndex -lt 0) -or ($preflightCallIndex -ge $recoverCallIndex)) {
+    $errors.Add('Transaction recovery must remain after the fail-closed legacy preflight section.')
   }
 
   $execWaitMatches = [regex]::Matches($script, 'ExecWait')

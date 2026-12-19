@@ -45,6 +45,11 @@ ${StrCase}
 !define MANUKEY "Software\${MANUFACTURER}"
 !define MANUPRODUCTKEY "${MANUKEY}\${PRODUCTNAME}"
 !define FAILURE_EXIT_CODE 2
+!define TX_SECTION "commandeer-install"
+!define TX_JOURNAL "commandeer-install-journal.ini"
+!define TX_JOURNAL_TMP "commandeer-install-journal.tmp"
+!define TX_COMMIT "commandeer-install-committed.ini"
+!define TX_COMMIT_TMP "commandeer-install-committed.tmp"
 
 InstallDir "$LOCALAPPDATA\${PRODUCTNAME}"
 Name "${PRODUCTNAME}"
@@ -72,10 +77,10 @@ Var LegacyInstallDir
 Var OldMainBinaryName
 Var DeleteAppDataCheckbox
 Var DeleteAppDataCheckboxState
-Var RollbackOldExe
-Var RollbackOldUninstaller
-Var NewExeInstalled
-Var NewUninstallerInstalled
+Var TxExeOriginallyPresent
+Var TxUninstallerOriginallyPresent
+Var TxPriorNativeMarker
+Var InstallFailureMessage
 
 ; Installer pages.
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
@@ -383,6 +388,322 @@ Function un.EnsureAppStopped
     Return
 FunctionEnd
 
+; Writes and verifies the durable intent for this install transaction before
+; either destination executable is renamed. The journal records whether the
+; previous executable and uninstaller existed so a retry can restore the whole
+; pair instead of leaving a mixed new/old pair.
+Function WriteInstallerJournal
+  StrCpy $R8 0
+  StrCpy $R9 ""
+  Delete "$INSTDIR\${TX_JOURNAL_TMP}"
+  ClearErrors
+  WriteINIStr "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "Format" "1"
+  IfErrors tx_journal_write_failed
+  ClearErrors
+  WriteINIStr "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "PackagingId" "${PACKAGING_ID}"
+  IfErrors tx_journal_write_failed
+  ClearErrors
+  WriteINIStr "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "State" "prepared"
+  IfErrors tx_journal_write_failed
+  ClearErrors
+  WriteINIStr "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "OldExe" "$TxExeOriginallyPresent"
+  IfErrors tx_journal_write_failed
+  ClearErrors
+  WriteINIStr "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "OldUninstaller" "$TxUninstallerOriginallyPresent"
+  IfErrors tx_journal_write_failed
+  ClearErrors
+  WriteINIStr "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "PriorNative" "$TxPriorNativeMarker"
+  IfErrors tx_journal_write_failed
+
+  ReadINIStr $0 "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "Format"
+  StrCmp $0 "1" 0 tx_journal_write_failed
+  ReadINIStr $0 "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "PackagingId"
+  StrCmp $0 "${PACKAGING_ID}" 0 tx_journal_write_failed
+  ReadINIStr $0 "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "State"
+  StrCmp $0 "prepared" 0 tx_journal_write_failed
+  ReadINIStr $0 "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "OldExe"
+  StrCmp $0 "$TxExeOriginallyPresent" 0 tx_journal_write_failed
+  ReadINIStr $0 "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "OldUninstaller"
+  StrCmp $0 "$TxUninstallerOriginallyPresent" 0 tx_journal_write_failed
+  ReadINIStr $0 "$INSTDIR\${TX_JOURNAL_TMP}" "${TX_SECTION}" "PriorNative"
+  StrCmp $0 "$TxPriorNativeMarker" 0 tx_journal_write_failed
+
+  ClearErrors
+  Rename "$INSTDIR\${TX_JOURNAL_TMP}" "$INSTDIR\${TX_JOURNAL}"
+  IfErrors tx_journal_write_failed
+  Return
+
+  tx_journal_write_failed:
+    StrCpy $R8 1
+    StrCpy $R9 "Could not write the installer transaction journal at $INSTDIR. Existing Commandeer files were not changed."
+    Delete "$INSTDIR\${TX_JOURNAL_TMP}"
+FunctionEnd
+
+; Marks a transaction committed only after every registration write has been
+; checked. The separate commit marker makes the transition one-way and
+; crash-safe without overwriting the pending journal in place.
+Function WriteInstallerCommit
+  StrCpy $R8 0
+  StrCpy $R9 ""
+  Delete "$INSTDIR\${TX_COMMIT_TMP}"
+  ClearErrors
+  WriteINIStr "$INSTDIR\${TX_COMMIT_TMP}" "${TX_SECTION}" "Format" "1"
+  IfErrors tx_commit_write_failed
+  ClearErrors
+  WriteINIStr "$INSTDIR\${TX_COMMIT_TMP}" "${TX_SECTION}" "PackagingId" "${PACKAGING_ID}"
+  IfErrors tx_commit_write_failed
+  ClearErrors
+  WriteINIStr "$INSTDIR\${TX_COMMIT_TMP}" "${TX_SECTION}" "State" "committed"
+  IfErrors tx_commit_write_failed
+
+  ReadINIStr $0 "$INSTDIR\${TX_COMMIT_TMP}" "${TX_SECTION}" "Format"
+  StrCmp $0 "1" 0 tx_commit_write_failed
+  ReadINIStr $0 "$INSTDIR\${TX_COMMIT_TMP}" "${TX_SECTION}" "PackagingId"
+  StrCmp $0 "${PACKAGING_ID}" 0 tx_commit_write_failed
+  ReadINIStr $0 "$INSTDIR\${TX_COMMIT_TMP}" "${TX_SECTION}" "State"
+  StrCmp $0 "committed" 0 tx_commit_write_failed
+
+  ClearErrors
+  Rename "$INSTDIR\${TX_COMMIT_TMP}" "$INSTDIR\${TX_COMMIT}"
+  IfErrors tx_commit_write_failed
+  Return
+
+  tx_commit_write_failed:
+    StrCpy $R8 1
+    StrCpy $R9 "Could not record the committed installer transaction at $INSTDIR. The previous files will be recovered if possible."
+    Delete "$INSTDIR\${TX_COMMIT_TMP}"
+FunctionEnd
+
+; Recovers an interrupted transaction before staging a new attempt. A valid
+; commit marker finishes committed cleanup. Otherwise a prepared journal
+; restores both destination files from the recorded original pair, keeping the
+; journal and every remaining .old backup intact if any step fails.
+Function RecoverInstallerTransaction
+  StrCpy $R8 0
+  StrCpy $R9 ""
+  StrCpy $5 ""
+
+  ${If} ${FileExists} "$INSTDIR\${TX_COMMIT}"
+    ReadINIStr $0 "$INSTDIR\${TX_COMMIT}" "${TX_SECTION}" "Format"
+    StrCmp $0 "1" 0 tx_recover_bad_commit
+    ReadINIStr $0 "$INSTDIR\${TX_COMMIT}" "${TX_SECTION}" "PackagingId"
+    StrCmp $0 "${PACKAGING_ID}" 0 tx_recover_bad_commit
+    ReadINIStr $0 "$INSTDIR\${TX_COMMIT}" "${TX_SECTION}" "State"
+    StrCmp $0 "committed" 0 tx_recover_bad_commit
+    ${If} ${FileExists} "$INSTDIR\${TX_JOURNAL}"
+      ReadINIStr $0 "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "Format"
+      StrCmp $0 "1" 0 tx_recover_bad_journal
+      ReadINIStr $0 "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "PackagingId"
+      StrCmp $0 "${PACKAGING_ID}" 0 tx_recover_bad_journal
+      ReadINIStr $0 "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "State"
+      StrCmp $0 "prepared" 0 tx_recover_bad_journal
+      ReadINIStr $TxExeOriginallyPresent "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "OldExe"
+      StrCmp $TxExeOriginallyPresent "0" tx_recover_commit_exe_ok
+      StrCmp $TxExeOriginallyPresent "1" 0 tx_recover_bad_journal
+      tx_recover_commit_exe_ok:
+      ReadINIStr $TxUninstallerOriginallyPresent "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "OldUninstaller"
+      StrCmp $TxUninstallerOriginallyPresent "0" tx_recover_commit_uninstaller_ok
+      StrCmp $TxUninstallerOriginallyPresent "1" 0 tx_recover_bad_journal
+      tx_recover_commit_uninstaller_ok:
+      ReadINIStr $0 "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "PriorNative"
+      StrCmp $0 "0" tx_recover_commit_prior_ok
+      StrCmp $0 "1" 0 tx_recover_bad_journal
+      tx_recover_commit_prior_ok:
+    ${EndIf}
+    Goto tx_recover_committed
+  ${EndIf}
+
+  ${IfNot} ${FileExists} "$INSTDIR\${TX_JOURNAL}"
+    ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe.old"
+    ${OrIf} ${FileExists} "$INSTDIR\uninstall.exe.old"
+      StrCpy $R8 1
+      StrCpy $R9 "Found previous Commandeer backup files without an installer transaction journal at $INSTDIR. The backup files and existing installation were left unchanged. Restore or remove the backup files manually before retrying."
+      Return
+    ${EndIf}
+    Delete "$INSTDIR\${TX_JOURNAL_TMP}"
+    Delete "$INSTDIR\${TX_COMMIT_TMP}"
+    Return
+  ${EndIf}
+
+  ReadINIStr $0 "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "Format"
+  StrCmp $0 "1" 0 tx_recover_bad_journal
+  ReadINIStr $0 "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "PackagingId"
+  StrCmp $0 "${PACKAGING_ID}" 0 tx_recover_bad_journal
+  ReadINIStr $0 "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "State"
+  StrCmp $0 "prepared" 0 tx_recover_bad_journal
+  ReadINIStr $TxExeOriginallyPresent "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "OldExe"
+  StrCmp $TxExeOriginallyPresent "0" tx_recover_exe_flag_ok
+  StrCmp $TxExeOriginallyPresent "1" 0 tx_recover_bad_journal
+  tx_recover_exe_flag_ok:
+  ReadINIStr $TxUninstallerOriginallyPresent "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "OldUninstaller"
+  StrCmp $TxUninstallerOriginallyPresent "0" tx_recover_uninstaller_flag_ok
+  StrCmp $TxUninstallerOriginallyPresent "1" 0 tx_recover_bad_journal
+  tx_recover_uninstaller_flag_ok:
+  ReadINIStr $TxPriorNativeMarker "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "PriorNative"
+  StrCmp $TxPriorNativeMarker "0" tx_recover_prior_flag_ok
+  StrCmp $TxPriorNativeMarker "1" 0 tx_recover_bad_journal
+  tx_recover_prior_flag_ok:
+
+  ; Restore the executable to its recorded pre-transaction state.
+  ${If} $TxExeOriginallyPresent = 1
+    ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe.old"
+      ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+        ClearErrors
+        Delete "$INSTDIR\${MAINBINARYNAME}.exe"
+        ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+          StrCpy $5 "could not remove an interrupted new Commandeer executable before restoring its backup"
+          Goto tx_recover_failed
+        ${EndIf}
+      ${EndIf}
+      ClearErrors
+      Rename "$INSTDIR\${MAINBINARYNAME}.exe.old" "$INSTDIR\${MAINBINARYNAME}.exe"
+      ${If} ${Errors}
+        StrCpy $5 "could not restore the previous Commandeer executable from its .old backup"
+        Goto tx_recover_failed
+      ${EndIf}
+      ${IfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+        StrCpy $5 "the previous Commandeer executable was missing after restoring its .old backup"
+        Goto tx_recover_failed
+      ${EndIf}
+    ${Else}
+      ${IfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+        StrCpy $5 "the previous Commandeer executable and its .old backup are missing"
+        Goto tx_recover_failed
+      ${EndIf}
+    ${EndIf}
+  ${Else}
+    ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe.old"
+      StrCpy $5 "found an unexpected Commandeer executable .old backup for a fresh install"
+      Goto tx_recover_failed
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+      ClearErrors
+      Delete "$INSTDIR\${MAINBINARYNAME}.exe"
+      ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+        StrCpy $5 "could not remove a partially installed Commandeer executable"
+        Goto tx_recover_failed
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+
+  ; Restore the uninstaller as part of the same pair.
+  ${If} $TxUninstallerOriginallyPresent = 1
+    ${If} ${FileExists} "$INSTDIR\uninstall.exe.old"
+      ${If} ${FileExists} "$INSTDIR\uninstall.exe"
+        ClearErrors
+        Delete "$INSTDIR\uninstall.exe"
+        ${If} ${FileExists} "$INSTDIR\uninstall.exe"
+          StrCpy $5 "could not remove an interrupted new uninstaller before restoring its backup"
+          Goto tx_recover_failed
+        ${EndIf}
+      ${EndIf}
+      ClearErrors
+      Rename "$INSTDIR\uninstall.exe.old" "$INSTDIR\uninstall.exe"
+      ${If} ${Errors}
+        StrCpy $5 "could not restore the previous uninstaller from its .old backup"
+        Goto tx_recover_failed
+      ${EndIf}
+      ${IfNot} ${FileExists} "$INSTDIR\uninstall.exe"
+        StrCpy $5 "the previous uninstaller was missing after restoring its .old backup"
+        Goto tx_recover_failed
+      ${EndIf}
+    ${Else}
+      ${IfNot} ${FileExists} "$INSTDIR\uninstall.exe"
+        StrCpy $5 "the previous uninstaller and its .old backup are missing"
+        Goto tx_recover_failed
+      ${EndIf}
+    ${EndIf}
+  ${Else}
+    ${If} ${FileExists} "$INSTDIR\uninstall.exe.old"
+      StrCpy $5 "found an unexpected uninstaller .old backup for a fresh install"
+      Goto tx_recover_failed
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\uninstall.exe"
+      ClearErrors
+      Delete "$INSTDIR\uninstall.exe"
+      ${If} ${FileExists} "$INSTDIR\uninstall.exe"
+        StrCpy $5 "could not remove a partially installed uninstaller"
+        Goto tx_recover_failed
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+
+  ; Both destinations now match their recorded pre-transaction state. If this
+  ; was a legacy installation, remove the provisional native marker so a retry
+  ; still passes the fail-closed legacy preflight gate.
+  ${If} $TxPriorNativeMarker = 0
+    DeleteRegValue HKCU "${UNINSTKEY}" "CommandeerPackaging"
+    ReadRegStr $0 HKCU "${UNINSTKEY}" "CommandeerPackaging"
+    ${If} $0 != ""
+      StrCpy $R8 1
+      StrCpy $R9 "The previous Commandeer files were restored, but the provisional packaging registration marker could not be removed. The transaction journal was preserved; retry setup."
+      Return
+    ${EndIf}
+  ${EndIf}
+
+  Delete "$INSTDIR\${MAINBINARYNAME}.exe.new"
+  Delete "$INSTDIR\uninstall.exe.new"
+  Delete "$INSTDIR\${TX_JOURNAL_TMP}"
+  Delete "$INSTDIR\${TX_COMMIT_TMP}"
+  ClearErrors
+  Delete "$INSTDIR\${TX_JOURNAL}"
+  ${If} ${FileExists} "$INSTDIR\${TX_JOURNAL}"
+    StrCpy $R8 1
+    StrCpy $R9 "The previous Commandeer files were restored, but the installer transaction journal could not be removed. No new files were installed; retry setup."
+  ${EndIf}
+  Return
+
+  tx_recover_committed:
+    Delete "$INSTDIR\${MAINBINARYNAME}.exe.old"
+    ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe.old"
+      StrCpy $R8 1
+      StrCpy $R9 "A previously committed installer transaction still has a Commandeer executable backup that could not be removed. Existing files and transaction markers were left unchanged."
+      Return
+    ${EndIf}
+    Delete "$INSTDIR\uninstall.exe.old"
+    ${If} ${FileExists} "$INSTDIR\uninstall.exe.old"
+      StrCpy $R8 1
+      StrCpy $R9 "A previously committed installer transaction still has an uninstaller backup that could not be removed. Existing files and transaction markers were left unchanged."
+      Return
+    ${EndIf}
+    Delete "$INSTDIR\${MAINBINARYNAME}.exe.new"
+    Delete "$INSTDIR\uninstall.exe.new"
+    ${If} ${FileExists} "$INSTDIR\${TX_JOURNAL}"
+      ClearErrors
+      Delete "$INSTDIR\${TX_JOURNAL}"
+      ${If} ${FileExists} "$INSTDIR\${TX_JOURNAL}"
+        StrCpy $R8 1
+        StrCpy $R9 "A previously committed installer transaction journal could not be removed. The commit marker was preserved for safe cleanup on the next run."
+        Return
+      ${EndIf}
+    ${EndIf}
+    Delete "$INSTDIR\${TX_JOURNAL_TMP}"
+    Delete "$INSTDIR\${TX_COMMIT_TMP}"
+    ClearErrors
+    Delete "$INSTDIR\${TX_COMMIT}"
+    ${If} ${FileExists} "$INSTDIR\${TX_COMMIT}"
+      StrCpy $R8 1
+      StrCpy $R9 "A previously committed installer transaction marker could not be removed. No new installation files were changed; retry setup."
+      Return
+    ${EndIf}
+    Return
+
+  tx_recover_bad_commit:
+    StrCpy $R8 1
+    StrCpy $R9 "The installer transaction commit marker at $INSTDIR is incomplete or invalid. Existing files and backups were left untouched."
+    Return
+
+  tx_recover_bad_journal:
+    StrCpy $R8 1
+    StrCpy $R9 "The installer transaction journal at $INSTDIR is incomplete or invalid. Existing files and backups were left untouched."
+    Return
+
+  tx_recover_failed:
+    StrCpy $R8 1
+    StrCpy $R9 "Could not recover the interrupted Commandeer installation: $5. Existing files, .old backups, and the transaction journal were left in place for retry."
+    Return
+FunctionEnd
+
 Function CreateOrUpdateStartMenuShortcut
   ; Retarget a shortcut created by an older binary name before deciding
   ; whether the current invocation should create shortcuts.
@@ -485,6 +806,24 @@ Function .onInit
     StrCpy $LegacyVersion $R3
   ${EndIf}
 
+  ; A provisional marker written by an uncommitted transaction must not bypass
+  ; legacy preflight on a retry. The pending journal records whether this was
+  ; already a native install before the interrupted transition.
+  ${If} ${FileExists} "$INSTDIR\${TX_JOURNAL}"
+    ${IfNot} ${FileExists} "$INSTDIR\${TX_COMMIT}"
+      ReadINIStr $4 "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "Format"
+      ReadINIStr $5 "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "PackagingId"
+      ReadINIStr $6 "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "State"
+      ReadINIStr $7 "$INSTDIR\${TX_JOURNAL}" "${TX_SECTION}" "PriorNative"
+      ${If} $4 == "1"
+      ${AndIf} $5 == "${PACKAGING_ID}"
+      ${AndIf} $6 == "prepared"
+      ${AndIf} $7 == "0"
+        StrCpy $R0 ""
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+
   ${If} $R0 == "${PACKAGING_ID}"
     StrCpy $ExistingInstall 1
   ${Else}
@@ -569,199 +908,300 @@ Section "Install"
     Abort
   ${EndIf}
 
-  StrCpy $RollbackOldExe 0
-  StrCpy $RollbackOldUninstaller 0
-  StrCpy $NewExeInstalled 0
-  StrCpy $NewUninstallerInstalled 0
+  StrCpy $InstallFailureMessage ""
+  StrCpy $TxExeOriginallyPresent 0
+  StrCpy $TxUninstallerOriginallyPresent 0
+
+  ; Finish cleanup from a committed transaction, or restore the previous
+  ; executable/uninstaller pair from an uncommitted one before staging again.
+  Call RecoverInstallerTransaction
+  ${If} $R8 != 0
+    Call ReportFailure
+    SetErrorLevel ${FAILURE_EXIT_CODE}
+    Abort
+  ${EndIf}
 
   CreateDirectory "$INSTDIR"
   SetOutPath "$INSTDIR"
 
-  ; Stage both payload files before touching the existing executable or
-  ; uninstaller. A staging failure leaves the previous app completely intact.
+  ; Stage both payload files before recording transaction intent or touching
+  ; the existing executable or uninstaller.
   ClearErrors
   File /nonfatal "/oname=${MAINBINARYNAME}.exe.new" "${MAINBINARYSRCPATH}"
   ${If} ${Errors}
-    StrCpy $R9 "Could not stage the new Commandeer executable. Existing files were not changed."
+    StrCpy $InstallFailureMessage "Could not stage the new Commandeer executable. Existing files were not changed."
     Goto install_failure
   ${EndIf}
   ${IfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe.new"
-    StrCpy $R9 "Could not stage the new Commandeer executable. Existing files were not changed."
+    StrCpy $InstallFailureMessage "Could not stage the new Commandeer executable. Existing files were not changed."
     Goto install_failure
   ${EndIf}
 
   ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe.new"
   ${If} ${Errors}
-    StrCpy $R9 "Could not stage the new uninstaller. Existing files were not changed."
+    StrCpy $InstallFailureMessage "Could not stage the new uninstaller. Existing files were not changed."
     Goto install_failure
   ${EndIf}
   ${IfNot} ${FileExists} "$INSTDIR\uninstall.exe.new"
-    StrCpy $R9 "Could not stage the new uninstaller. Existing files were not changed."
+    StrCpy $InstallFailureMessage "Could not stage the new uninstaller. Existing files were not changed."
     Goto install_failure
   ${EndIf}
 
-  ; Recover an interrupted swap if only a .old backup remains, and clear any
-  ; stale backup before creating fresh backups.
-  ${IfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-  ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe.old"
-    ClearErrors
-    Rename "$INSTDIR\${MAINBINARYNAME}.exe.old" "$INSTDIR\${MAINBINARYNAME}.exe"
-    ${If} ${Errors}
-      StrCpy $R9 "Could not recover the previous Commandeer executable before upgrading. Existing files were not changed."
-      Goto install_failure
-    ${EndIf}
-  ${EndIf}
-  ${IfNot} ${FileExists} "$INSTDIR\uninstall.exe"
-  ${AndIf} ${FileExists} "$INSTDIR\uninstall.exe.old"
-    ClearErrors
-    Rename "$INSTDIR\uninstall.exe.old" "$INSTDIR\uninstall.exe"
-    ${If} ${Errors}
-      StrCpy $R9 "Could not recover the previous uninstaller before upgrading. Existing files were not changed."
-      Goto install_failure
-    ${EndIf}
-  ${EndIf}
-
-  Delete "$INSTDIR\${MAINBINARYNAME}.exe.old"
-  Delete "$INSTDIR\uninstall.exe.old"
-  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe.old"
-    StrCpy $R9 "Could not clear a stale backup of the previous Commandeer executable. Existing files were not changed."
-    Goto install_failure
-  ${EndIf}
-  ${If} ${FileExists} "$INSTDIR\uninstall.exe.old"
-    StrCpy $R9 "Could not clear a stale backup of the previous uninstaller. Existing files were not changed."
-    Goto install_failure
-  ${EndIf}
-
-  ; Move the previous files aside so a failed activation can restore them.
+  ; Record the original pair and prior marker state in a durable journal
+  ; before touching destinations.
+  StrCpy $TxExeOriginallyPresent 0
   ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    StrCpy $TxExeOriginallyPresent 1
+  ${EndIf}
+  StrCpy $TxUninstallerOriginallyPresent 0
+  ${If} ${FileExists} "$INSTDIR\uninstall.exe"
+    StrCpy $TxUninstallerOriginallyPresent 1
+  ${EndIf}
+  StrCpy $TxPriorNativeMarker 0
+  ReadRegStr $0 HKCU "${UNINSTKEY}" "CommandeerPackaging"
+  ${If} $0 == "${PACKAGING_ID}"
+    StrCpy $TxPriorNativeMarker 1
+  ${EndIf}
+
+  Call WriteInstallerJournal
+  ${If} $R8 != 0
+    StrCpy $InstallFailureMessage $R9
+    Goto install_failure
+  ${EndIf}
+
+  ; Move the previous files aside so a failed activation can restore the pair.
+  ${If} $TxExeOriginallyPresent = 1
     ClearErrors
     Rename "$INSTDIR\${MAINBINARYNAME}.exe" "$INSTDIR\${MAINBINARYNAME}.exe.old"
     ${If} ${Errors}
-      StrCpy $R9 "Could not back up the previous Commandeer executable. Existing files were not changed."
-      Goto install_failure
+      StrCpy $InstallFailureMessage "Could not back up the previous Commandeer executable. Existing files are being restored."
+      Goto install_rollback
     ${EndIf}
-    StrCpy $RollbackOldExe 1
   ${EndIf}
 
-  ${If} ${FileExists} "$INSTDIR\uninstall.exe"
+  ${If} $TxUninstallerOriginallyPresent = 1
     ClearErrors
     Rename "$INSTDIR\uninstall.exe" "$INSTDIR\uninstall.exe.old"
     ${If} ${Errors}
-      StrCpy $R9 "Could not back up the previous uninstaller. The previous Commandeer executable is being restored."
+      StrCpy $InstallFailureMessage "Could not back up the previous uninstaller. Previous files are being restored."
       Goto install_rollback
     ${EndIf}
-    StrCpy $RollbackOldUninstaller 1
   ${EndIf}
 
   ClearErrors
   Rename "$INSTDIR\${MAINBINARYNAME}.exe.new" "$INSTDIR\${MAINBINARYNAME}.exe"
   ${If} ${Errors}
-    StrCpy $R9 "Could not activate the new Commandeer executable. Previous files are being restored."
+    StrCpy $InstallFailureMessage "Could not activate the new Commandeer executable. Previous files are being restored."
     Goto install_rollback
   ${EndIf}
-  StrCpy $NewExeInstalled 1
 
   ClearErrors
   Rename "$INSTDIR\uninstall.exe.new" "$INSTDIR\uninstall.exe"
   ${If} ${Errors}
-    StrCpy $R9 "Could not activate the new uninstaller. Previous files are being restored."
+    StrCpy $InstallFailureMessage "Could not activate the new uninstaller. Previous files are being restored."
     Goto install_rollback
   ${EndIf}
-  StrCpy $NewUninstallerInstalled 1
 
   ; From here the new files are in place. Registry/protocol/shortcut writes
-  ; use the same identity and paths as the legacy Tauri install.
+  ; use the same identity and paths as the legacy Tauri install. Every
+  ; registration write must succeed before the transaction is committed.
+  ClearErrors
   WriteRegStr HKCU "${MANUPRODUCTKEY}" "" $INSTDIR
+  IfErrors registration_failed
 
+  ClearErrors
   WriteRegStr HKCU "${UNINSTKEY}" "DisplayName" "${PRODUCTNAME}"
+  IfErrors registration_failed
+
+  ClearErrors
   WriteRegStr HKCU "${UNINSTKEY}" "DisplayIcon" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\""
+  IfErrors registration_failed
+
+  ClearErrors
   WriteRegStr HKCU "${UNINSTKEY}" "DisplayVersion" "${VERSION}"
+  IfErrors registration_failed
+
+  ClearErrors
   WriteRegStr HKCU "${UNINSTKEY}" "Publisher" "${MANUFACTURER}"
+  IfErrors registration_failed
+
+  ClearErrors
   WriteRegStr HKCU "${UNINSTKEY}" "InstallLocation" "$\"$INSTDIR$\""
+  IfErrors registration_failed
+
+  ClearErrors
   WriteRegStr HKCU "${UNINSTKEY}" "UninstallString" "$\"$INSTDIR\uninstall.exe$\""
+  IfErrors registration_failed
+
+  ClearErrors
   WriteRegDWORD HKCU "${UNINSTKEY}" "NoModify" "1"
+  IfErrors registration_failed
+
+  ClearErrors
   WriteRegDWORD HKCU "${UNINSTKEY}" "NoRepair" "1"
+  IfErrors registration_failed
+
+  ClearErrors
   WriteRegStr HKCU "${UNINSTKEY}" "MainBinaryName" "${MAINBINARYNAME}.exe"
+  IfErrors registration_failed
+
+  ClearErrors
   WriteRegStr HKCU "${UNINSTKEY}" "CommandeerPackaging" "${PACKAGING_ID}"
+  IfErrors registration_failed
 
   ${GetSize} "$INSTDIR" "/M=uninstall.exe /S=0K /G=0" $0 $1 $2
   IntOp $0 $0 + ${ESTIMATEDSIZE}
   IntFmt $0 "0x%08X" $0
+  ClearErrors
   WriteRegDWORD HKCU "${UNINSTKEY}" "EstimatedSize" "$0"
+  IfErrors registration_failed
 
+  ClearErrors
   WriteRegStr HKCU "Software\Classes\${PROTOCOL}" "URL Protocol" ""
-  WriteRegStr HKCU "Software\Classes\${PROTOCOL}" "" "URL:${BUNDLEID} protocol"
-  WriteRegStr HKCU "Software\Classes\${PROTOCOL}\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
-  WriteRegStr HKCU "Software\Classes\${PROTOCOL}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+  IfErrors registration_failed
 
+  ClearErrors
+  WriteRegStr HKCU "Software\Classes\${PROTOCOL}" "" "URL:${BUNDLEID} protocol"
+  IfErrors registration_failed
+
+  ClearErrors
+  WriteRegStr HKCU "Software\Classes\${PROTOCOL}\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
+  IfErrors registration_failed
+
+  ClearErrors
+  WriteRegStr HKCU "Software\Classes\${PROTOCOL}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+  IfErrors registration_failed
+
+  ; Read back the identity-bearing registration values before committing.
+  ReadRegStr $0 HKCU "${MANUPRODUCTKEY}" ""
+  StrCmp $0 "$INSTDIR" 0 registration_failed
+  ReadRegStr $0 HKCU "${UNINSTKEY}" "DisplayName"
+  StrCmp $0 "${PRODUCTNAME}" 0 registration_failed
+  ReadRegStr $0 HKCU "${UNINSTKEY}" "DisplayIcon"
+  StrCmp $0 "$\"$INSTDIR\${MAINBINARYNAME}.exe$\"" 0 registration_failed
+  ReadRegStr $0 HKCU "${UNINSTKEY}" "DisplayVersion"
+  StrCmp $0 "${VERSION}" 0 registration_failed
+  ReadRegStr $0 HKCU "${UNINSTKEY}" "Publisher"
+  StrCmp $0 "${MANUFACTURER}" 0 registration_failed
+  ReadRegStr $0 HKCU "${UNINSTKEY}" "InstallLocation"
+  StrCmp $0 "$\"$INSTDIR$\"" 0 registration_failed
+  ReadRegStr $0 HKCU "${UNINSTKEY}" "UninstallString"
+  StrCmp $0 "$\"$INSTDIR\uninstall.exe$\"" 0 registration_failed
+  ReadRegDWORD $1 HKCU "${UNINSTKEY}" "NoModify"
+  StrCmp $1 "1" 0 registration_failed
+  ReadRegDWORD $1 HKCU "${UNINSTKEY}" "NoRepair"
+  StrCmp $1 "1" 0 registration_failed
+  ReadRegStr $0 HKCU "${UNINSTKEY}" "MainBinaryName"
+  StrCmp $0 "${MAINBINARYNAME}.exe" 0 registration_failed
+  ReadRegStr $0 HKCU "${UNINSTKEY}" "CommandeerPackaging"
+  StrCmp $0 "${PACKAGING_ID}" 0 registration_failed
+  ReadRegDWORD $1 HKCU "${UNINSTKEY}" "EstimatedSize"
+  StrCmp $1 "" registration_failed
+  ReadRegStr $0 HKCU "Software\Classes\${PROTOCOL}" ""
+  StrCmp $0 "URL:${BUNDLEID} protocol" 0 registration_failed
+  ReadRegStr $0 HKCU "Software\Classes\${PROTOCOL}\DefaultIcon" ""
+  StrCmp $0 "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0" 0 registration_failed
+  ReadRegStr $0 HKCU "Software\Classes\${PROTOCOL}\shell\open\command" ""
+  StrCmp $0 "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\"" 0 registration_failed
+
+  Goto registration_verified
+
+  registration_failed:
+    StrCpy $InstallFailureMessage "Could not write or verify Commandeer registration data. Previous files are being restored."
+    Goto install_rollback
+
+  registration_verified:
   Call CreateOrUpdateStartMenuShortcut
+  ${If} $UpdateMode <> 1
+  ${AndIf} $NoShortcutMode <> 1
+    ${IfNot} ${FileExists} "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+      StrCpy $InstallFailureMessage "Could not create or verify the Start menu shortcut. Previous files are being restored."
+      Goto install_rollback
+    ${EndIf}
+  ${EndIf}
+  ${If} ${FileExists} "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+    !insertmacro IsShortcutTarget "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Pop $0
+    ${If} $0 != 1
+      StrCpy $InstallFailureMessage "The Start menu shortcut does not target the installed Commandeer executable. Previous files are being restored."
+      Goto install_rollback
+    ${EndIf}
+  ${EndIf}
+
   ${If} $PassiveMode = 1
   ${OrIf} ${Silent}
     Call CreateOrUpdateDesktopShortcut
+    ${If} $UpdateMode <> 1
+    ${AndIf} $NoShortcutMode <> 1
+      ${IfNot} ${FileExists} "$DESKTOP\${PRODUCTNAME}.lnk"
+        StrCpy $InstallFailureMessage "Could not create or verify the desktop shortcut. Previous files are being restored."
+        Goto install_rollback
+      ${EndIf}
+    ${EndIf}
+    ${If} ${FileExists} "$DESKTOP\${PRODUCTNAME}.lnk"
+      !insertmacro IsShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+      Pop $0
+      ${If} $0 != 1
+        StrCpy $InstallFailureMessage "The desktop shortcut does not target the installed Commandeer executable. Previous files are being restored."
+        Goto install_rollback
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
 
-  ; Commit succeeded; remove backups and finish optional old-binary cleanup.
+  Call WriteInstallerCommit
+  ${If} $R8 != 0
+    StrCpy $InstallFailureMessage $R9
+    Goto install_rollback
+  ${EndIf}
+
+  ; The transaction is committed. Remove backups, then remove the pending
+  ; journal before the commit marker so an interruption remains in committed
+  ; cleanup state instead of being mistaken for an uncommitted swap.
   Delete "$INSTDIR\${MAINBINARYNAME}.exe.old"
   Delete "$INSTDIR\uninstall.exe.old"
   ${If} $OldMainBinaryName != ""
   ${AndIf} $OldMainBinaryName != "${MAINBINARYNAME}.exe"
     Delete "$INSTDIR\$OldMainBinaryName"
   ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe.old"
+  ${OrIf} ${FileExists} "$INSTDIR\uninstall.exe.old"
+    DetailPrint "Committed installation, but a previous backup could not be removed. The transaction markers were kept so the next run can finish cleanup safely."
+    Goto install_done
+  ${EndIf}
 
-  StrCpy $RollbackOldExe 0
-  StrCpy $RollbackOldUninstaller 0
-  StrCpy $NewExeInstalled 0
-  StrCpy $NewUninstallerInstalled 0
+  Delete "$INSTDIR\${TX_JOURNAL}"
+  ${If} ${FileExists} "$INSTDIR\${TX_JOURNAL}"
+    DetailPrint "Committed installation, but the pending transaction journal could not be removed. The commit marker was kept for safe cleanup on the next run."
+    Goto install_done
+  ${EndIf}
+  Delete "$INSTDIR\${TX_COMMIT}"
+  Delete "$INSTDIR\${TX_JOURNAL_TMP}"
+  Delete "$INSTDIR\${TX_COMMIT_TMP}"
 
   Goto install_done
 
   install_failure:
+    ; Reached before transaction intent exists or when intent creation failed.
+    ; Never remove .old backups or registry state from here.
     Delete "$INSTDIR\${MAINBINARYNAME}.exe.new"
     Delete "$INSTDIR\uninstall.exe.new"
+    StrCpy $R9 $InstallFailureMessage
     Call ReportFailure
     SetErrorLevel ${FAILURE_EXIT_CODE}
     Abort
 
   install_rollback:
-    StrCpy $5 0
-    ${If} $NewUninstallerInstalled = 1
-      ClearErrors
-      Delete "$INSTDIR\uninstall.exe"
-      ${If} ${FileExists} "$INSTDIR\uninstall.exe"
-        StrCpy $5 1
-      ${EndIf}
+    ; Restore the whole pair from the persisted intent. Recovery keeps the
+    ; journal and every remaining .old backup if any restore step fails.
+    Call RecoverInstallerTransaction
+    ${If} $R8 != 0
+      StrCpy $R9 "Installation failed and rollback could not restore the previous files. $R9"
+      Call ReportFailure
+      SetErrorLevel ${FAILURE_EXIT_CODE}
+      Abort
     ${EndIf}
-    ${If} $NewExeInstalled = 1
-      ClearErrors
-      Delete "$INSTDIR\${MAINBINARYNAME}.exe"
-      ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-        StrCpy $5 1
-      ${EndIf}
-    ${EndIf}
-    ${If} $RollbackOldUninstaller = 1
-      ClearErrors
-      Rename "$INSTDIR\uninstall.exe.old" "$INSTDIR\uninstall.exe"
-      ${If} ${Errors}
-        StrCpy $5 1
-      ${EndIf}
-    ${EndIf}
-    ${If} $RollbackOldExe = 1
-      ClearErrors
-      Rename "$INSTDIR\${MAINBINARYNAME}.exe.old" "$INSTDIR\${MAINBINARYNAME}.exe"
-      ${If} ${Errors}
-        StrCpy $5 1
-      ${EndIf}
-    ${EndIf}
-    Delete "$INSTDIR\${MAINBINARYNAME}.exe.new"
-    Delete "$INSTDIR\uninstall.exe.new"
-    StrCpy $RollbackOldExe 0
-    StrCpy $RollbackOldUninstaller 0
-    StrCpy $NewExeInstalled 0
-    StrCpy $NewUninstallerInstalled 0
-    ${If} $5 = 1
-      StrCpy $R9 "Installation failed and rollback could not restore every previous file. Check $INSTDIR for .old backups before launching Commandeer."
-    ${EndIf}
+    StrCpy $R9 $InstallFailureMessage
     Call ReportFailure
     SetErrorLevel ${FAILURE_EXIT_CODE}
     Abort
@@ -828,6 +1268,10 @@ Section "Uninstall"
   Delete "$INSTDIR\${MAINBINARYNAME}.exe.new"
   Delete "$INSTDIR\uninstall.exe.old"
   Delete "$INSTDIR\uninstall.exe.new"
+  Delete "$INSTDIR\${TX_JOURNAL}"
+  Delete "$INSTDIR\${TX_JOURNAL_TMP}"
+  Delete "$INSTDIR\${TX_COMMIT}"
+  Delete "$INSTDIR\${TX_COMMIT_TMP}"
   ${If} $OldMainBinaryName != ""
   ${AndIf} $OldMainBinaryName != "${MAINBINARYNAME}.exe"
     Delete "$INSTDIR\$OldMainBinaryName"

@@ -1,0 +1,14 @@
+[package]
+name = "commandeer-providers"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+commandeer-core = { path = "../core" }
+commandeer-services = { path = "../services" }
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+commandeer-windows = { path = "../windows" }

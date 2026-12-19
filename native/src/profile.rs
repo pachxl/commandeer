@@ -3,10 +3,14 @@
 use std::{path::PathBuf, sync::mpsc, thread::JoinHandle};
 
 use commandeer_core::ranking::{CommandOverride, FrecencyEntry, FrecencyStore, Overrides};
-use commandeer_preferences::{ImportStatus, PreferenceBridge, WINDOWS_TAURI_ORIGIN, unix_time_ms};
+use commandeer_preferences::{
+    ImportStatus, NATIVE_STATE_FILE, PreferenceBridge, RAW_EXPORT_FILE, WINDOWS_TAURI_ORIGIN,
+    unix_time_ms,
+};
+use commandeer_runtime::identity::{ProfileIdentity, namespace_key};
 use commandeer_services::{AppPaths, ConfigService, StoreService};
 
-use crate::theme::PaletteTheme;
+use crate::theme::{self, PaletteTheme, ThemeChoices};
 
 pub fn paths() -> AppPaths {
     let root = std::env::var_os("COMMANDEER_PROFILE_ROOT")
@@ -15,8 +19,19 @@ pub fn paths() -> AppPaths {
     AppPaths::isolated(root)
 }
 
+pub fn identity(paths: &AppPaths) -> anyhow::Result<ProfileIdentity> {
+    if std::env::var_os("COMMANDEER_PROFILE_ROOT").is_none() {
+        return Ok(ProfileIdentity::preview());
+    }
+    let absolute = std::path::absolute(&paths.data_dir)?;
+    let spelling = absolute.to_string_lossy().to_lowercase();
+    Ok(ProfileIdentity::isolated(namespace_key(&spelling))?)
+}
+
 pub struct Profile {
     pub theme: PaletteTheme,
+    pub theme_name: String,
+    pub themes: ThemeChoices,
     pub frecency: FrecencyStore,
     pub suppressed: Vec<String>,
     pub overrides: Overrides,
@@ -28,10 +43,9 @@ impl Profile {
     pub fn load(paths: AppPaths) -> anyhow::Result<Self> {
         let config = ConfigService::new(paths.clone()).load_config();
         let store = StoreService::new(paths.clone());
-        let theme = PaletteTheme::resolve(
-            config.theme.as_deref(),
-            store.read_themes().unwrap_or_default(),
-        );
+        let themes = theme::choices(store.read_themes().unwrap_or_default());
+        let theme = theme::resolve(config.theme.as_deref(), &themes);
+        let theme_name = theme::current_name(config.theme.as_deref()).to_owned();
         let overrides = store
             .read_overrides()
             .unwrap_or_default()
@@ -49,8 +63,8 @@ impl Profile {
             })
             .collect();
         let bridge = PreferenceBridge::new(
-            paths.data_dir.join("ui-state-v1.json"),
-            paths.data_dir.join("webview-prefs-export-v1.json"),
+            paths.data_dir.join(NATIVE_STATE_FILE),
+            paths.data_dir.join(RAW_EXPORT_FILE),
             WINDOWS_TAURI_ORIGIN,
         );
         let imported = bridge.import_now()?;
@@ -76,6 +90,8 @@ impl Profile {
         );
         Ok(Self {
             theme,
+            theme_name,
+            themes,
             frecency,
             suppressed: imported.preferences.suppressed_confirmations,
             overrides,

@@ -1,0 +1,25 @@
+[package]
+name = "commandeer-preflight"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+# Installer-only helper. It is intentionally excluded from the application
+# workspace and must never be linked into the GPUI runtime.
+[workspace]
+
+[dependencies]
+commandeer-preferences = { path = "../preferences" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }
+tempfile = "3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "=0.38.2"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }

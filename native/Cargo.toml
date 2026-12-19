@@ -6,8 +6,8 @@ rust-version = "1.100"
 publish = false
 
 [workspace]
-members = ["crates/core", "crates/files", "crates/preferences", "crates/services", "crates/tools", "crates/update", "crates/windows"]
-exclude = ["crates/preflight", "crates/runtime"]
+members = ["crates/*"]
+exclude = ["crates/preflight"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
 anyhow = "1"
@@ -18,6 +18,8 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 commandeer-core = { path = "crates/core" }
 commandeer-files = { path = "crates/files" }
 commandeer-preferences = { path = "crates/preferences" }
+commandeer-providers = { path = "crates/providers" }
+commandeer-runtime = { path = "crates/runtime" }
 commandeer-services = { path = "crates/services" }
 commandeer-tools = { path = "crates/tools" }
 commandeer-windows = { path = "crates/windows" }

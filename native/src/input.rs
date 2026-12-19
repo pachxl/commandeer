@@ -67,6 +67,11 @@ impl TextInput {
         self.marked_range.is_some()
     }
 
+    pub fn set_placeholder(&mut self, value: &str, cx: &mut Context<Self>) {
+        self.placeholder = value.to_owned().into();
+        cx.notify();
+    }
+
     pub fn set_query(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_range = 0..self.content.len();
         self.marked_range = None;

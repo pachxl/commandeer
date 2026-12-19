@@ -442,6 +442,8 @@ dependencies = [
  "commandeer-core",
  "commandeer-files",
  "commandeer-preferences",
+ "commandeer-providers",
+ "commandeer-runtime",
  "commandeer-services",
  "commandeer-tools",
  "commandeer-windows",
@@ -464,6 +466,24 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "commandeer-providers"
+version = "0.1.0"
+dependencies = [
+ "commandeer-core",
+ "commandeer-services",
+ "commandeer-windows",
+ "serde",
+]
+
+[[package]]
+name = "commandeer-runtime"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "windows 0.62.2",
 ]
 
 [[package]]

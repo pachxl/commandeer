@@ -55,6 +55,168 @@ function New-SyntheticPe {
   [System.IO.File]::WriteAllBytes($Path, $bytes)
 }
 
+function Set-FixtureText {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][string]$Text
+  )
+  $encoding = New-Object System.Text.UTF8Encoding($false)
+  [System.IO.File]::WriteAllText($Path, $Text, $encoding)
+}
+
+function Get-FixtureIniValue {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][string]$Section,
+    [Parameter(Mandatory = $true)][string]$Key
+  )
+  $current = ''
+  foreach ($line in [System.IO.File]::ReadAllLines($Path)) {
+    $trimmed = $line.Trim()
+    if ($trimmed.StartsWith('[') -and $trimmed.EndsWith(']')) {
+      $current = $trimmed.Substring(1, $trimmed.Length - 2)
+      continue
+    }
+    if ($current -ne $Section) {
+      continue
+    }
+    $separator = $trimmed.IndexOf('=')
+    if (($separator -gt 0) -and ($trimmed.Substring(0, $separator) -eq $Key)) {
+      return $trimmed.Substring($separator + 1)
+    }
+  }
+  return ''
+}
+
+function New-TransactionFixture {
+  param(
+    [Parameter(Mandatory = $true)][string]$Root,
+    [Parameter(Mandatory = $true)][ValidateSet('after-first-activation', 'fresh-activation', 'committed-cleanup')][string]$Scenario
+  )
+  New-Item -ItemType Directory -Path $Root -Force | Out-Null
+  $oldExe = '0'
+  $oldUninstaller = '0'
+  $priorNative = '0'
+  if ($Scenario -eq 'after-first-activation') {
+    $oldExe = '1'
+    $oldUninstaller = '1'
+    $priorNative = '1'
+    Set-FixtureText -Path (Join-Path $Root 'commandeer.exe') -Text 'NEW-EXE'
+    Set-FixtureText -Path (Join-Path $Root 'commandeer.exe.old') -Text 'OLD-EXE'
+    Set-FixtureText -Path (Join-Path $Root 'uninstall.exe.old') -Text 'OLD-UNINSTALLER'
+    Set-FixtureText -Path (Join-Path $Root 'uninstall.exe.new') -Text 'NEW-UNINSTALLER'
+  }
+  elseif ($Scenario -eq 'fresh-activation') {
+    Set-FixtureText -Path (Join-Path $Root 'commandeer.exe') -Text 'NEW-EXE'
+    Set-FixtureText -Path (Join-Path $Root 'uninstall.exe.new') -Text 'NEW-UNINSTALLER'
+  }
+  else {
+    $oldExe = '1'
+    $oldUninstaller = '1'
+    $priorNative = '1'
+    Set-FixtureText -Path (Join-Path $Root 'commandeer.exe') -Text 'NEW-EXE'
+    Set-FixtureText -Path (Join-Path $Root 'uninstall.exe') -Text 'NEW-UNINSTALLER'
+    Set-FixtureText -Path (Join-Path $Root 'commandeer.exe.old') -Text 'OLD-EXE'
+    Set-FixtureText -Path (Join-Path $Root 'uninstall.exe.old') -Text 'OLD-UNINSTALLER'
+  }
+  $journal = "[commandeer-install]`r`nFormat=1`r`nPackagingId=gpui-native-nsis-1`r`nState=prepared`r`nOldExe=$oldExe`r`nOldUninstaller=$oldUninstaller`r`nPriorNative=$priorNative`r`n"
+  Set-FixtureText -Path (Join-Path $Root 'commandeer-install-journal.ini') -Text $journal
+  if ($Scenario -eq 'committed-cleanup') {
+    $commit = "[commandeer-install]`r`nFormat=1`r`nPackagingId=gpui-native-nsis-1`r`nState=committed`r`n"
+    Set-FixtureText -Path (Join-Path $Root 'commandeer-install-committed.ini') -Text $commit
+  }
+}
+
+# Offline model of the installer's documented journal recovery rules. This is a
+# fixture expectation check, not an execution of the compiled NSIS installer.
+function Invoke-FixtureTransactionRecovery {
+  param(
+    [Parameter(Mandatory = $true)][string]$Root,
+    [switch]$FailExeRestore
+  )
+  $section = 'commandeer-install'
+  $journalPath = Join-Path $Root 'commandeer-install-journal.ini'
+  $commitPath = Join-Path $Root 'commandeer-install-committed.ini'
+  $exePath = Join-Path $Root 'commandeer.exe'
+  $uninstallerPath = Join-Path $Root 'uninstall.exe'
+  $exeOld = Join-Path $Root 'commandeer.exe.old'
+  $uninstallerOld = Join-Path $Root 'uninstall.exe.old'
+
+  if (Test-Path -LiteralPath $commitPath) {
+    if ((Get-FixtureIniValue -Path $commitPath -Section $section -Key 'State') -ne 'committed') {
+      return $false
+    }
+    foreach ($backup in @($exeOld, $uninstallerOld)) {
+      if (Test-Path -LiteralPath $backup) {
+        Remove-Item -LiteralPath $backup -Force
+      }
+    }
+    foreach ($staged in @((Join-Path $Root 'commandeer.exe.new'), (Join-Path $Root 'uninstall.exe.new'))) {
+      if (Test-Path -LiteralPath $staged) {
+        Remove-Item -LiteralPath $staged -Force
+      }
+    }
+    if (Test-Path -LiteralPath $journalPath) {
+      Remove-Item -LiteralPath $journalPath -Force
+    }
+    Remove-Item -LiteralPath $commitPath -Force
+    return $true
+  }
+
+  if (-not (Test-Path -LiteralPath $journalPath)) {
+    return ((-not (Test-Path -LiteralPath $exeOld)) -and (-not (Test-Path -LiteralPath $uninstallerOld)))
+  }
+  if ((Get-FixtureIniValue -Path $journalPath -Section $section -Key 'State') -ne 'prepared') {
+    return $false
+  }
+  $oldExe = Get-FixtureIniValue -Path $journalPath -Section $section -Key 'OldExe'
+  $oldUninstaller = Get-FixtureIniValue -Path $journalPath -Section $section -Key 'OldUninstaller'
+  $priorNative = Get-FixtureIniValue -Path $journalPath -Section $section -Key 'PriorNative'
+  if (($oldExe -notin @('0', '1')) -or ($oldUninstaller -notin @('0', '1')) -or ($priorNative -notin @('0', '1'))) {
+    return $false
+  }
+
+  $components = @(
+    @{ Destination = $exePath; Backup = $exeOld; OriginallyPresent = $oldExe; FailRestore = [bool]$FailExeRestore },
+    @{ Destination = $uninstallerPath; Backup = $uninstallerOld; OriginallyPresent = $oldUninstaller; FailRestore = $false }
+  )
+  foreach ($component in $components) {
+    if ($component.OriginallyPresent -eq '1') {
+      if (Test-Path -LiteralPath $component.Backup) {
+        if (Test-Path -LiteralPath $component.Destination) {
+          Remove-Item -LiteralPath $component.Destination -Force
+        }
+        if ($component.FailRestore) {
+          return $false
+        }
+        Move-Item -LiteralPath $component.Backup -Destination $component.Destination
+        if (-not (Test-Path -LiteralPath $component.Destination)) {
+          return $false
+        }
+      }
+      elseif (-not (Test-Path -LiteralPath $component.Destination)) {
+        return $false
+      }
+    }
+    else {
+      if (Test-Path -LiteralPath $component.Backup) {
+        return $false
+      }
+      if (Test-Path -LiteralPath $component.Destination) {
+        Remove-Item -LiteralPath $component.Destination -Force
+      }
+    }
+  }
+
+  foreach ($staged in @((Join-Path $Root 'commandeer.exe.new'), (Join-Path $Root 'uninstall.exe.new'))) {
+    if (Test-Path -LiteralPath $staged) {
+      Remove-Item -LiteralPath $staged -Force
+    }
+  }
+  Remove-Item -LiteralPath $journalPath -Force
+  return $true
+}
+
 $packagingRoot = $PSScriptRoot
 $installerPath = Join-Path $packagingRoot 'installer.nsi'
 $buildPath = Join-Path $packagingRoot 'build.ps1'
@@ -121,20 +283,76 @@ try {
   $configWithHelper = New-BuildConfigContent -PackageVersion '9.8.7' -VersionWithBuild '9.8.7.0' -MainBinaryPath 'C:\fixture $root\commandeer.exe' -IconFile 'C:\fixture $root\icon.ico' -PreflightHelper 'C:\fixture $root\preflight helper.exe' -EstimatedSizeKb 123
   Assert-True $configWithHelper.Contains('!define PREFLIGHT_HELPER_PATH "C:\fixture $$root\preflight helper.exe"') 'supplied helper path must be embedded and escaped'
 
-  # Negative fixture: tampering with the legacy gate must fail the static check.
-  $negativeRoot = Join-Path $tempRoot 'negative-definition'
-  New-Item -ItemType Directory -Path (Join-Path $negativeRoot 'includes') -Force | Out-Null
-  $tampered = $installerText.Replace('!if "${PREFLIGHT_HELPER_PATH}" == ""', '!if "disabled" == "disabled"')
-  [System.IO.File]::WriteAllText((Join-Path $negativeRoot 'installer.nsi'), $tampered)
-  Copy-Item -LiteralPath (Join-Path $packagingRoot 'includes\tauri-utils.nsh') -Destination (Join-Path $negativeRoot 'includes\tauri-utils.nsh') -Force
-  $negativeRejected = $false
-  try {
-    Test-InstallerDefinition -PackagingRoot $negativeRoot
+  # Transaction hardening and fail-closed policy literals.
+  Assert-True $installerText.Contains('!define TX_JOURNAL "commandeer-install-journal.ini"') 'transaction journal file must remain explicit'
+  Assert-True $installerText.Contains('!define TX_COMMIT "commandeer-install-committed.ini"') 'transaction commit marker must remain separate'
+  Assert-True ($installerText.Contains('"OldExe" "$TxExeOriginallyPresent"') -and $installerText.Contains('"OldUninstaller" "$TxUninstallerOriginallyPresent"')) 'journal must record both original destination states'
+  Assert-True $installerText.Contains('"PriorNative" "$TxPriorNativeMarker"') 'journal must record whether the prior install was already native'
+  Assert-True $installerText.Contains('The backup files and existing installation were left unchanged.') 'backups without a journal must be preserved fail-closed'
+  Assert-True ($installerText -match '(?s)\$\{If\} \$LegacyMsiInstall = 1.*?Goto init_abort') 'legacy MSI migration must remain blocked'
+  Assert-True ($installerText -match '(?s)!if "\$\{PREFLIGHT_HELPER_PATH\}" == ""\s+StrCpy \$R9 "A legacy Commandeer installation was found.*?Goto preflight_abort') 'legacy preflight must remain fail-closed without a helper'
+
+  # Negative fixtures: tampering with each critical hardening rule must fail.
+  $journalCallLine = "  Call WriteInstallerJournal`n"
+  $exeBackupLine = '  Rename "$INSTDIR\${MAINBINARYNAME}.exe" "$INSTDIR\${MAINBINARYNAME}.exe.old"' + "`n"
+  $commitCallLine = "  Call WriteInstallerCommit`n"
+  $registrationWriteCheck = '  WriteRegStr HKCU "${MANUPRODUCTKEY}" "" $INSTDIR' + "`n  IfErrors registration_failed"
+  $negativeCases = @(
+    @{ Name = 'legacy preflight gate'; Text = $installerText.Replace('!if "${PREFLIGHT_HELPER_PATH}" == ""', '!if "disabled" == "disabled"') },
+    @{ Name = 'journal ordering'; Text = $installerText.Replace($journalCallLine, '').Replace($exeBackupLine, $exeBackupLine + $journalCallLine) },
+    @{ Name = 'registration error check'; Text = $installerText.Replace($registrationWriteCheck, '  WriteRegStr HKCU "${MANUPRODUCTKEY}" "" $INSTDIR') },
+    @{ Name = 'commit ordering'; Text = $installerText.Replace($commitCallLine, '').Replace("Section `"Install`"`n", "Section `"Install`"`n  Call WriteInstallerCommit`n") },
+    @{ Name = 'provisional marker preflight suppression'; Text = $installerText.Replace('StrCpy $R0 ""', '; removed provisional marker suppression') }
+  )
+  $negativeIndex = 0
+  foreach ($negativeCase in $negativeCases) {
+    $negativeRoot = Join-Path $tempRoot ('negative-definition-' + [string]$negativeIndex)
+    $negativeIndex++
+    New-Item -ItemType Directory -Path (Join-Path $negativeRoot 'includes') -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $negativeRoot 'installer.nsi'), $negativeCase.Text)
+    Copy-Item -LiteralPath (Join-Path $packagingRoot 'includes\tauri-utils.nsh') -Destination (Join-Path $negativeRoot 'includes\tauri-utils.nsh') -Force
+    $negativeRejected = $false
+    try {
+      Test-InstallerDefinition -PackagingRoot $negativeRoot
+    }
+    catch {
+      $negativeRejected = $true
+    }
+    Assert-True $negativeRejected ("tampered {0} must fail static validation" -f $negativeCase.Name)
   }
-  catch {
-    $negativeRejected = $true
-  }
-  Assert-True $negativeRejected 'tampered legacy preflight gate must fail static validation'
+
+  # Realistic offline fixtures for the documented transaction journal states.
+  # These exercise the fixture recovery model only; no installer is executed.
+  $mixedFixture = Join-Path $tempRoot 'fixture-after-first-activation'
+  New-TransactionFixture -Root $mixedFixture -Scenario 'after-first-activation'
+  Assert-Equal 'NEW-EXE' ([System.IO.File]::ReadAllText((Join-Path $mixedFixture 'commandeer.exe'))) 'mixed fixture must start with the first new-file rename applied'
+  Assert-True ([System.IO.File]::ReadAllText((Join-Path $mixedFixture 'commandeer-install-journal.ini')).Contains('OldUninstaller=1')) 'mixed fixture journal must record both previous files'
+  Assert-True (Invoke-FixtureTransactionRecovery -Root $mixedFixture) 'prepared journal fixture recovery must succeed'
+  Assert-Equal 'OLD-EXE' ([System.IO.File]::ReadAllText((Join-Path $mixedFixture 'commandeer.exe'))) 'recovery must restore the previous executable'
+  Assert-Equal 'OLD-UNINSTALLER' ([System.IO.File]::ReadAllText((Join-Path $mixedFixture 'uninstall.exe'))) 'recovery must restore the previous uninstaller as a pair'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $mixedFixture 'commandeer-install-journal.ini'))) 'successful recovery must clear the pending journal'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $mixedFixture 'commandeer.exe.old'))) 'successful recovery must consume restored backups'
+
+  $failureFixture = Join-Path $tempRoot 'fixture-rollback-failure'
+  New-TransactionFixture -Root $failureFixture -Scenario 'after-first-activation'
+  Assert-True (-not (Invoke-FixtureTransactionRecovery -Root $failureFixture -FailExeRestore)) 'failed fixture recovery must report failure'
+  Assert-True (Test-Path -LiteralPath (Join-Path $failureFixture 'commandeer.exe.old')) 'failed recovery must preserve the executable backup'
+  Assert-True (Test-Path -LiteralPath (Join-Path $failureFixture 'uninstall.exe.old')) 'failed recovery must preserve the uninstaller backup'
+  Assert-True (Test-Path -LiteralPath (Join-Path $failureFixture 'commandeer-install-journal.ini')) 'failed recovery must preserve the pending journal'
+
+  $freshFixture = Join-Path $tempRoot 'fixture-fresh-activation'
+  New-TransactionFixture -Root $freshFixture -Scenario 'fresh-activation'
+  Assert-True (Invoke-FixtureTransactionRecovery -Root $freshFixture) 'fresh interrupted fixture recovery must succeed'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $freshFixture 'commandeer.exe'))) 'fresh recovery must remove the partial executable'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $freshFixture 'uninstall.exe'))) 'fresh recovery must remove the partial uninstaller'
+
+  $committedFixture = Join-Path $tempRoot 'fixture-committed-cleanup'
+  New-TransactionFixture -Root $committedFixture -Scenario 'committed-cleanup'
+  Assert-True (Invoke-FixtureTransactionRecovery -Root $committedFixture) 'committed fixture cleanup must succeed'
+  Assert-Equal 'NEW-EXE' ([System.IO.File]::ReadAllText((Join-Path $committedFixture 'commandeer.exe'))) 'committed cleanup must keep the new executable'
+  Assert-Equal 'NEW-UNINSTALLER' ([System.IO.File]::ReadAllText((Join-Path $committedFixture 'uninstall.exe'))) 'committed cleanup must keep the new uninstaller'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $committedFixture 'commandeer.exe.old'))) 'committed cleanup must remove old backups only after commit'
+  Assert-True (-not (Test-Path -LiteralPath (Join-Path $committedFixture 'commandeer-install-committed.ini'))) 'committed cleanup must clear the commit marker'
 
   # End-to-end -ValidateOnly runs using synthetic placeholder paths only.
   $hostExe = (Get-Process -Id $PID).Path

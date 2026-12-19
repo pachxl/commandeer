@@ -13,8 +13,9 @@ Scope of this directory:
   official Tauri NSIS template.
 - `build.ps1` — reproducible local builder/static validator. It accepts the
   native executable and an optional injectable migration preflight helper.
-- `validate.ps1` — offline static and synthetic-fixture checks. It never needs
-  a compiler, real executable, registry, user profile or signing key.
+- `validate.ps1` — offline static checks, tamper-negative checks and realistic
+  transaction-fixture model checks. It never needs a compiler, real executable,
+  registry, user profile or signing key, and it never executes an installer.
 
 Nothing here edits the Tauri application, root manifests, workflows, `main`, or
 release automation. No commits, pushes, releases or production key material are
@@ -36,7 +37,7 @@ identifier, so `dev.commandeer` becomes publisher/manufacturer `commandeer`.
 | Bundle / application identifier  | `dev.commandeer`                                                                                                                                                                                                                                                              |
 | Install mode                     | current user (`RequestExecutionLevel user`, no elevation)                                                                                                                                                                                                                     |
 | Install directory                | `%LOCALAPPDATA%\commandeer` (restored from `HKCU\Software\commandeer\commandeer` when already set)                                                                                                                                                                            |
-| Installed files                  | `commandeer.exe`, `uninstall.exe`                                                                                                                                                                                                                                             |
+| Installed files                  | `commandeer.exe`, `uninstall.exe` (plus transient `.new`/`.old` transaction files and journal/commit markers that are cleaned after commit or uninstall; see [Installer transaction and recovery](#installer-transaction-and-recovery))                                       |
 | Add/Remove Programs key          | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\commandeer`                                                                                                                                                                                                         |
 | ARP values                       | `DisplayName=commandeer`, `Publisher=commandeer`, `DisplayIcon="$INSTDIR\commandeer.exe"`, `DisplayVersion=<version>`, `InstallLocation="$INSTDIR"`, `UninstallString="$INSTDIR\uninstall.exe"`, `NoModify=1`, `NoRepair=1`, `MainBinaryName=commandeer.exe`, `EstimatedSize` |
 | Install-location key             | `HKCU\Software\commandeer\commandeer` default value = `$INSTDIR`                                                                                                                                                                                                              |
@@ -113,10 +114,60 @@ runs before process stop, file staging, registry writes or any file replacement:
    tolerate a running old process or return non-zero so the user can close it
    and retry. It must not delete, replace or uninstall the old app.
 5. Once preflight succeeds, the installer stops `commandeer.exe` if needed,
-   stages `commandeer.exe.new` and `uninstall.exe.new`, backs up existing files
-   as `.old`, activates the new files, and restores the `.old` files if a backup
-   or activation rename fails. A failure before or during the swap leaves the
-   old executable and uninstaller in place and relaunchable.
+   stages `commandeer.exe.new` and `uninstall.exe.new`, records a durable
+   transaction journal, backs up existing files as `.old`, activates the new
+   files, verifies registration writes, and records a commit marker before
+   removing backups. Retry recovery runs before staging and restores the
+   executable and uninstaller as one recorded pair. See
+   [Installer transaction and recovery](#installer-transaction-and-recovery).
+   A failure before or during the swap leaves the old executable and
+   uninstaller in place and relaunchable; any restore failure preserves the
+   journal and remaining `.old` backups for the next retry.
+
+### Installer transaction and recovery
+
+The swap is a small two-file transaction in `$INSTDIR` so an interrupted
+upgrade cannot leave a mixed new/old executable and uninstaller on retry.
+
+- **Pending journal:** after both `.new` files are staged and before either
+  destination is renamed, `commandeer-install-journal.ini` is written through
+  `commandeer-install-journal.tmp` + rename and read back. It records
+  `Format=1`, `PackagingId=gpui-native-nsis-1`, `State=prepared`, `OldExe=0|1`,
+  `OldUninstaller=0|1` and `PriorNative=0|1`. The transaction never touches a
+  destination before this intent is durable.
+- **Whole-pair recovery on retry:** at the start of `Install` (after preflight
+  and the existing process-stop check), any pending transaction is resolved
+  before staging. If a valid commit marker exists, committed cleanup is
+  finished. Otherwise the journal restores both recorded originals together:
+  each destination is removed if the new pair was partially activated, each
+  `.old` backup is renamed back, and a recorded-absent fresh-install file is
+  removed. The journal is removed only after both files match the recorded
+  pre-transaction state. Any failure preserves the journal and all remaining
+  `.old` backups instead of discarding the last recoverable copy.
+- **Registration checks before commit:** all ARP, install-location and protocol
+  `WriteRegStr`/`WriteRegDWORD` calls are immediately checked with `IfErrors`,
+  then identity-bearing values are read back, shortcuts are created/checked,
+  and only then is `commandeer-install-committed.ini` written through its
+  temporary file + rename. A failed registration or shortcut check rolls back
+  to the previous pair through the pending journal.
+- **Post-commit cleanup:** `.old` backups are deleted only after the commit
+  marker is durable. The pending journal is removed before the commit marker
+  so an interruption during cleanup remains a committed-cleanup retry and
+  cannot be mistaken for an uncommitted swap. Successful cleanup removes both
+  markers; the uninstaller also clears stale transaction files.
+- **Fail-closed edges:** a `.old` backup without a transaction journal is never
+  deleted automatically; setup stops and reports it so the last recoverable
+  backup is preserved. A pending journal whose `PriorNative=0` suppresses any
+  provisional `CommandeerPackaging` marker written by the interrupted attempt
+  during `.onInit`, so a legacy retry still runs the fail-closed legacy
+  preflight instead of skipping it. Recovery never runs before the preflight
+  section, and MSI migration remains blocked.
+- **Remaining boundary:** other registration values (for example
+  `DisplayVersion`) are not snapshotted/restored by the file rollback; a retry
+  rewrites them. A fresh install without a helper whose first activation
+  already created `commandeer.exe` can still be classified as a pre-marker
+  installation on retry and stop fail-closed at preflight rather than bypassing
+  preflight.
 
 Legacy MSI/WiX entries with `DisplayName=commandeer`,
 `Publisher=commandeer` and an `UninstallString` containing `msiexec` (HKLM or
@@ -158,8 +209,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native\packaging\validate.ps
 The validation script uses only placeholder PE headers and synthetic paths in
 a temporary directory. It checks the exact identity strings, policy gates,
 balanced NSIS/LogicLib/preprocessor blocks, helper injection and generated
-configuration escaping, and runs `build.ps1 -ValidateOnly` end to end with and
-without a synthetic helper.
+configuration escaping, transaction ordering (recovery before staging, journal
+before any destination rename, commit marker after checked registration writes,
+backups deleted only after commit), and tamper-negative copies of the installer
+definition. It also runs realistic offline file-tree fixtures for a mixed swap
+after the first activation, failed restore with backup preservation, fresh
+interruption and committed cleanup through a documented recovery model; those
+fixtures do not execute the compiled installer. Finally it runs
+`build.ps1 -ValidateOnly` end to end with and without a synthetic helper.
 
 ### Reproducible local build
 
@@ -196,21 +253,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native\packaging\build.ps1 `
 
 ### Current status
 
-- `validate.ps1` passes its static and synthetic-fixture checks (37 checks at
-  the time of writing) using placeholder paths only.
+- `validate.ps1` passes its static, negative and offline-fixture checks
+  (67 checks at the time of writing) using placeholder paths only.
 - The real GPUI executable built into a local unsigned package using the
-  checksum-verified portable NSIS 3.13 archive. Installer behavior and
-  compatibility with the release toolchain remain separate verification tasks.
+  checksum-verified portable NSIS 3.13 archive. After the transaction hardening,
+  the installer definition was compiled with the same portable NSIS 3.13 into a
+  new private temporary output directory using the existing checkpoint binary;
+  the compiled installer was **not executed**.
   [NSIS release package](https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/nsis-3.13.zip/download)
+- Verified off-device: static ordering assertions, tamper-negative installer
+  definitions, offline transaction file-tree fixtures (including the mixed
+  new-exe/old-uninstaller interruption and failed-restore backup preservation),
+  `build.ps1 -ValidateOnly`, and NSIS 3.13 compilation.
 - No installer or uninstaller was invoked, no production registry/profile data
-  was read, no app was replaced, no signing key was required, and no release
-  was published.
+  was read, no real installed files or processes were touched, no app was
+  replaced, no signing key was required, and no release was published.
 
 ### Tested rollback still required
 
-The code has a fail-closed preflight gate and a best-effort staged swap with
-`.old` restore, but it has not been exercised in a disposable Windows VM/user
-profile. Before cutover, test at minimum:
+The code now records durable transaction intent before touching destinations and
+recovers the executable/uninstaller pair together, but the NSIS runtime behavior
+has not been exercised in a disposable Windows VM/user profile. Before cutover,
+test at minimum:
 
 - legacy Tauri install + package built without a helper → abort, with old
   executable, uninstaller, shortcuts, protocol, ARP key and data unchanged and
@@ -219,16 +283,25 @@ profile. Before cutover, test at minimum:
   no-mutation result;
 - legacy Tauri install + helper returning zero → migration succeeds, old app
   data is preserved, marker is written, and the old app is never uninstalled;
-- injected failures at staging, backup and both activation renames, plus a
-  simulated interrupted swap with only `.old` files → old app is reloadable;
-  cover disk full, locked files, running app, `/P /UPDATE /R /ARGS`, and
-  GPUI → GPUI updates;
+- real process-termination tests after each transaction boundary: journal
+  written, each `.old` backup rename, first and second `.new` activation, each
+  partial registration write, commit-marker write, and each cleanup deletion.
+  On retry verify the whole old executable/uninstaller pair is restored, the
+  journal/`.old` backups survive injected restore failures, a committed retry
+  finishes cleanup instead of rolling back, and a pre-marker/legacy retry still
+  runs fail-closed preflight even if a provisional marker was already written;
+- state/registry fault injection: disk full, locked files, registry write and
+  readback failures, shortcut creation/target verification failures, running
+  app, no-journal `.old` backup preservation, and `/P /UPDATE /R /ARGS`;
+  confirm whether any partially written non-marker registration values need
+  snapshot/rollback beyond the retry rewrite;
 - normal uninstall data retention, opt-in data deletion, `/UPDATE` uninstall
-  preservation, protocol/shortcut/AUMID/autostart cleanup, and `EstimatedSize`;
-- a real rollback/recovery build and journal strategy, including preserving
-  edits made after upgrade and a reverse UI-state handoff (never restore an old
-  snapshot over newer user data by default), plus signed installer/updater
-  artifacts using test keys.
+  preservation, protocol/shortcut/AUMID/autostart cleanup, `EstimatedSize`, and
+  cleanup of interrupted transaction markers;
+- a real rollback/recovery rehearsal, including preserving edits made after
+  upgrade and a reverse UI-state handoff (never restore an old snapshot over
+  newer user data by default), plus signed installer/updater artifacts using
+  test keys.
 
 ### Direct skip from MSI / skipped releases
 

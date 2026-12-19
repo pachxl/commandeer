@@ -90,6 +90,10 @@ pub const NATIVE_STATE_FORMAT: &str = "commandeer.native-preference-state";
 /// Supported schema version for both envelopes.
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// File names shared by the installed app and migration preflight.
+pub const NATIVE_STATE_FILE: &str = "ui-state-v1.json";
+pub const RAW_EXPORT_FILE: &str = "webview-prefs-export-v1.json";
+
 /// Maximum accepted raw export file size.
 pub const MAX_EXPORT_BYTES: usize = 1024 * 1024;
 /// Maximum accepted native state file size.
