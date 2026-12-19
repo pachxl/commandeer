@@ -446,6 +446,7 @@ dependencies = [
  "commandeer-runtime",
  "commandeer-services",
  "commandeer-tools",
+ "commandeer-usage",
  "commandeer-windows",
  "global-hotkey",
  "gpui",
@@ -522,6 +523,17 @@ dependencies = [
  "serde_json",
  "tempfile",
  "url",
+]
+
+[[package]]
+name = "commandeer-usage"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
