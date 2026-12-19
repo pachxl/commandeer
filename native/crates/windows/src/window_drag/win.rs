@@ -4,8 +4,12 @@ mod hover;
 mod mover;
 mod snap;
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{JoinHandle, Thread};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
@@ -23,11 +27,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallNextHookEx, DispatchMessageW, GetAncestor, GetClassNameW,
     GetDesktopWindow, GetForegroundWindow, GetMessageW, GetShellWindow, GetWindowLongW,
-    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, IsZoomed, PostThreadMessageW,
-    SetForegroundWindow, SetWindowPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    WindowFromPoint, GA_ROOT, GWL_STYLE, HHOOK, HWND_TOP, MSG, MSLLHOOKSTRUCT, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WS_CAPTION, WS_THICKFRAME,
+    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, IsZoomed, PeekMessageW,
+    PostThreadMessageW, SetForegroundWindow, SetWindowPos, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, GWL_STYLE, HHOOK, HWND_TOP, MSG, MSLLHOOKSTRUCT,
+    PM_NOREMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_CAPTION, WS_THICKFRAME,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -144,79 +148,132 @@ fn state() -> &'static Mutex<DragState> {
     STATE.get_or_init(|| Mutex::new(DragState::default()))
 }
 
-// HHOOK / thread id of the running hook (0 = not running). ACTIVE mirrors
-// DragState.active as a lock-free gate for the mover thread.
-static HOOK: AtomicIsize = AtomicIsize::new(0);
-static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+// ACTIVE mirrors DragState.active as a lock-free gate for the mover thread.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 // Bumped on each grab so the mover resets its per-drag dead-zone state.
 static GEN: AtomicU64 = AtomicU64::new(0);
-// Keeps the mover thread alive while the feature is enabled.
-static MOVER_RUN: AtomicBool = AtomicBool::new(false);
+
+/// The threads of one enabled run. Each run owns its own stop flag, so turning
+/// the feature off and straight back on can never revive an old thread or
+/// leave the previous hook installed.
+struct Session {
+    stop: Arc<AtomicBool>,
+    hook_thread_id: u32,
+    hook: JoinHandle<()>,
+    mover: JoinHandle<()>,
+}
+
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 pub fn enable() -> Result<(), String> {
-    if HOOK.load(Ordering::Relaxed) != 0 {
+    let mut session = SESSION.lock().map_err(|e| e.to_string())?;
+    if session.is_some() {
         return Ok(());
     }
+    let stop = Arc::new(AtomicBool::new(false));
     // The mover thread does all SetWindowPos work, decoupled from the hook.
-    MOVER_RUN.store(true, Ordering::Relaxed);
-    std::thread::Builder::new()
+    let mover = std::thread::Builder::new()
         .name("window-drag-mover".into())
-        .spawn(mover::mover_loop)
-        .map_err(|e| e.to_string())?;
-    std::thread::Builder::new()
-        .name("window-drag-hook".into())
-        .spawn(|| unsafe {
-            // hMod must reference the module containing the hook proc; our
-            // Rust is linked into the process's main module.
-            let hmod = GetModuleHandleW(None).unwrap_or_default();
-            let hook = match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), HINSTANCE(hmod.0), 0)
-            {
-                Ok(h) => h,
-                Err(e) => {
-                    eprintln!("window_drag: SetWindowsHookExW failed: {e}");
-                    return;
-                }
-            };
-            HOOK.store(hook.0 as isize, Ordering::Relaxed);
-            HOOK_THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
-
-            // The hover indicator lives on this thread so its timer + paint
-            // messages ride the same pump the hook needs.
-            hover::create_indicator(HINSTANCE(hmod.0));
-
-            // Message pump: LL hooks are delivered to the thread that
-            // installed them, so this thread must run one; the indicator
-            // window's WM_TIMER/paint messages need dispatching too.
-            // disable() breaks the loop by posting WM_QUIT.
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-
-            hover::destroy_indicator();
-            let _ = UnhookWindowsHookEx(hook);
-            HOOK.store(0, Ordering::Relaxed);
-            HOOK_THREAD.store(0, Ordering::Relaxed);
+        .spawn({
+            let stop = stop.clone();
+            move || mover::mover_loop(&stop)
         })
         .map_err(|e| e.to_string())?;
-    Ok(())
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let mover_thread = mover.thread().clone();
+    let hook = std::thread::Builder::new()
+        .name("window-drag-hook".into())
+        .spawn(move || unsafe { hook_loop(mover_thread, ready_tx) })
+        .map_err(|e| e.to_string());
+    let started = hook.and_then(|hook| match ready_rx.recv() {
+        Ok(Ok(thread_id)) => Ok((hook, thread_id)),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("the window drag hook thread stopped".into()),
+    });
+    match started {
+        Ok((hook, hook_thread_id)) => {
+            *session = Some(Session {
+                stop,
+                hook_thread_id,
+                hook,
+                mover,
+            });
+            Ok(())
+        }
+        Err(e) => {
+            stop.store(true, Ordering::Relaxed);
+            mover.thread().unpark();
+            Err(e)
+        }
+    }
+}
+
+/// Install the hook, report the pump's thread id, and pump until `disable`
+/// posts WM_QUIT.
+unsafe fn hook_loop(mover: Thread, ready: Sender<Result<u32, String>>) {
+    MOVER.with(|slot| *slot.borrow_mut() = Some(mover));
+    // Create this thread's message queue before its id is handed out, so a
+    // WM_QUIT posted straight away is never lost.
+    let mut msg = MSG::default();
+    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    // hMod must reference the module containing the hook proc; our Rust is
+    // linked into the process's main module.
+    let hmod = GetModuleHandleW(None).unwrap_or_default();
+    let hook = match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), HINSTANCE(hmod.0), 0) {
+        Ok(hook) => hook,
+        Err(e) => {
+            let _ = ready.send(Err(format!("SetWindowsHookExW failed: {e}")));
+            return;
+        }
+    };
+    let _ = ready.send(Ok(GetCurrentThreadId()));
+
+    // The hover indicator lives on this thread so its timer + paint
+    // messages ride the same pump the hook needs.
+    hover::create_indicator(HINSTANCE(hmod.0));
+
+    // Message pump: LL hooks are delivered to the thread that installed
+    // them, so this thread must run one; the indicator window's
+    // WM_TIMER/paint messages need dispatching too.
+    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    hover::destroy_indicator();
+    let _ = UnhookWindowsHookEx(hook);
 }
 
 pub fn disable() -> Result<(), String> {
-    MOVER_RUN.store(false, Ordering::Relaxed);
+    let mut slot = SESSION.lock().map_err(|e| e.to_string())?;
     if let Ok(mut st) = state().lock() {
         st.active = false;
     }
     ACTIVE.store(false, Ordering::Relaxed);
-    let tid = HOOK_THREAD.load(Ordering::Relaxed);
-    if tid != 0 {
-        unsafe {
-            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
+    let Some(session) = slot.take() else {
+        return Ok(());
+    };
+    session.stop.store(true, Ordering::Relaxed);
+    // The mover may be waiting on the window being dragged, so it is told to
+    // stop but not waited for. The hook thread never blocks on other apps.
+    session.mover.thread().unpark();
+    unsafe {
+        PostThreadMessageW(session.hook_thread_id, WM_QUIT, WPARAM(0), LPARAM(0))
+            .map_err(|e| e.to_string())?;
+    }
+    // Normally instant. Bounded, because a grab of our own window at this exact
+    // moment makes the hook thread wait for the caller's thread.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while !session.hook.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
     }
     Ok(())
+}
+
+thread_local! {
+    // The mover to wake on a grab; set on the hook thread, where `mouse_proc`
+    // runs.
+    static MOVER: RefCell<Option<Thread>> = const { RefCell::new(None) };
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -365,6 +422,11 @@ unsafe fn handle(msg: u32, lparam: LPARAM) -> bool {
                 }
                 GEN.fetch_add(1, Ordering::Relaxed);
                 ACTIVE.store(true, Ordering::Relaxed);
+                MOVER.with(|slot| {
+                    if let Some(mover) = slot.borrow().as_ref() {
+                        mover.unpark();
+                    }
+                });
                 return true;
             }
             false
@@ -646,4 +708,21 @@ unsafe fn suppress_alt_menu() {
     }
     let inputs = [ev(false), ev(true)];
     SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Installs the real (pass-through unless Alt is held) hook for a moment.
+    #[test]
+    fn repeated_toggles_leave_no_session_behind() {
+        for _ in 0..5 {
+            enable().unwrap();
+            enable().unwrap();
+            disable().unwrap();
+            assert!(SESSION.lock().unwrap().is_none());
+        }
+        disable().unwrap();
+    }
 }

@@ -54,9 +54,6 @@ pub const ENABLE_RESIDENTS_ENV: &str = "COMMANDEER_ENABLE_RESIDENTS";
 
 /// Upper bound for joining resident workers during shutdown.
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
-/// Time allowed for `window_drag::disable`'s hook thread to observe `WM_QUIT`
-/// and unhook before shutdown returns.
-const WINDOW_DRAG_UNHOOK_SETTLE: Duration = Duration::from_millis(50);
 
 type UpdateInstalledHandler = Arc<dyn Fn() + Send + Sync + 'static>;
 
@@ -376,17 +373,10 @@ fn hooks_worker(config: Arc<ConfigService>, identity: ProfileIdentity, stop: Arc
         commandeer_windows::alt_tab::apply_from_config(true);
     }
     while !stop.wait_for_stop(Duration::from_secs(3600)) {}
-    if applied_drag {
-        let _ = commandeer_windows::window_drag::set_window_drag(false);
-    }
+    // The user may have turned the hook on since startup.
+    let _ = commandeer_windows::window_drag::set_window_drag(false);
     if applied_alt_tab {
         let _ = commandeer_windows::alt_tab::set_per_monitor_alt_tab(false);
-    }
-    if applied_drag {
-        // `window_drag::disable` posts WM_QUIT to its hook thread without a
-        // join handle; give its message pump a bounded moment to unhook and
-        // destroy the hover indicator before shutdown returns.
-        thread::sleep(WINDOW_DRAG_UNHOOK_SETTLE);
     }
 }
 

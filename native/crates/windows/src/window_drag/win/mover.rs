@@ -2,7 +2,6 @@
 // and repositions the grabbed window (and tiled neighbors) with SetWindowPos.
 use super::*;
 
-use std::time::Duration;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetCursorPos, ShowWindow,
@@ -20,12 +19,13 @@ const MOVE_INTERVAL: Duration = Duration::from_millis(5);
 /// The window mover. Runs on its own thread so no window operation ever
 /// executes inside the input-hook callback (SetWindowPos/ShowWindow send
 /// synchronous messages to the target app's thread and can stall the OS
-/// input pipeline past the LL-hook timeout). Wakes ~120x/sec, polls the
+/// input pipeline past the LL-hook timeout). Parked until the hook reports a
+/// grab; during a drag it wakes ~200x/sec, polls the
 /// *real* cursor with GetCursorPos, and repositions the window. Because the
 /// hook never blocks mouse-moves, the physical cursor travels freely,
 /// relative input accumulates normally, and the window simply follows the
 /// pointer at a fixed grab offset.
-pub(super) fn mover_loop() {
+pub(super) fn mover_loop(stop: &AtomicBool) {
     let mut was_active = false;
     let mut local_gen = u64::MAX;
     let mut last: Option<(i32, i32, i32, i32)> = None;
@@ -34,8 +34,13 @@ pub(super) fn mover_loop() {
     // holding a 1 ms tick system-wide when idle.
     let mut hires = false;
     loop {
-        std::thread::sleep(MOVE_INTERVAL);
-        if !MOVER_RUN.load(Ordering::Relaxed) {
+        if was_active || hires || ACTIVE.load(Ordering::Relaxed) {
+            std::thread::sleep(MOVE_INTERVAL);
+        } else {
+            // Nothing to move: sleep until the hook reports a grab (or stop).
+            std::thread::park();
+        }
+        if stop.load(Ordering::Relaxed) {
             break;
         }
         let active = ACTIVE.load(Ordering::Relaxed);
