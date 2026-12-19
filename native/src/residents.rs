@@ -436,7 +436,7 @@ fn updater_worker(
             return;
         }
     };
-    let version = match Version::parse(env!("CARGO_PKG_VERSION")) {
+    let version = match Version::parse(crate::profile::APP_VERSION) {
         Ok(version) => version,
         Err(error) => {
             eprintln!("automatic updates unavailable: invalid build version: {error}");
@@ -752,7 +752,7 @@ mod tests {
     fn updater_check_pass_reports_up_to_date_without_launching_installer() {
         let root = tempdir().unwrap();
         let staging = Staging::new(root.path().join("updates"));
-        let current = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        let current = Version::parse(crate::profile::APP_VERSION).unwrap();
         let manifest = serde_json::to_vec(&serde_json::json!({
             "version": current.to_string(),
             "platforms": {},

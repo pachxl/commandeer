@@ -41,7 +41,8 @@ function Assert-Equal {
 function New-SyntheticPe {
   param(
     [Parameter(Mandatory = $true)][string]$Path,
-    [uint16]$Machine = 0x8664
+    [uint16]$Machine = 0x8664,
+    [string]$VersionText
   )
   $bytes = New-Object byte[] 512
   $bytes[0] = 0x4D
@@ -52,6 +53,13 @@ function New-SyntheticPe {
   $bytes[0x82] = 0x00
   $bytes[0x83] = 0x00
   [BitConverter]::GetBytes($Machine).CopyTo($bytes, 0x84)
+  if (-not [string]::IsNullOrWhiteSpace($VersionText)) {
+    $versionBytes = [System.Text.Encoding]::Unicode.GetBytes("ProductVersion`0$VersionText`0")
+    if ((0xA0 + $versionBytes.Length) -gt $bytes.Length) {
+      throw 'Synthetic PE version text is too long'
+    }
+    [System.Array]::Copy($versionBytes, 0, $bytes, 0xA0, $versionBytes.Length)
+  }
   [System.IO.File]::WriteAllBytes($Path, $bytes)
 }
 
@@ -236,8 +244,36 @@ try {
   Assert-True $installerText.Contains('InstallDir "$LOCALAPPDATA\${PRODUCTNAME}"') 'install dir must remain per-user LOCALAPPDATA'
   Assert-True (-not [regex]::IsMatch($installerText, '(?i)\b(msiexec\s+/x|ExecWait[^\r\n]*uninstall|UninstallString[^\r\n]*/UPDATE)')) 'installer must not invoke an old uninstaller'
   Assert-True (-not $installerText.Contains('WebView2')) 'native package must not depend on WebView2'
+  Assert-True $installerText.Contains('commandeer-preflight.exe" --preflight --install-dir "$INSTDIR"') 'installer must invoke the preflight exporter before replacing files'
   $buildText = [System.IO.File]::ReadAllText($buildPath)
   Assert-True (-not [regex]::IsMatch($buildText, '(?i)(Registry::|Get-ItemProperty|reg\.exe|\breg\s+query\b|Start-Process)')) 'build script must not access the registry or launch installers'
+  Assert-True $buildText.Contains('--features production-profile') 'native build must enable the production-profile feature'
+  Assert-True $buildText.Contains('COMMANDEER_RELEASE_VERSION') 'native build must pass the release version env var'
+  Test-ProductionProfileManifest -CargoManifestPath (Join-Path (Join-Path $packagingRoot '..') 'Cargo.toml')
+  $script:checks++
+  $profileText = [System.IO.File]::ReadAllText((Join-Path (Join-Path (Join-Path $packagingRoot '..') 'src') 'profile.rs'))
+  Assert-True $profileText.Contains('pub const APP_VERSION: &str') 'native profile must expose APP_VERSION'
+  Assert-True $profileText.Contains('option_env!("COMMANDEER_RELEASE_VERSION")') 'APP_VERSION must use COMMANDEER_RELEASE_VERSION with fallback'
+  $missingFeatureManifest = Join-Path $tempRoot 'missing-feature-Cargo.toml'
+  Set-FixtureText -Path $missingFeatureManifest -Text "[features]`ndefault = []`n"
+  $manifestRejected = $false
+  try {
+    Test-ProductionProfileManifest -CargoManifestPath $missingFeatureManifest | Out-Null
+  }
+  catch {
+    $manifestRejected = $true
+  }
+  Assert-True $manifestRejected 'production-profile feature manifest requirement must fail closed'
+  $defaultFeatureManifest = Join-Path $tempRoot 'default-feature-Cargo.toml'
+  Set-FixtureText -Path $defaultFeatureManifest -Text "[features]`ndefault = [`"production-profile`"]`nproduction-profile = []`n"
+  $defaultRejected = $false
+  try {
+    Test-ProductionProfileManifest -CargoManifestPath $defaultFeatureManifest | Out-Null
+  }
+  catch {
+    $defaultRejected = $true
+  }
+  Assert-True $defaultRejected 'production-profile must remain off by default'
 
   # NSIS string escaping and version conversion.
   Assert-Equal 'C:\fixture $$dir\app.exe' (ConvertTo-NsisString 'C:\fixture $dir\app.exe') 'dollar signs must be escaped for NSIS'
@@ -256,6 +292,21 @@ try {
     $versionRejected = $true
   }
   Assert-True $versionRejected 'invalid versions must be rejected'
+  $previousReleaseVersion = [Environment]::GetEnvironmentVariable('RELEASE_VERSION')
+  try {
+    [Environment]::SetEnvironmentVariable('RELEASE_VERSION', $null, 'Process')
+    $explicitVersionRejected = $false
+    try {
+      Resolve-PackageVersion -ExplicitVersion '' -RepoRoot $tempRoot -RequireExplicit | Out-Null
+    }
+    catch {
+      $explicitVersionRejected = $true
+    }
+    Assert-True $explicitVersionRejected 'production packaging must reject a missing explicit release version'
+  }
+  finally {
+    [Environment]::SetEnvironmentVariable('RELEASE_VERSION', $previousReleaseVersion, 'Process')
+  }
 
   # Synthetic PE fixtures (placeholder headers only; never executed).
   $fakeExe = Join-Path $tempRoot 'commandeer.exe'
@@ -302,6 +353,8 @@ try {
     @{ Name = 'journal ordering'; Text = $installerText.Replace($journalCallLine, '').Replace($exeBackupLine, $exeBackupLine + $journalCallLine) },
     @{ Name = 'registration error check'; Text = $installerText.Replace($registrationWriteCheck, '  WriteRegStr HKCU "${MANUPRODUCTKEY}" "" $INSTDIR') },
     @{ Name = 'commit ordering'; Text = $installerText.Replace($commitCallLine, '').Replace("Section `"Install`"`n", "Section `"Install`"`n  Call WriteInstallerCommit`n") },
+    @{ Name = 'process stop before preflight helper'; Text = ([regex]'(?m)^      Call EnsureAppStopped\r?\n').Replace($installerText, '', 1) },
+    @{ Name = 'previous app restart after failed preflight'; Text = ([regex]'(?m)^    Call ResumePreviousApp\r?\n').Replace($installerText, '', 1) },
     @{ Name = 'provisional marker preflight suppression'; Text = $installerText.Replace('StrCpy $R0 ""', '; removed provisional marker suppression') }
   )
   $negativeIndex = 0
@@ -362,7 +415,7 @@ try {
   $fixtureExe = Join-Path $fixtureDir 'commandeer.exe'
   $fixtureHelper = Join-Path $fixtureDir 'preflight helper.exe'
   $fixtureIcon = Join-Path $fixtureDir 'icon.ico'
-  New-SyntheticPe -Path $fixtureExe
+  New-SyntheticPe -Path $fixtureExe -VersionText '3.2.1'
   New-SyntheticPe -Path $fixtureHelper
   [System.IO.File]::WriteAllBytes($fixtureIcon, [byte[]](0, 0, 1, 0))
 
@@ -397,6 +450,34 @@ try {
   }
   Assert-True ($invalidExit -ne 0) 'non-PE executable must fail validation'
   Assert-True ($outputInvalid -match 'not an x64 Windows PE') 'invalid exe must produce a clear PE error'
+
+  $wrongVersionExe = Join-Path $fixtureDir 'wrong-version.exe'
+  New-SyntheticPe -Path $wrongVersionExe -VersionText '0.1.0'
+  $versionMismatchArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $buildPath, '-ExePath', $wrongVersionExe, '-IconPath', $fixtureIcon, '-OutputDirectory', $fixtureOut, '-Version', '3.2.1', '-ValidateOnly')
+  try {
+    $ErrorActionPreference = 'Continue'
+    $outputVersionMismatch = (& $hostExe @versionMismatchArgs 2>&1 | Out-String)
+    $versionMismatchExit = $LASTEXITCODE
+  }
+  finally {
+    $ErrorActionPreference = $previousErrorAction
+  }
+  Assert-True ($versionMismatchExit -ne 0) 'executable with mismatched embedded version must fail packaging validation'
+  Assert-True ($outputVersionMismatch -match 'does not embed release version 3\.2\.1') 'version mismatch must produce a clear embedded-version error'
+
+  $missingVersionArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $buildPath, '-ExePath', $fixtureExe, '-IconPath', $fixtureIcon, '-OutputDirectory', $fixtureOut, '-ValidateOnly')
+  try {
+    [Environment]::SetEnvironmentVariable('RELEASE_VERSION', $null, 'Process')
+    $ErrorActionPreference = 'Continue'
+    $outputMissingVersion = (& $hostExe @missingVersionArgs 2>&1 | Out-String)
+    $missingVersionExit = $LASTEXITCODE
+  }
+  finally {
+    [Environment]::SetEnvironmentVariable('RELEASE_VERSION', $previousReleaseVersion, 'Process')
+    $ErrorActionPreference = $previousErrorAction
+  }
+  Assert-True ($missingVersionExit -ne 0) 'packaging without an explicit release version must fail'
+  Assert-True ($outputMissingVersion -match 'explicit release version') 'missing release version must produce a clear error'
 
   Write-Output ("OK: {0} static and synthetic-fixture checks passed. No NSIS compiler, installer, uninstaller, registry, or real profile was accessed." -f $script:checks)
 }

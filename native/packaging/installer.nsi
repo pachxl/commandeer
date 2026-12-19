@@ -81,6 +81,7 @@ Var TxExeOriginallyPresent
 Var TxUninstallerOriginallyPresent
 Var TxPriorNativeMarker
 Var InstallFailureMessage
+Var AppWasRunning
 
 ; Installer pages.
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
@@ -247,7 +248,8 @@ Function DetectLegacyMsi
 FunctionEnd
 
 ; Stops commandeer.exe for this user. Returns $R8=0 on success; otherwise
-; $R8=1 and $R9 contains a message. Never called before legacy preflight.
+; $R8=1 and $R9 contains a message. Legacy upgrades call it before the preflight
+; helper, because the running app locks the preference store it reads.
 Function EnsureAppStopped
   StrCpy $R8 0
   StrCpy $R9 ""
@@ -315,7 +317,27 @@ Function EnsureAppStopped
   app_not_running:
     Return
   app_stopped:
+    StrCpy $AppWasRunning 1
     Return
+FunctionEnd
+
+; After a failed setup, starts the untouched or restored previous app again if
+; setup closed it, or if an in-app update exited it and asked for a restart.
+Function ResumePreviousApp
+  ${If} $AppWasRunning <> 1
+    ${If} $PassiveMode <> 1
+    ${AndIfNot} ${Silent}
+      Return
+    ${EndIf}
+    ClearErrors
+    ${GetOptions} $CMDLINE "/R" $R0
+    ${If} ${Errors}
+      Return
+    ${EndIf}
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    Exec '"$INSTDIR\${MAINBINARYNAME}.exe"'
+  ${EndIf}
 FunctionEnd
 
 Function un.EnsureAppStopped
@@ -755,6 +777,7 @@ Function .onInit
   StrCpy $NoShortcutMode 0
   StrCpy $ExistingInstall 0
   StrCpy $IsLegacyInstall 0
+  StrCpy $AppWasRunning 0
   StrCpy $LegacyMsiInstall 0
   StrCpy $LegacyVersion "unknown"
   StrCpy $LegacyInstallDir ""
@@ -852,8 +875,8 @@ Function .onInit
   init_done:
 FunctionEnd
 
-; Preflight section runs before the install section and before any process
-; stop, file staging, registry write, or old-app teardown.
+; Preflight section runs before the install section and before any file staging,
+; registry write, or old-app teardown. Only the process stop precedes the helper.
 Section "Preflight"
   ${If} $IsLegacyInstall = 1
     !if "${PREFLIGHT_HELPER_PATH}" == ""
@@ -872,9 +895,17 @@ Section "Preflight"
         Goto preflight_abort
       ${EndIf}
 
+      ; The running old app holds exclusive locks on its preference store,
+      ; so the helper can only read it once the old app has closed.
+      Call EnsureAppStopped
+      ${If} $R8 != 0
+        Delete "$PLUGINSDIR\commandeer-preflight.exe"
+        Goto preflight_abort
+      ${EndIf}
+
       DetailPrint "Running migration preflight for existing Commandeer $LegacyVersion at $INSTDIR..."
       ClearErrors
-      ExecWait '"$PLUGINSDIR\commandeer-preflight.exe" --install-dir "$INSTDIR" --legacy-version "$LegacyVersion" --data-dir "$APPDATA\${BUNDLEID}" --local-data-dir "$LOCALAPPDATA\${BUNDLEID}" --report "$PLUGINSDIR\commandeer-preflight-report.json"' $0
+      ExecWait '"$PLUGINSDIR\commandeer-preflight.exe" --preflight --install-dir "$INSTDIR" --legacy-version "$LegacyVersion" --data-dir "$APPDATA\${BUNDLEID}" --local-data-dir "$LOCALAPPDATA\${BUNDLEID}" --report "$PLUGINSDIR\commandeer-preflight-report.json"' $0
       ${If} ${Errors}
         Delete "$PLUGINSDIR\commandeer-preflight.exe"
         StrCpy $R9 "The migration preflight helper could not be started. The existing Commandeer installation was not changed."
@@ -891,6 +922,7 @@ Section "Preflight"
   Goto preflight_done
   preflight_abort:
     Call ReportFailure
+    Call ResumePreviousApp
     SetErrorLevel ${FAILURE_EXIT_CODE}
     Abort
   preflight_done:
@@ -899,8 +931,8 @@ SectionEnd
 Section "Install"
   ReadRegStr $OldMainBinaryName HKCU "${UNINSTKEY}" "MainBinaryName"
 
-  ; Preflight has already completed. The old app is only stopped now, after
-  ; all migration checks passed; stopping it does not alter the old files.
+  ; Legacy upgrades already stopped the old app for the preflight; this covers
+  ; native updates and an app that was started again in the meantime.
   Call EnsureAppStopped
   ${If} $R8 != 0
     Call ReportFailure
@@ -1188,6 +1220,7 @@ Section "Install"
     Delete "$INSTDIR\uninstall.exe.new"
     StrCpy $R9 $InstallFailureMessage
     Call ReportFailure
+    Call ResumePreviousApp
     SetErrorLevel ${FAILURE_EXIT_CODE}
     Abort
 
@@ -1203,6 +1236,7 @@ Section "Install"
     ${EndIf}
     StrCpy $R9 $InstallFailureMessage
     Call ReportFailure
+    Call ResumePreviousApp
     SetErrorLevel ${FAILURE_EXIT_CODE}
     Abort
 

@@ -41,6 +41,35 @@ nine allowlisted keys:
 | `commandeer:last`                      | `lastCommand`                 | absent  |
 | `commandeer:confirm-suppressed`        | `suppressedConfirmations`     | `[]`    |
 
+### Complete reference localStorage key dispositions
+
+The reference webview uses the following keys. Every key is either imported
+through the bridge or explicitly excluded because it is regenerable or
+transient; unknown keys in an export are ignored (and counted in
+`ignored_entries`), never copied into native state.
+
+| localStorage key                       | Disposition                                                                                                                      |
+| -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `commandeer:gamemode`                  | **Imported** -> `gameMode` (`"true"` enables; anything else disables).                                                           |
+| `commandeer:claude-usage-visible`      | **Imported** -> `visibility.claudeUsage` (`"true"` enables).                                                                     |
+| `commandeer:codex-usage-visible`       | **Imported** -> `visibility.codexUsage` (`"true"` enables).                                                                      |
+| `commandeer:antigravity-usage-visible` | **Imported** -> `visibility.antigravityUsage` (`"true"` enables).                                                                |
+| `commandeer:web-search-visible`        | **Imported** -> `visibility.webSearch` (visible unless `"false"`).                                                               |
+| `commandeer:system-stats-visible`      | **Imported** -> `visibility.systemStats` (visible unless `"false"`).                                                             |
+| `commandeer:frecency`                  | **Imported** -> `frecency` (current and legacy entry shapes sanitized, 200-entry bound).                                         |
+| `commandeer:last`                      | **Imported** -> `lastCommand` (empty/overlong dropped).                                                                          |
+| `commandeer:confirm-suppressed`        | **Imported** -> `suppressedConfirmations` (known keys only: `clear-clipboard-history`, `delete-note`, `delete-quicklink`).       |
+| `commandeer:scripts`                   | **Excluded**: regenerable cold-start script catalog cache; native rescans the scripts directory and has no matching cache field. |
+| `commandeer:apps`                      | **Excluded**: regenerable app-launcher catalog cache; native enumerates `shell:AppsFolder` live and has no matching cache field. |
+| `commandeer:claude-usage`              | **Excluded**: transient usage fetch cache; refetched from the assistant source, and could carry session/usage data.              |
+| `commandeer:claude-poll-state-v2`      | **Excluded**: adaptive poll cooldown/backoff state; resets on the native side.                                                   |
+| `commandeer:claude-usage-error`        | **Excluded**: transient error text/cooldown hint; never durable preference or diagnostics content.                               |
+| `commandeer:codex-usage`               | **Excluded**: transient usage fetch cache; refetched from the assistant source.                                                  |
+| `commandeer:codex-poll-state`          | **Excluded**: adaptive poll cooldown/backoff state; resets on the native side.                                                   |
+| `commandeer:antigravity-usage`         | **Excluded**: transient usage fetch cache; refetched from the assistant CLI.                                                     |
+| `commandeer:antigravity-poll-state`    | **Excluded**: adaptive poll cooldown/backoff state; resets on the native side.                                                   |
+| `commandeer:antigravity-usage-error`   | **Excluded**: transient error text/cooldown hint; never durable preference or diagnostics content.                               |
+
 ```json
 {
   "format": "commandeer.tauri-preference-export",
@@ -210,7 +239,10 @@ Repeated imports are idempotent: the same export bytes report
 
 ### Installer-side caller sequence
 
-A separate installer-only exporter/preflight caller should:
+The installer-only `commandeer-preflight` helper is the only component that
+reads the legacy WebView2 profile. The installer runs it **before stopping the
+old app, staging/replacing files or writing registry keys**, only when a legacy
+installation is detected:
 
 1. Pass explicit synthetic or real profile paths and the exact own origin.
 2. Call `preflight_at` before touching native hotkeys/state.
@@ -224,6 +256,37 @@ A separate installer-only exporter/preflight caller should:
 Native runtime code can use `load_native`, `update_native` and `save_native`
 for subsequent durable changes. It should finish any interrupted import before
 serving UI state.
+
+### Production startup ownership and failure behavior
+
+The GPUI executable never links or runs the preflight/WebView2 extractor. Its
+production profile is selected only for an optimized release build compiled
+with the `production-profile` feature (or an explicit
+`COMMANDEER_PROFILE_ROOT` isolated profile); debug/test builds stay on the
+preview profile. On every production start it mirrors the reference startup
+order: copy-only legacy identifier migration, legacy seeded-script cleanup,
+config/store load, then `PreferenceBridge::import` against the existing
+`webview-prefs-export-v1.json` and `ui-state-v1.json` in
+`%APPDATA%\dev.commandeer`.
+
+Exactly who does what:
+
+- **Installer before replacing files:** extracts the quiescent legacy WebView2
+  Local Storage via the preflight helper, atomically publishes the raw export,
+  imports it into native state, and verifies the result. Any failure (missing
+  WebView2 runtime, old app still running/locked profile, damaged export,
+  corrupt native state, unrecoverable interrupted journal) exits nonzero so
+  the installer aborts with the old app, files, registry and legacy data
+  untouched and usable. A stale export is preserved while newer native state
+  wins.
+- **App first launch / later starts:** imports the existing export or native
+  state without ever reading WebView2 or modifying the export/legacy source. If
+  the export is damaged, stale, or the native state/interruption cannot be
+  recovered, the app still starts with the preserved native state or usable
+  defaults, logs only the category/reason (never preference contents), and
+  retries the import on a later start. A strictly newer native state is never
+  overwritten by an older export; an interrupted journal is recovered before
+  serving UI state.
 
 ## Tests
 
@@ -242,10 +305,12 @@ are temporary synthetic directories.
 
 ## Remaining bridge risks and boundaries
 
-- **Exporter is out of scope.** The actual Tauri WebView runtime helper must
-  export the own-origin allowlisted keys to this format, flush on change/quit,
-  and ship in a compatible release before cutover. Users who skipped that
-  release or install directly need a separate migration/preflight path.
+- **Exporter is installer-only.** `commandeer-preflight` snapshots the
+  app-owned legacy WebView2 profile and writes this format before installer
+  cutover; the app runtime only consumes an existing export/native state.
+  Users who bypass the installer (or install without the helper) keep their
+  untouched legacy profile but are not migrated automatically and start with
+  native defaults.
 - **Origin must be exact.** Tauri origin spelling differs with protocol scheme
   and platform; the caller must inject the exact installed origin. A mismatch
   is rejected as `ForeignOrigin`.

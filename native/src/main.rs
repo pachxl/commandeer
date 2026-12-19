@@ -51,7 +51,7 @@ fn main() -> anyhow::Result<()> {
 
     use commandeer_runtime::single_instance::{LaunchOutcome, acquire_for_launch};
 
-    let paths = profile::paths();
+    let paths = profile::paths()?;
     let identity = profile::identity(&paths)?;
     let args = std::env::args_os()
         .skip(1)

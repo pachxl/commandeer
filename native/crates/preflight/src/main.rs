@@ -5,10 +5,18 @@
 
 use std::env;
 use std::process::ExitCode;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use commandeer_preflight::{
-    ReportDocument, WebView2Extractor, current_time_ms, parse_cli, run_preflight, write_report,
+    PreflightError, ReportDocument, WebView2Extractor, current_time_ms, parse_cli, run_preflight,
+    write_report,
 };
+
+/// The installer closes the old app first, but its WebView2 child processes can
+/// release the preference store slightly later.
+const PROFILE_LOCK_WAIT: Duration = Duration::from_secs(10);
+const PROFILE_LOCK_RETRY: Duration = Duration::from_millis(250);
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -41,7 +49,17 @@ fn main() -> ExitCode {
     let now_ms = parsed.now_ms.unwrap_or_else(current_time_ms);
     let extractor = WebView2Extractor::default();
 
-    match run_preflight(&config, &extractor, now_ms) {
+    // A locked profile fails before anything is written, so retrying is safe.
+    let deadline = Instant::now() + PROFILE_LOCK_WAIT;
+    let result = loop {
+        match run_preflight(&config, &extractor, now_ms) {
+            Err(PreflightError::ProfileLocked { .. }) if Instant::now() < deadline => {
+                thread::sleep(PROFILE_LOCK_RETRY);
+            }
+            result => break result,
+        }
+    };
+    match result {
         Ok(report) => {
             let document = ReportDocument::success(&config, now_ms, &report);
             if let Some(report_path) = &config.report_path

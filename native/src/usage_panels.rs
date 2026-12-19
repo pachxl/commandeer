@@ -8,6 +8,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use commandeer_services::AppPaths;
 use commandeer_usage::{
     AntigravityUsage, ClaudeLimit, ClaudeUsage, CodexUsage, FileStore, UsageContext, UsageSession,
     format::{
@@ -479,8 +480,7 @@ pub struct UsagePanels {
 }
 
 impl UsagePanels {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        let paths = crate::profile::paths();
+    pub fn new(paths: &AppPaths, cx: &mut Context<Self>) -> Self {
         let context = UsageContext::system_defaults(paths.cache_dir.clone());
         let store = Arc::new(FileStore::open(paths.data_dir.join("usage-cache.json")));
         let session = UsageSession::new(context, Some(store));

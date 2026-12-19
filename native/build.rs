@@ -8,6 +8,7 @@ use std::{env, fs, path::PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/commandeer.ico");
+    println!("cargo:rerun-if-env-changed=COMMANDEER_RELEASE_VERSION");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -15,7 +16,10 @@ fn main() {
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let version = env::var("CARGO_PKG_VERSION").expect("package version");
+    // Same rule as `profile::APP_VERSION`: packaging sets the release version.
+    let version = env::var("COMMANDEER_RELEASE_VERSION")
+        .or_else(|_| env::var("CARGO_PKG_VERSION"))
+        .expect("package version");
     let numbers = version_numbers(&version);
     let icon = manifest_dir
         .join("assets")
