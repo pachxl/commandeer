@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 
-use crate::format::{format_money, format_number, js_number_to_string, js_round};
+use crate::format::{
+    format_money, format_number, is_js_whitespace, js_number_to_string, js_round, js_trim,
+};
 use crate::timeutil::{self, ToolsContext, WallParts};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,10 +47,6 @@ struct Tokenizer {
     input: Vec<char>,
     pos: usize,
     saw_base_literal: bool,
-}
-
-fn is_js_whitespace(ch: char) -> bool {
-    ch.is_whitespace() || ch == '\u{feff}'
 }
 
 impl Tokenizer {
@@ -446,7 +444,7 @@ fn apply_function(name: &str, arg: f64) -> Result<f64, String> {
 /// Reference `evaluateMath`: arithmetic with percentages, functions and base
 /// literals. Non-finite results and parse failures return `None`.
 pub fn evaluate_math(input: &str) -> Option<f64> {
-    if input.trim().is_empty() {
+    if js_trim(input).is_empty() {
         return None;
     }
     let mut parser = Parser::new(input).ok()?;
@@ -651,7 +649,7 @@ fn match_units_conversion(input: &str) -> Option<(&str, &str, &str)> {
 
 /// Reference `tryUnits`: "<expression> <unit> in|to|as <unit>".
 pub fn convert_units(input: &str) -> Option<CalcResult> {
-    let trimmed = input.trim();
+    let trimmed = js_trim(input);
     let (amount_text, from_text, to_text) = match_units_conversion(trimmed)?;
     let from_unit = lookup_unit(from_text)?;
     let to_unit = lookup_unit(to_text)?;
@@ -778,11 +776,11 @@ pub fn convert_currency_value(
 /// Reference `tryCurrency`: "100 usd in eur", "$100 to gbp",
 /// "10 * 2 eur as usd".
 pub fn convert_currency(input: &str, rates: &CurrencyRates) -> Option<CalcResult> {
-    let trimmed = input.trim();
+    let trimmed = js_trim(input);
     let (left, right) = match_currency_conversion(trimmed)?;
-    let to_cur = currency_code(right.trim(), rates)?;
+    let to_cur = currency_code(js_trim(right), rates)?;
 
-    let mut amount_str = left.trim().to_owned();
+    let mut amount_str = js_trim(left).to_owned();
     let mut from_cur: Option<String> = None;
 
     // Leading symbol: ^([$€£¥])\s*(.+)$
@@ -797,7 +795,7 @@ pub fn convert_currency(input: &str, rates: &CurrencyRates) -> Option<CalcResult
             // leading-symbol regex matched, even for an unavailable currency.
             let candidate = currency_code(&first.to_string(), rates)?;
             from_cur = Some(candidate);
-            amount_str = rest.trim().to_owned();
+            amount_str = js_trim(rest).to_owned();
         }
     }
     if !lead_matched {
@@ -811,7 +809,7 @@ pub fn convert_currency(input: &str, rates: &CurrencyRates) -> Option<CalcResult
                     let trimmed_prefix = prefix.trim_end_matches(|ch: char| is_js_whitespace(ch));
                     if let Some(code) = currency_code(tail, rates) {
                         from_cur = Some(code);
-                        amount_str = trimmed_prefix.trim().to_owned();
+                        amount_str = js_trim(trimmed_prefix).to_owned();
                     }
                 }
             }
@@ -854,35 +852,59 @@ fn start_of_today(ctx: &ToolsContext, tz: &TimeZone) -> Option<i64> {
     )
 }
 
+fn parse_ascii_digits(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    bytes.iter().try_fold(0_i64, |acc, byte| {
+        acc.checked_mul(10)?.checked_add(i64::from(byte - b'0'))
+    })
+}
+
+/// Parse an ISO-like `YYYY-M...` date/time. V8's strict ISO form (UTC date-only
+/// or local date-time) requires zero-padded month/day/time components; an
+/// unpadded date falls back to local-time legacy parsing.
 fn parse_iso_date(input: &str, tz: &TimeZone) -> Option<i64> {
     let bytes = input.as_bytes();
-    if bytes.len() < 7 {
+    if bytes.len() < 6 || bytes[4] != b'-' || !bytes[..4].iter().all(u8::is_ascii_digit) {
         return None;
     }
-    if !bytes[..4].iter().all(u8::is_ascii_digit) || bytes[4] != b'-' {
+    let year = parse_ascii_digits(&bytes[..4])?;
+
+    let month_start = 5;
+    let mut index = month_start;
+    while index < bytes.len() && bytes[index].is_ascii_digit() && index - month_start < 2 {
+        index += 1;
+    }
+    let month_width = index - month_start;
+    if month_width == 0 || (index < bytes.len() && bytes[index].is_ascii_digit()) {
         return None;
     }
-    let year: i64 = input[..4].parse().ok()?;
-    let month: i64 = input[5..7].parse().ok()?;
-    if !bytes[5..7].iter().all(u8::is_ascii_digit) || !(1..=12).contains(&month) {
+    let month = parse_ascii_digits(&bytes[month_start..index])?;
+    if !(1..=12).contains(&month) {
         return None;
     }
-    let mut index = 7;
-    let day: i64;
-    if index == bytes.len() {
-        day = 1;
-    } else if bytes[index] == b'-' {
-        if index + 3 > bytes.len() || !bytes[index + 1..index + 3].iter().all(u8::is_ascii_digit) {
+
+    let mut day = 1_i64;
+    let mut has_day = false;
+    let mut day_width = 2_usize;
+    if index < bytes.len() && bytes[index] == b'-' {
+        index += 1;
+        let day_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() && index - day_start < 2 {
+            index += 1;
+        }
+        day_width = index - day_start;
+        if day_width == 0 || (index < bytes.len() && bytes[index].is_ascii_digit()) {
             return None;
         }
-        day = input[index + 1..index + 3].parse().ok()?;
+        day = parse_ascii_digits(&bytes[day_start..index])?;
         if !(1..=31).contains(&day) {
             return None;
         }
-        index += 3;
-    } else {
-        return None;
+        has_day = true;
     }
+    let all_padded = month_width == 2 && (!has_day || day_width == 2);
 
     let date_ms = timeutil::epoch_ms_from_parts(WallParts {
         y: year,
@@ -895,25 +917,40 @@ fn parse_iso_date(input: &str, tz: &TimeZone) -> Option<i64> {
     });
 
     if index == bytes.len() {
-        // Date-only ISO form is UTC.
-        return Some(date_ms);
+        if all_padded {
+            return Some(date_ms);
+        }
+        return timeutil::local_wall_to_utc(
+            WallParts {
+                y: year,
+                mo: month - 1,
+                d: day,
+                h: 0,
+                mi: 0,
+                s: 0,
+                ms: 0,
+            },
+            tz,
+        );
     }
-    if bytes[index] != b'T' && bytes[index] != b't' && bytes[index] != b' ' {
+
+    let separator = bytes[index];
+    if separator != b'T' && separator != b' ' {
         return None;
     }
     index += 1;
-    let time_start = index;
-    // hour: 1-2 digits
-    while index < bytes.len() && bytes[index].is_ascii_digit() && index - time_start < 2 {
+    let hour_start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() && index - hour_start < 2 {
         index += 1;
     }
-    if index == time_start {
+    let hour_width = index - hour_start;
+    if hour_width == 0
+        || (index < bytes.len() && bytes[index].is_ascii_digit())
+        || (separator == b'T' && hour_width != 2)
+    {
         return None;
     }
-    if index < bytes.len() && bytes[index].is_ascii_digit() {
-        return None;
-    }
-    let hour: i64 = input[time_start..index].parse().ok()?;
+    let hour = parse_ascii_digits(&bytes[hour_start..index])?;
     if index >= bytes.len() || bytes[index] != b':' {
         return None;
     }
@@ -921,7 +958,7 @@ fn parse_iso_date(input: &str, tz: &TimeZone) -> Option<i64> {
     if index + 2 > bytes.len() || !bytes[index..index + 2].iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let minute: i64 = input[index..index + 2].parse().ok()?;
+    let minute = parse_ascii_digits(&bytes[index..index + 2])?;
     index += 2;
     let mut second = 0_i64;
     let mut millisecond = 0_i64;
@@ -930,7 +967,7 @@ fn parse_iso_date(input: &str, tz: &TimeZone) -> Option<i64> {
         if index + 2 > bytes.len() || !bytes[index..index + 2].iter().all(u8::is_ascii_digit) {
             return None;
         }
-        second = input[index..index + 2].parse().ok()?;
+        second = parse_ascii_digits(&bytes[index..index + 2])?;
         index += 2;
         if index < bytes.len() && bytes[index] == b'.' {
             index += 1;
@@ -945,11 +982,13 @@ fn parse_iso_date(input: &str, tz: &TimeZone) -> Option<i64> {
             while frac.len() < 3 {
                 frac.push('0');
             }
-            let frac = &frac[..3];
-            millisecond = frac.parse().ok()?;
+            millisecond = frac[..3].parse().ok()?;
         }
     }
     if hour > 24 || minute > 59 || second > 59 {
+        return None;
+    }
+    if hour == 24 && (minute != 0 || second != 0 || millisecond != 0) {
         return None;
     }
 
@@ -968,9 +1007,9 @@ fn parse_iso_date(input: &str, tz: &TimeZone) -> Option<i64> {
                 {
                     return None;
                 }
-                let off_hour: i64 = input[index..index + 2].parse().ok()?;
+                let off_hour = parse_ascii_digits(&bytes[index..index + 2])?;
                 index += 2;
-                let mut off_minute = 0_i64;
+                let off_minute;
                 if index < bytes.len() && bytes[index] == b':' {
                     index += 1;
                     if index + 2 > bytes.len()
@@ -978,13 +1017,19 @@ fn parse_iso_date(input: &str, tz: &TimeZone) -> Option<i64> {
                     {
                         return None;
                     }
-                    off_minute = input[index..index + 2].parse().ok()?;
+                    off_minute = parse_ascii_digits(&bytes[index..index + 2])?;
                     index += 2;
-                } else if index + 2 <= bytes.len()
-                    && bytes[index..index + 2].iter().all(u8::is_ascii_digit)
-                {
-                    off_minute = input[index..index + 2].parse().ok()?;
+                } else {
+                    if index + 2 > bytes.len()
+                        || !bytes[index..index + 2].iter().all(u8::is_ascii_digit)
+                    {
+                        return None;
+                    }
+                    off_minute = parse_ascii_digits(&bytes[index..index + 2])?;
                     index += 2;
+                }
+                if off_hour > 23 || off_minute > 59 {
+                    return None;
                 }
                 offset_seconds = Some(sign * (off_hour * 3600 + off_minute * 60));
             }
@@ -1031,56 +1076,121 @@ fn month_name_to_number(token: &str) -> Option<i64> {
     Some(month)
 }
 
+fn parse_legacy_time(token: &str) -> Option<(i64, i64, i64)> {
+    let mut parts = token.split(':');
+    let hour_text = parts.next()?;
+    let minute_text = parts.next()?;
+    let second_text = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let parse_field = |text: &str, max_digits: usize| -> Option<i64> {
+        if text.is_empty()
+            || text.len() > max_digits
+            || !text.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        parse_ascii_digits(text.as_bytes())
+    };
+    let hour = parse_field(hour_text, 2)?;
+    let minute = parse_field(minute_text, 2)?;
+    let second = match second_text {
+        Some(text) => parse_field(text, 2)?,
+        None => 0,
+    };
+    if hour > 24 || minute > 59 || second > 59 {
+        return None;
+    }
+    if hour == 24 && (minute != 0 || second != 0) {
+        return None;
+    }
+    Some((hour, minute, second))
+}
+
+fn parse_legacy_numeric_date(tokens: &[&str], tz: &TimeZone) -> Option<i64> {
+    let first = *tokens.first()?;
+    let separator = if first.contains('/') {
+        '/'
+    } else if first.contains('-') {
+        '-'
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = first.split(separator).collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
+    }
+    let parse_num = |part: &str| -> Option<i64> {
+        if part.is_empty() || part.len() > 4 || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        parse_ascii_digits(part.as_bytes())
+    };
+    let month = parse_num(parts[0])?;
+    let day = parse_num(parts[1])?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let rest = &tokens[1..];
+    let (year, hour, minute, second) = if parts.len() == 3 {
+        let year = parse_num(parts[2])?;
+        match rest {
+            [] => (year, 0, 0, 0),
+            [time] => {
+                let (h, mi, s) = parse_legacy_time(time)?;
+                (year, h, mi, s)
+            }
+            _ => return None,
+        }
+    } else {
+        match rest {
+            [] => (2001, 0, 0, 0),
+            [single] => {
+                if single.bytes().all(|byte| byte.is_ascii_digit()) && !single.is_empty() {
+                    (parse_num(single)?, 0, 0, 0)
+                } else {
+                    let (h, mi, s) = parse_legacy_time(single)?;
+                    (2001, h, mi, s)
+                }
+            }
+            [year, time] => {
+                if year.is_empty() || !year.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                let (h, mi, s) = parse_legacy_time(time)?;
+                (parse_num(year)?, h, mi, s)
+            }
+            _ => return None,
+        }
+    };
+    let year = normalize_legacy_year(year);
+    timeutil::local_wall_to_utc(
+        WallParts {
+            y: year,
+            mo: month - 1,
+            d: day,
+            h: hour,
+            mi: minute,
+            s: second,
+            ms: 0,
+        },
+        tz,
+    )
+}
+
 fn parse_legacy_date(input: &str, tz: &TimeZone) -> Option<i64> {
     let tokens: Vec<&str> = input
-        .split(|ch: char| ch.is_whitespace() || ch == ',')
+        .split(|ch: char| is_js_whitespace(ch) || ch == ',')
         .filter(|token| !token.is_empty())
         .collect();
     if tokens.is_empty() {
         return None;
     }
 
-    // Numeric slash form: M/D[/Y] with optional separate year token.
-    if tokens[0].contains('/') {
-        let date_parts: Vec<&str> = tokens[0].split('/').collect();
-        if date_parts.len() != 2 && date_parts.len() != 3 {
-            return None;
-        }
-        let parse_num = |part: &str| -> Option<i64> {
-            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            part.parse().ok()
-        };
-        let month = parse_num(date_parts[0])?;
-        let day = parse_num(date_parts[1])?;
-        let year = if date_parts.len() == 3 {
-            if tokens.len() != 1 {
-                return None;
-            }
-            parse_num(date_parts[2])?
-        } else {
-            if tokens.len() != 2 {
-                return None;
-            }
-            parse_num(tokens[1])?
-        };
-        let year = normalize_legacy_year(year);
-        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-            return None;
-        }
-        return timeutil::local_wall_to_utc(
-            WallParts {
-                y: year,
-                mo: month - 1,
-                d: day,
-                h: 0,
-                mi: 0,
-                s: 0,
-                ms: 0,
-            },
-            tz,
-        );
+    // Numeric slash or dash form: M/D[/Y], M-D[-Y] with an optional time token.
+    if tokens[0].contains('/') || tokens[0].contains('-') {
+        return parse_legacy_numeric_date(&tokens, tz);
     }
 
     // Month-name forms.
@@ -1142,26 +1252,30 @@ fn parse_legacy_date(input: &str, tz: &TimeZone) -> Option<i64> {
         );
     }
 
-    // V8's legacy parser accepts an otherwise unknown string when it
-    // contains a year token, yielding January 1 of that year ("tomorrow 2026"
-    // from parseLooseDate's year suffix).
-    if let Some(year_token) = tokens
-        .iter()
-        .find(|token| token.len() == 4 && token.bytes().all(|byte| byte.is_ascii_digit()))
-    {
-        let year: i64 = year_token.parse().ok()?;
-        return timeutil::local_wall_to_utc(
-            WallParts {
-                y: year,
-                mo: 0,
-                d: 1,
-                h: 0,
-                mi: 0,
-                s: 0,
-                ms: 0,
-            },
-            tz,
-        );
+    // V8's legacy parser accepts unknown alphabetic words followed by a single
+    // year token, yielding January 1 of that year ("tomorrow 2026" from
+    // parseLooseDate's year suffix).
+    if tokens.len() >= 2 {
+        let last = tokens[tokens.len() - 1];
+        let year_ok = last.len() == 4 && last.bytes().all(|byte| byte.is_ascii_digit());
+        let prefix_words_ok = tokens[..tokens.len() - 1]
+            .iter()
+            .all(|token| !token.is_empty() && token.chars().all(|c| c.is_ascii_alphabetic()));
+        if year_ok && prefix_words_ok {
+            let year = parse_ascii_digits(last.as_bytes())?;
+            return timeutil::local_wall_to_utc(
+                WallParts {
+                    y: year,
+                    mo: 0,
+                    d: 1,
+                    h: 0,
+                    mi: 0,
+                    s: 0,
+                    ms: 0,
+                },
+                tz,
+            );
+        }
     }
     None
 }
@@ -1175,21 +1289,30 @@ fn normalize_legacy_year(year: i64) -> i64 {
 }
 
 fn parse_js_date(input: &str, tz: &TimeZone) -> Option<i64> {
-    let trimmed = input.trim();
+    let trimmed = js_trim(input);
     if trimmed.is_empty() {
         return None;
     }
+    // A bare four-digit year is parsed as UTC January 1 by V8.
+    if trimmed.len() == 4 && trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        let year = parse_ascii_digits(trimmed.as_bytes())?;
+        return Some(timeutil::epoch_ms_from_parts(WallParts {
+            y: year,
+            mo: 0,
+            d: 1,
+            h: 0,
+            mi: 0,
+            s: 0,
+            ms: 0,
+        }));
+    }
     // ISO-like strings are governed by the ISO parser even when invalid.
     let bytes = trimmed.as_bytes();
-    if bytes.len() >= 5
-        && bytes[..4].iter().all(u8::is_ascii_digit)
-        && (bytes[4] == b'-' || bytes.len() == 4)
-    {
+    if bytes.len() >= 5 && bytes[..4].iter().all(u8::is_ascii_digit) && bytes[4] == b'-' {
         return parse_iso_date(trimmed, tz);
     }
     parse_legacy_date(trimmed, tz)
 }
-
 fn parse_loose_date(input: &str, ctx: &ToolsContext, tz: &TimeZone) -> Option<i64> {
     let now_parts = timeutil::wall_parts_at(ctx.now_ms, tz)?;
     let with_year = format!("{input} {}", now_parts.y);
@@ -1220,32 +1343,40 @@ fn match_days_until(input: &str) -> Option<&str> {
     if lower.as_bytes().get(index) == Some(&b's') {
         index += 1;
     }
-    let input_bytes = input.as_bytes();
-    let ws_start = index;
-    while index < input_bytes.len() && is_js_whitespace(input_bytes[index] as char) {
-        index += 1;
+    let rest = input.get(index..)?;
+    let mut first_non_whitespace = None;
+    for (offset, ch) in rest.char_indices() {
+        if is_js_whitespace(ch) {
+            continue;
+        }
+        first_non_whitespace = Some(offset);
+        break;
     }
-    if index == ws_start {
+    let until_offset = first_non_whitespace?;
+    if until_offset == 0 {
         return None;
     }
-    if index + 5 > input.len() || !lower[index..].starts_with("until") {
+    if !lower.get(index + until_offset..)?.starts_with("until") {
         return None;
     }
-    index += 5;
-    let ws_start = index;
-    while index < input_bytes.len() && is_js_whitespace(input_bytes[index] as char) {
-        index += 1;
+    let after_until = rest.get(until_offset + 5..)?;
+    let mut target_offset = 0_usize;
+    for (offset, ch) in after_until.char_indices() {
+        if is_js_whitespace(ch) {
+            target_offset = offset + ch.len_utf8();
+        } else {
+            break;
+        }
     }
-    if index == ws_start || index >= input.len() {
+    if target_offset == 0 {
         return None;
     }
-    let target = &input[index..];
-    if !verify_span_input(target) {
+    let target = &after_until[target_offset..];
+    if target.is_empty() || !verify_span_input(target) {
         return None;
     }
     Some(target)
 }
-
 struct RelativeDateParts<'a> {
     word: &'a str,
     sign: &'a str,
@@ -1424,7 +1555,7 @@ fn try_dates(input: &str, ctx: &ToolsContext) -> Option<CalcResult> {
 
 /// Reference `tryDates`: "days until <date>" and "now/today/tomorrow ± N unit".
 pub fn date_math(input: &str, ctx: &ToolsContext) -> Option<CalcResult> {
-    let trimmed = input.trim();
+    let trimmed = js_trim(input);
     if trimmed.is_empty() {
         return None;
     }
@@ -1450,7 +1581,7 @@ fn try_arithmetic(input: &str) -> Option<CalcResult> {
 
 /// Reference `tryArithmetic`: arithmetic plus base-literal disambiguation line.
 pub fn evaluate_arithmetic(input: &str) -> Option<CalcResult> {
-    let trimmed = input.trim();
+    let trimmed = js_trim(input);
     if trimmed.is_empty() {
         return None;
     }
@@ -1465,7 +1596,7 @@ pub fn evaluate_smart(
     rates: Option<&CurrencyRates>,
     ctx: &ToolsContext,
 ) -> Option<CalcResult> {
-    let trimmed = input.trim();
+    let trimmed = js_trim(input);
     if trimmed.is_empty() {
         return None;
     }
@@ -1474,4 +1605,60 @@ pub fn evaluate_smart(
         .or(currency)
         .or_else(|| convert_units(trimmed))
         .or_else(|| try_arithmetic(trimmed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx() -> ToolsContext {
+        ToolsContext::new(1_797_681_600_000, "America/New_York")
+    }
+
+    fn label(input: &str) -> Option<String> {
+        evaluate_smart(input, None, &ctx()).map(|result| result.label)
+    }
+
+    #[test]
+    fn javascript_trim_and_whitespace_semantics_are_preserved() {
+        assert_eq!(label("\u{feff}6*7"), Some("42".to_owned()));
+        assert_eq!(label("6*7\u{00a0}"), Some("42".to_owned()));
+        // U+0085 is not ECMAScript whitespace.
+        assert_eq!(label("6\u{0085}*7"), None);
+        assert_eq!(label("\u{0085}6*7\u{0085}"), None);
+        assert_eq!(label("5\u{0085}km in mi"), None);
+        assert_eq!(
+            label("days\u{00a0}until\u{feff}dec 25"),
+            Some("6 days".to_owned())
+        );
+    }
+
+    #[test]
+    fn v8_legacy_date_forms_match_reference() {
+        let check = |input: &str, expected_label: &str, expected_sublabel: &str| {
+            let result = evaluate_smart(input, None, &ctx())
+                .unwrap_or_else(|| panic!("expected some result for {input:?}"));
+            assert_eq!(result.label, expected_label, "{input:?}");
+            assert_eq!(
+                result.sublabel.as_deref(),
+                Some(expected_sublabel),
+                "{input:?}"
+            );
+        };
+        check("days until 2026", "-352 days", "Wed Dec 31 2025");
+        check("days until 2026-1", "-352 days", "Thu Jan 01 2026");
+        check("days until 12-25-2026", "6 days", "Fri Dec 25 2026");
+        check("days until 12/25/2026 5:00", "6 days", "Fri Dec 25 2026");
+        check("days until tomorrow 2026", "-352 days", "Thu Jan 01 2026");
+
+        assert_eq!(label("days until 2026-12-25t5:00"), None);
+        assert_eq!(label("days until 2026-12-25T5:00"), None);
+        assert_eq!(label("days until 2026-aé"), None);
+        assert_eq!(label("days until 2026-1é"), None);
+        assert_eq!(label("days until 2026 2026"), None);
+        assert_eq!(label("days until tomorrow 2026 extra"), None);
+        assert_eq!(label("days until 2026-12-25T00:00:00+05"), None);
+        assert_eq!(label("days until 2026-12-25T24:00:01"), None);
+        check("days until 2026-12-25 5:00", "6 days", "Fri Dec 25 2026");
+    }
 }

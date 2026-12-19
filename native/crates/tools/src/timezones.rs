@@ -5,6 +5,7 @@
 
 use jiff::tz::TimeZone;
 
+use crate::format::{is_js_whitespace, js_trim};
 use crate::timeutil::{self, ToolsContext, WallParts};
 
 // Abbreviation/city -> IANA zone. Ambiguous abbreviations pick the most common
@@ -170,13 +171,25 @@ pub fn resolve_zone(text: &str) -> Option<String> {
     let key: String = text
         .to_lowercase()
         .chars()
-        .filter(|ch| !(ch.is_whitespace() || *ch == '_' || *ch == '-'))
+        .filter(|ch| !(is_js_whitespace(*ch) || *ch == '_' || *ch == '-'))
         .collect();
     if let Some((_, zone)) = ZONES.iter().find(|(alias, _)| *alias == key) {
         return Some((*zone).to_owned());
     }
     // IANA ids pass through (allow spaces for underscores: "america/new york")
-    let iana = text.split_whitespace().collect::<Vec<_>>().join("_");
+    let mut iana = String::new();
+    let mut previous_whitespace = false;
+    for ch in text.trim_matches(is_js_whitespace).chars() {
+        if is_js_whitespace(ch) {
+            if !previous_whitespace {
+                iana.push('_');
+            }
+            previous_whitespace = true;
+        } else {
+            iana.push(ch);
+            previous_whitespace = false;
+        }
+    }
     if iana.contains('/') && is_valid_iana(&iana) {
         return Some(iana);
     }
@@ -263,12 +276,21 @@ pub struct TimeResult {
 /// Convert "…[time] [zone] to <zone>". Returns null when the input doesn't
 /// parse as a time conversion.
 pub fn try_time_conversion(input: &str, ctx: &ToolsContext) -> Option<TimeResult> {
-    let lowered = input.trim().to_lowercase();
-    let tokens: Vec<String> = lowered
-        .split_whitespace()
-        .filter(|token| !token.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let lowered = js_trim(input).to_lowercase();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for ch in lowered.chars() {
+        if is_js_whitespace(ch) {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
     let to_idx = tokens.iter().position(|token| token == "to")?;
     if to_idx == tokens.len() - 1 {
         return None;
@@ -360,6 +382,26 @@ mod tests {
             Some("america/new_york".to_owned())
         );
         assert_eq!(resolve_zone("mars"), None);
+    }
+
+    #[test]
+    fn javascript_trim_and_whitespace_semantics_are_preserved() {
+        let ctx = ctx(1_797_681_600_000, "America/New_York");
+        let expected = try_time_conversion("4pm est to utc", &ctx).unwrap();
+        assert_eq!(
+            try_time_conversion("\u{feff}4pm est to utc", &ctx),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            try_time_conversion("4pm est to\u{feff}utc", &ctx),
+            Some(expected)
+        );
+        // U+0085 is not ECMAScript whitespace and stays part of the zone name.
+        assert!(try_time_conversion("4pm est to utc\u{0085}", &ctx).is_none());
+        assert_eq!(
+            resolve_zone("new\u{feff}york"),
+            Some("America/New_York".to_owned())
+        );
     }
 
     #[test]

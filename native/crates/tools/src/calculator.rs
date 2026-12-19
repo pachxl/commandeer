@@ -3,7 +3,7 @@
 //! Ported from `src/providers/calculator.ts`. Network/clipboard/open-URL
 //! effects are injectable or returned as typed values.
 
-use crate::format::encode_uri_component;
+use crate::format::{encode_uri_component, js_trim};
 use crate::math::{CurrencyRates, evaluate_smart};
 use crate::model::{ToolEffect, ToolSearchCommand, ToolSource};
 use crate::rates::Rates;
@@ -82,7 +82,7 @@ pub fn evaluate_calc_query_pure(
     ctx: &ToolsContext,
     rates: Option<&CurrencyRates>,
 ) -> Option<CalcDisplay> {
-    let trimmed = query.trim();
+    let trimmed = js_trim(query);
     if trimmed.is_empty() {
         return None;
     }
@@ -101,7 +101,7 @@ pub fn evaluate_calc_query(
     rates_state: &mut CurrencyRatesState,
     start_fetch: impl FnOnce(),
 ) -> Option<CalcDisplay> {
-    let trimmed = query.trim();
+    let trimmed = js_trim(query);
     if trimmed.is_empty() {
         return None;
     }
@@ -119,7 +119,7 @@ pub fn calculator_search(
     rates_state: &mut CurrencyRatesState,
     start_fetch: impl FnOnce(),
 ) -> Vec<ToolSearchCommand> {
-    let trimmed = query.trim();
+    let trimmed = js_trim(query);
     if trimmed.is_empty() {
         return Vec::new();
     }
@@ -264,5 +264,15 @@ mod tests {
         );
         // Non-evaluating queries still trigger the rates request but emit no rows.
         assert!(calculator_search("2 & 3", &ctx, &mut state, || calls += 1).is_empty());
+    }
+
+    #[test]
+    fn javascript_trim_applies_to_calculator_queries() {
+        let ctx = ToolsContext::new(1_797_681_600_000, "America/New_York");
+        let mut state = CurrencyRatesState::new();
+        let display = evaluate_calc_query("\u{feff}6*7\u{00a0}", &ctx, &mut state, || {});
+        assert_eq!(display.as_ref().map(|d| d.display.as_str()), Some("42"));
+        // U+0085 is not trimmed by JavaScript and makes the expression invalid.
+        assert!(evaluate_calc_query("6\u{0085}*7", &ctx, &mut state, || {}).is_none());
     }
 }
