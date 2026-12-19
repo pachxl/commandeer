@@ -16,6 +16,7 @@ install directory.
 #>
 param(
   [string]$ExePath,
+  [switch]$BuildNative,
   [string]$PreflightHelperPath,
   [string]$Version,
   [string]$OutputDirectory,
@@ -92,7 +93,8 @@ function Get-StringSha256 {
 function Resolve-PackageVersion {
   param(
     [AllowNull()][string]$ExplicitVersion,
-    [Parameter(Mandatory = $true)][string]$RepoRoot
+    [Parameter(Mandatory = $true)][string]$RepoRoot,
+    [switch]$RequireExplicit
   )
   $raw = $ExplicitVersion
   if ([string]::IsNullOrWhiteSpace($raw)) {
@@ -112,6 +114,9 @@ function Resolve-PackageVersion {
     $raw = $tag
   }
   if ([string]::IsNullOrWhiteSpace($raw)) {
+    if ($RequireExplicit) {
+      throw 'A production package requires an explicit release version: pass -Version, set RELEASE_VERSION, or check out an exact numeric Git tag. The package.json fallback is not accepted for packaging.'
+    }
     $packagePath = Join-Path $RepoRoot 'package.json'
     $raw = (Get-Content -LiteralPath $packagePath -Raw | ConvertFrom-Json).version
   }
@@ -124,6 +129,33 @@ function Resolve-PackageVersion {
     throw "Invalid Commandeer package version: '$candidate'"
   }
   return $candidate
+}
+
+function Test-ProductionProfileManifest {
+  param([Parameter(Mandatory = $true)][string]$CargoManifestPath)
+  if (-not (Test-Path -LiteralPath $CargoManifestPath -PathType Leaf)) {
+    throw "Native Cargo manifest not found: $CargoManifestPath"
+  }
+  $manifest = [System.IO.File]::ReadAllText($CargoManifestPath)
+  if (-not [regex]::IsMatch($manifest, '(?m)^\s*production-profile\s*=\s*\[\s*\]\s*$')) {
+    throw "Native Cargo manifest must define the production-profile feature: $CargoManifestPath"
+  }
+  if ([regex]::IsMatch($manifest, '(?m)^\s*default\s*=\s*\[[^\]]*production-profile')) {
+    throw "The production-profile feature must remain off by default: $CargoManifestPath"
+  }
+}
+
+function Test-ExecutableEmbedsVersion {
+  param(
+    [Parameter(Mandatory = $true)][string]$Path,
+    [Parameter(Mandatory = $true)][string]$Version
+  )
+  $bytes = [System.IO.File]::ReadAllBytes($Path)
+  if ($bytes.Length -eq 0) {
+    return $false
+  }
+  $latin1 = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
+  return ($latin1.IndexOf($Version, [System.StringComparison]::Ordinal) -ge 0)
 }
 
 function Get-VersionWithBuild {
@@ -269,7 +301,7 @@ function Test-InstallerDefinition {
     'Section "Install"',
     '${If} $IsLegacyInstall = 1',
     '!if "${PREFLIGHT_HELPER_PATH}" == ""',
-    'ExecWait ''"$PLUGINSDIR\commandeer-preflight.exe" --install-dir "$INSTDIR" --legacy-version "$LegacyVersion" --data-dir "$APPDATA\${BUNDLEID}" --local-data-dir "$LOCALAPPDATA\${BUNDLEID}" --report "$PLUGINSDIR\commandeer-preflight-report.json"'' $0',
+    'ExecWait ''"$PLUGINSDIR\commandeer-preflight.exe" --preflight --install-dir "$INSTDIR" --legacy-version "$LegacyVersion" --data-dir "$APPDATA\${BUNDLEID}" --local-data-dir "$LOCALAPPDATA\${BUNDLEID}" --report "$PLUGINSDIR\commandeer-preflight-report.json"'' $0',
     '${If} ${Errors}',
     '${If} $0 != 0',
     'SetErrorLevel ${FAILURE_EXIT_CODE}',
@@ -538,6 +570,7 @@ function Write-Utf8NoBom {
 function Invoke-BuildMain {
   param(
     [string]$ExePath,
+    [switch]$BuildNative,
     [string]$PreflightHelperPath,
     [string]$Version,
     [string]$OutputDirectory,
@@ -547,15 +580,60 @@ function Invoke-BuildMain {
     [switch]$KeepWorkDirectory
   )
 
-  if ([string]::IsNullOrWhiteSpace($ExePath)) {
-    throw 'ExePath is required. Pass the already-built native x64 commandeer executable.'
+  $repoRoot = Get-RepoRoot
+  $packageVersion = Resolve-PackageVersion -ExplicitVersion $Version -RepoRoot $repoRoot -RequireExplicit
+  $versionWithBuild = Get-VersionWithBuild -PackageVersion $packageVersion
+  Test-ProductionProfileManifest -CargoManifestPath (Join-Path $repoRoot 'native\Cargo.toml')
+  Test-InstallerDefinition -PackagingRoot $PSScriptRoot
+
+  if ($BuildNative -and $ValidateOnly) {
+    throw '-BuildNative cannot be combined with -ValidateOnly; validate a built executable with -ExePath or run a real build.'
   }
-  if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
-    throw "Native executable not found: $ExePath"
+  if ($BuildNative -and (-not [string]::IsNullOrWhiteSpace($ExePath))) {
+    throw 'Pass either -ExePath (prebuilt executable) or -BuildNative, not both.'
   }
-  $resolvedExe = (Resolve-Path -LiteralPath $ExePath).Path
+  if ($BuildNative) {
+    $nativeManifest = Join-Path $repoRoot 'native\Cargo.toml'
+    $targetDirectory = [Environment]::GetEnvironmentVariable('CARGO_TARGET_DIR')
+    if ([string]::IsNullOrWhiteSpace($targetDirectory)) {
+      $targetDirectory = Join-Path $repoRoot 'native\target'
+    }
+    elseif (-not [System.IO.Path]::IsPathRooted($targetDirectory)) {
+      $targetDirectory = Join-Path (Get-Location).Path $targetDirectory
+    }
+    $previousReleaseVersion = [Environment]::GetEnvironmentVariable('COMMANDEER_RELEASE_VERSION')
+    $cargoExit = 1
+    try {
+      [Environment]::SetEnvironmentVariable('COMMANDEER_RELEASE_VERSION', $packageVersion, 'Process')
+      & cargo build --manifest-path $nativeManifest --locked --release --features production-profile
+      $cargoExit = $LASTEXITCODE
+    }
+    finally {
+      [Environment]::SetEnvironmentVariable('COMMANDEER_RELEASE_VERSION', $previousReleaseVersion, 'Process')
+    }
+    if ($cargoExit -ne 0) {
+      throw "cargo build with the production-profile feature failed with exit code $cargoExit. No installer was produced."
+    }
+    $builtExe = Join-Path $targetDirectory 'release\commandeer.exe'
+    if (-not (Test-Path -LiteralPath $builtExe -PathType Leaf)) {
+      throw "Native production build did not produce $builtExe"
+    }
+    $resolvedExe = (Resolve-Path -LiteralPath $builtExe).Path
+  }
+  else {
+    if ([string]::IsNullOrWhiteSpace($ExePath)) {
+      throw 'ExePath is required unless -BuildNative is used.'
+    }
+    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+      throw "Native executable not found: $ExePath"
+    }
+    $resolvedExe = (Resolve-Path -LiteralPath $ExePath).Path
+  }
   if (-not (Test-PeX64 $resolvedExe)) {
     throw "Native executable is not an x64 Windows PE file: $resolvedExe"
+  }
+  if (-not (Test-ExecutableEmbedsVersion -Path $resolvedExe -Version $packageVersion)) {
+    throw "Native executable does not embed release version $packageVersion. Build with COMMANDEER_RELEASE_VERSION=$packageVersion and --features production-profile."
   }
 
   $resolvedHelper = ''
@@ -569,7 +647,6 @@ function Invoke-BuildMain {
     }
   }
 
-  $repoRoot = Get-RepoRoot
   $resolvedIcon = ''
   if ([string]::IsNullOrWhiteSpace($IconPath)) {
     $resolvedIcon = (Resolve-Path (Join-Path $repoRoot 'src-tauri\icons\icon.ico')).Path
@@ -580,10 +657,6 @@ function Invoke-BuildMain {
     }
     $resolvedIcon = (Resolve-Path -LiteralPath $IconPath).Path
   }
-
-  $packageVersion = Resolve-PackageVersion -ExplicitVersion $Version -RepoRoot $repoRoot
-  $versionWithBuild = Get-VersionWithBuild -PackageVersion $packageVersion
-  Test-InstallerDefinition -PackagingRoot $PSScriptRoot
 
   if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $OutputDirectory = Join-Path $PSScriptRoot 'out'
@@ -653,11 +726,19 @@ function Invoke-BuildMain {
       }
       requestedVersion = $Version
       validateOnly = [bool]$ValidateOnly
+      nativeBuild = [ordered]@{
+        requiredFeatures = @('production-profile')
+        releaseVersionEnv = 'COMMANDEER_RELEASE_VERSION'
+        explicitReleaseVersionRequired = $true
+        embeddedVersionVerified = $true
+        builtByScript = [bool]$BuildNative
+      }
     }
 
     if ($ValidateOnly) {
       Write-Output ("[validate] Package version: {0} (VIProductVersion {1})" -f $packageVersion, $versionWithBuild)
       Write-Output ("[validate] Native executable: {0} ({1} bytes, sha256 {2})" -f $exeInfo.Name, $exeInfo.Length, $exeSha)
+      Write-Output ("[validate] Native executable embeds release version {0}." -f $packageVersion)
       if ($resolvedHelper.Length -gt 0) {
         Write-Output ("[validate] Preflight helper: {0} (sha256 {1})" -f [System.IO.Path]::GetFileName($resolvedHelper), $helperSha)
       }
@@ -737,5 +818,5 @@ function Invoke-BuildMain {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-  Invoke-BuildMain -ExePath $ExePath -PreflightHelperPath $PreflightHelperPath -Version $Version -OutputDirectory $OutputDirectory -MakensisPath $MakensisPath -IconPath $IconPath -ValidateOnly:$ValidateOnly -KeepWorkDirectory:$KeepWorkDirectory
+  Invoke-BuildMain -ExePath $ExePath -BuildNative:$BuildNative -PreflightHelperPath $PreflightHelperPath -Version $Version -OutputDirectory $OutputDirectory -MakensisPath $MakensisPath -IconPath $IconPath -ValidateOnly:$ValidateOnly -KeepWorkDirectory:$KeepWorkDirectory
 }

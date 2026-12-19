@@ -9,6 +9,12 @@ publish = false
 members = ["crates/*"]
 exclude = ["crates/preflight"]
 
+[features]
+default = []
+# Required for packaged release builds to select the real Windows profile.
+# Ignored by debug/test builds so they can never open the production profile.
+production-profile = []
+
 [target.'cfg(target_os = "windows")'.dependencies]
 anyhow = "1"
 arboard = "3.6"

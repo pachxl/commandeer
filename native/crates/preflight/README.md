@@ -4,11 +4,33 @@
 old Tauri WebView2 preferences on `codex/gpui-migration`. It is a standalone,
 excluded crate and is **never linked into the GPUI application runtime**.
 
-The helper runs inside the NSIS `-Preflight` section before the installer stops
+The helper runs inside the NSIS `Preflight` section before the installer stops
 the old app, stages files, writes registry keys or uninstalls anything. It only
 reads the legacy app-owned WebView2 Local Storage store through a bounded,
 private, disposable snapshot and drives `native/crates/preferences`
 (`RawTauriExport`, `PreferenceBridge`) to produce/verify native preference state.
+
+The installer is the **only** caller of this extractor. The GPUI production
+executable never links the preflight crate or opens WebView2; on first launch
+(and later starts) it only consumes the existing export/native state through
+`PreferenceBridge::import`. A legacy upgrade without an injected helper aborts
+fail-closed before mutation, leaving the old app/data usable.
+
+## Failure behavior
+
+| Situation | Preflight / installer behavior |
+| --- | --- |
+| WebView2 runtime missing | Environment creation maps missing-runtime HRESULTs to `extractor-unavailable` (nonzero exit 1); installer aborts before process stop/files/registry; legacy profile untouched. |
+| Old app still running | Exclusive no-sharing snapshot/lock open fails with `profile-locked` (exit 1); installer aborts before `taskkill`/file swap; old app and data remain usable. |
+| Export stale (older/equal/already imported) | Native state is verified and preserved; both state and export bytes are untouched; helper exits 0 with `stale-export-preserved`. |
+| Export damaged/invalid | `export-rejected` (exit 1); nothing is modified; installer aborts before mutation. |
+| Native state corrupt | `native-state-rejected` (exit 1); corrupt state is never overwritten; installer aborts. |
+| Import interrupted | Journal is recovered through the bridge during preflight (`interrupted-recovered`); if recovery resolves to a clean profile the legacy snapshot path continues. Unrecoverable interruption fails closed nonzero. |
+
+If the app itself starts with a damaged/unrecoverable preference file, it keeps
+the source untouched, starts with preserved native state or defaults, reports
+only the category (never values), and retries on a later start; a newer native
+state is never replaced by an older export.
 
 ## NSIS CLI contract
 
@@ -16,6 +38,7 @@ The existing `native/packaging/installer.nsi` contract is implemented directly:
 
 ```text
 commandeer-preflight.exe \
+  --preflight \
   --install-dir "$INSTDIR" \
   --legacy-version "$LegacyVersion" \
   --data-dir "$APPDATA\dev.commandeer" \
@@ -172,7 +195,9 @@ DENY_CORS)`. The only navigation URL is
   WebView2 profile, clipboard or registry, and never launch the WebView2
   runtime or the helper against real data. The CLI tests only exercise the
   missing-profile and bad-export paths, which do not reach WebView2 runtime
-  extraction.
+  extraction. Missing-runtime, extractor-failure and locked-profile scenarios
+  are covered with injected fakes and synthetic locks, including cleanup of
+  the disposable snapshot and preservation of original bytes.
 - **Not validated on-device:** the native WebView2 automation path compiles
   against `webview2-com 0.38.2` / `windows 0.61` and is deliberately fail-closed
   on any runtime/timeout/protocol error, but it has not been proven against an

@@ -141,6 +141,7 @@ impl Fixture {
 enum FakeResult {
     Entries(BTreeMap<String, String>),
     Error(&'static str),
+    Unavailable(&'static str),
     PanicIfCalled,
 }
 
@@ -168,6 +169,13 @@ impl FakeExtractor {
     fn failing() -> Self {
         Self {
             result: FakeResult::Error("synthetic extractor failure"),
+            calls: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    fn missing_runtime() -> Self {
+        Self {
+            result: FakeResult::Unavailable("synthetic: WebView2 runtime is not installed"),
             calls: Rc::new(RefCell::new(Vec::new())),
         }
     }
@@ -202,6 +210,9 @@ impl ProfileExtractor for FakeExtractor {
             }),
             FakeResult::Error(message) => {
                 Err(PreflightError::ExtractorRuntime((*message).to_string()))
+            }
+            FakeResult::Unavailable(message) => {
+                Err(PreflightError::ExtractorUnavailable((*message).to_string()))
             }
             FakeResult::PanicIfCalled => unreachable!(),
         }
@@ -767,6 +778,37 @@ fn extractor_failure_fails_closed_and_cleans_snapshot() {
     assert!(!fixture.export_path.exists());
     assert!(!fixture.state_path.exists());
     assert_eq!(fixture.read_profile_bytes(), originals);
+}
+
+#[test]
+fn missing_webview2_runtime_fails_closed_and_preserves_original_bytes() {
+    let fixture = Fixture::new();
+    let originals = fixture.write_synthetic_profile();
+    let config = fixture.config();
+    let extractor = FakeExtractor::missing_runtime();
+
+    let error = run_preflight(&config, &extractor, NOW_MS).unwrap_err();
+    assert!(matches!(error, PreflightError::ExtractorUnavailable(_)));
+    assert_eq!(error.code(), "extractor-unavailable");
+    assert_eq!(error.exit_code(), 1);
+    assert_eq!(extractor.call_count(), 1);
+    let calls = extractor.calls.borrow();
+    let snapshot_root = calls[0].user_data_folder.parent().unwrap().to_path_buf();
+    drop(calls);
+    assert!(
+        !snapshot_root.exists(),
+        "unavailable extraction must clean the disposable snapshot"
+    );
+    assert!(!fixture.export_path.exists());
+    assert!(!fixture.state_path.exists());
+    assert_eq!(fixture.read_profile_bytes(), originals);
+
+    let document = ReportDocument::failure(&config, NOW_MS, &error);
+    write_report(&fixture.report_path, &document).unwrap();
+    let report_json: Value =
+        serde_json::from_slice(&fs::read(&fixture.report_path).unwrap()).unwrap();
+    assert_eq!(report_json["ok"], false);
+    assert_eq!(report_json["error"]["code"], "extractor-unavailable");
 }
 
 #[cfg(target_os = "windows")]

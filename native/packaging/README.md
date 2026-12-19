@@ -99,6 +99,7 @@ runs before process stop, file staging, registry writes or any file replacement:
 
    ```text
    commandeer-preflight.exe
+     --preflight
      --install-dir <INSTDIR>
      --legacy-version <DisplayVersion or "unknown">
      --data-dir <APPDATA>\dev.commandeer
@@ -123,6 +124,41 @@ runs before process stop, file staging, registry writes or any file replacement:
    A failure before or during the swap leaves the old executable and
    uninstaller in place and relaunchable; any restore failure preserves the
    journal and remaining `.old` backups for the next retry.
+
+### Production profile and release version
+
+The packaged executable must select the real Windows profile, carry the same
+release version as the installer, and never fall back to the preview profile:
+
+- The native executable is built with `--features production-profile` **and**
+  with `COMMANDEER_RELEASE_VERSION=<resolved package version>` in its
+  environment. `native/src/profile.rs` exposes that value as
+  `pub const APP_VERSION: &str` (falling back to `CARGO_PKG_VERSION` only for
+  unpackaged/dev builds). The `production-profile` feature is off by default,
+  and debug/test builds ignore it, so dev and test binaries always stay on the
+  preview or isolated profile.
+- Packaging requires an explicit release version: `-Version`, the
+  `RELEASE_VERSION` environment variable, or an exact numeric Git tag. The
+  `package.json` fallback is rejected for packaging. A missing explicit version
+  fails packaging.
+- The supplied or freshly built executable must contain the resolved release
+  version string; `build.ps1` verifies this before writing any installer and
+  fails if the embedded version is missing or differs from the installer
+  version.
+- `build.ps1 -BuildNative` runs
+  `cargo build --manifest-path native\Cargo.toml --locked --release --features production-profile`
+  with `COMMANDEER_RELEASE_VERSION` set to the resolved version and packages the
+  resulting `commandeer.exe`. Without `-BuildNative`, `-ExePath` must point to a
+  prebuilt production executable with the matching embedded version.
+
+The installer is the only owner of the legacy WebView2 preference export: it
+runs the fail-closed preflight helper before stopping the old app or replacing
+files. The installed GPUI executable never reads WebView2; on first launch and
+later starts it mirrors the reference startup order (legacy identifier
+migration, legacy script cleanup, config/store load) and imports any existing
+preflight export/native state through `PreferenceBridge`, preserving source
+bytes, keeping newer native state over stale exports, and retrying failed
+imports on a later start with category-only diagnostics.
 
 ### Installer transaction and recovery
 
@@ -221,6 +257,15 @@ fixtures do not execute the compiled installer. Finally it runs
 ### Reproducible local build
 
 ```powershell
+# Option A: build the production executable and package it in one step.
+powershell -NoProfile -ExecutionPolicy Bypass -File native\packaging\build.ps1 `
+  -BuildNative `
+  -PreflightHelperPath path\to\commandeer-preflight.exe `
+  -Version 1.0.45 `
+  -MakensisPath path\to\makensis.exe
+
+# Option B: package an already-built production executable whose embedded
+# APP_VERSION matches the installer version.
 powershell -NoProfile -ExecutionPolicy Bypass -File native\packaging\build.ps1 `
   -ExePath path\to\already-built\native-commandeer.exe `
   -PreflightHelperPath path\to\commandeer-preflight.exe `
@@ -228,16 +273,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native\packaging\build.ps1 `
   -MakensisPath path\to\makensis.exe
 ```
 
-- `-ExePath` (required) is an already-built x64 Windows PE executable. The
-  script validates the PE header and packages it as `commandeer.exe`; it does
-  not build the Rust app.
+- `-BuildNative` builds `commandeer.exe` with `--locked --release --features
+  production-profile` and `COMMANDEER_RELEASE_VERSION` set to the resolved
+  package version. It cannot be combined with `-ExePath` or `-ValidateOnly`.
+- `-ExePath` is an already-built x64 Windows PE executable; it must have been
+  built with the production feature and embed the same release version. The
+  script validates the PE header, embedded version, and packages it as
+  `commandeer.exe`.
 - `-PreflightHelperPath` (optional) is an x64 Windows PE helper embedded into
   the installer. Omit it to build a fail-closed package that aborts all legacy
   upgrades while still allowing fresh installs and native GPUI updates.
-- `-Version` defaults in the same precedence order as `tauri.cjs`:
-  `RELEASE_VERSION`, exact numeric Git tag, then `package.json` version. It
-  must be SemVer; the fourth `VIProductVersion` component comes from numeric
-  build metadata or `0`.
+- `-Version` is required unless `RELEASE_VERSION` or an exact numeric Git tag
+  supplies the explicit release version; `package.json` is not a packaging
+  fallback. It must be SemVer; the fourth `VIProductVersion` component comes
+  from numeric build metadata or `0`.
+- The script fails before producing an installer if a production build has no
+  explicit release version or if the executable does not embed the resolved
+  version.
 - `-IconPath` defaults to `src-tauri/icons/icon.ico`.
 - `-OutputDirectory` defaults to `native/packaging/out` (ignored by Git).
   Output is `commandeer-<version>-windows-x64-setup.exe` plus
@@ -253,8 +305,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File native\packaging\build.ps1 `
 
 ### Current status
 
-- `validate.ps1` passes its static, negative and offline-fixture checks
-  (67 checks at the time of writing) using placeholder paths only.
+- `validate.ps1` passes its static, negative and offline-fixture checks using
+  placeholder paths only; it also validates the `production-profile` feature,
+  explicit-version requirement, embedded-version mismatch failure, and the
+  preflight-exporter invocation contract.
 - The real GPUI executable built into a local unsigned package using the
   checksum-verified portable NSIS 3.13 archive. After the transaction hardening,
   the installer definition was compiled with the same portable NSIS 3.13 into a

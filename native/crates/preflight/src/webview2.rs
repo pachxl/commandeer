@@ -320,6 +320,23 @@ fn is_allowed_resource_uri(uri: &str) -> bool {
     is_own_origin_url(uri)
 }
 
+fn webview2_environment_error(error: windows::core::Error, context: &str) -> PreflightError {
+    const ERROR_FILE_NOT_FOUND_HRESULT: u32 = 0x8007_0002;
+    const ERROR_PATH_NOT_FOUND_HRESULT: u32 = 0x8007_0003;
+    const CLASS_NOT_REGISTERED_HRESULT: u32 = 0x8004_0154;
+    let code = error.code().0 as u32;
+    if matches!(
+        code,
+        ERROR_FILE_NOT_FOUND_HRESULT | ERROR_PATH_NOT_FOUND_HRESULT | CLASS_NOT_REGISTERED_HRESULT
+    ) {
+        PreflightError::ExtractorUnavailable(
+            "WebView2 runtime is not installed; cannot extract legacy preferences".to_string(),
+        )
+    } else {
+        PreflightError::ExtractorRuntime(format!("{context}: {error}"))
+    }
+}
+
 /// Extract allowlisted own-origin `localStorage` entries from the snapshot's
 /// WebView2 user data folder.
 pub fn extract_snapshot(
@@ -362,17 +379,20 @@ pub fn extract_snapshot(
     }
 
     let udf_wide = wide(user_data_folder.as_os_str());
-    let env_slot: Rc<RefCell<Option<Result<ICoreWebView2Environment, String>>>> =
+    let env_slot: Rc<RefCell<Option<Result<ICoreWebView2Environment, PreflightError>>>> =
         Rc::new(RefCell::new(None));
     let environment_handler = {
         let slot = env_slot.clone();
         CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |error_code, env| {
             let result = match (error_code, env) {
                 (Ok(()), Some(env)) => Ok(env),
-                (Err(error), _) => Err(format!("WebView2 environment creation failed: {error}")),
-                (Ok(()), None) => {
-                    Err("WebView2 environment creation returned no environment".to_string())
-                }
+                (Err(error), _) => Err(webview2_environment_error(
+                    error,
+                    "WebView2 environment creation failed",
+                )),
+                (Ok(()), None) => Err(PreflightError::ExtractorRuntime(
+                    "WebView2 environment creation returned no environment".to_string(),
+                )),
             };
             set_result_once(&slot, result);
             Ok(())
@@ -386,14 +406,12 @@ pub fn extract_snapshot(
             &environment_handler,
         )
         .map_err(|error| {
-            PreflightError::ExtractorRuntime(format!(
-                "CreateCoreWebView2EnvironmentWithOptions failed: {error}"
-            ))
+            webview2_environment_error(error, "CreateCoreWebView2EnvironmentWithOptions failed")
         })?;
     }
     let environment = match pump(&env_slot, deadline) {
         Some(Ok(environment)) => environment,
-        Some(Err(message)) => return Err(PreflightError::ExtractorRuntime(message)),
+        Some(Err(error)) => return Err(error),
         None => return Err(PreflightError::ExtractorTimeout),
     };
     let folder = environment

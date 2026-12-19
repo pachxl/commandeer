@@ -874,7 +874,7 @@ Section "Preflight"
 
       DetailPrint "Running migration preflight for existing Commandeer $LegacyVersion at $INSTDIR..."
       ClearErrors
-      ExecWait '"$PLUGINSDIR\commandeer-preflight.exe" --install-dir "$INSTDIR" --legacy-version "$LegacyVersion" --data-dir "$APPDATA\${BUNDLEID}" --local-data-dir "$LOCALAPPDATA\${BUNDLEID}" --report "$PLUGINSDIR\commandeer-preflight-report.json"' $0
+      ExecWait '"$PLUGINSDIR\commandeer-preflight.exe" --preflight --install-dir "$INSTDIR" --legacy-version "$LegacyVersion" --data-dir "$APPDATA\${BUNDLEID}" --local-data-dir "$LOCALAPPDATA\${BUNDLEID}" --report "$PLUGINSDIR\commandeer-preflight-report.json"' $0
       ${If} ${Errors}
         Delete "$PLUGINSDIR\commandeer-preflight.exe"
         StrCpy $R9 "The migration preflight helper could not be started. The existing Commandeer installation was not changed."
