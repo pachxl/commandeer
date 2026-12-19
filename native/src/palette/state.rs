@@ -121,6 +121,8 @@ pub(crate) struct PaletteInit {
     pub autostart_enabled: Arc<AtomicBool>,
     pub runtime: Arc<RuntimeShared>,
     pub overlay_handle: Option<WindowHandle<Overlay>>,
+    /// A startup problem to show once, the first time the palette opens.
+    pub startup_notice: Option<String>,
     pub enable_icons: bool,
     pub os_shell: bool,
     pub auto_hide: AutoHidePolicy,

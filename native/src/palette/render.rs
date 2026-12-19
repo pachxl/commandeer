@@ -29,6 +29,8 @@ impl gpui::Render for Palette {
         self.sync_window_height(window, cx);
 
         let theme = self.theme;
+        // GPUI takes the window out of its slot while it dispatches an event, so
+        // these listeners must use the window they are given, never `update_in`.
         let weak = cx.entity().downgrade();
         let layout = self.compute_palette_layout(cx);
         let results_height = layout.results.height();
@@ -54,8 +56,8 @@ impl gpui::Render for Palette {
             && let Some(slider) = vm.slider.as_ref()
         {
             let weak = weak.clone();
-            let on_change: SliderChangeCallback = Rc::new(move |value, _window, cx| {
-                let _ = weak.update_in(cx, |palette, window, cx| {
+            let on_change: SliderChangeCallback = Rc::new(move |value, window, cx| {
+                let _ = weak.update(cx, |palette, cx| {
                     palette.apply_user_action(PaletteAction::SetSliderValue { value }, window, cx);
                 });
             });
@@ -120,16 +122,16 @@ impl gpui::Render for Palette {
             let query_owned = (!vm.highlight_query.is_empty()).then(|| vm.highlight_query.clone());
             let on_select: RowSelectCallback = {
                 let weak = weak.clone();
-                Rc::new(move |index, _window, cx| {
-                    let _ = weak.update_in(cx, |palette, window, cx| {
+                Rc::new(move |index, window, cx| {
+                    let _ = weak.update(cx, |palette, cx| {
                         palette.on_row_click(index, window, cx);
                     });
                 })
             };
             let on_hover: RowSelectCallback = {
                 let weak = weak.clone();
-                Rc::new(move |index, _window, cx| {
-                    let _ = weak.update_in(cx, |palette, window, cx| {
+                Rc::new(move |index, window, cx| {
+                    let _ = weak.update(cx, |palette, cx| {
                         palette.on_row_hover(index, window, cx);
                     });
                 })
@@ -204,8 +206,8 @@ impl gpui::Render for Palette {
             settings_visible: vm.footer.settings_visible,
             on_open_settings: Some({
                 let weak = weak.clone();
-                Rc::new(move |_window: &mut gpui::Window, cx: &mut App| {
-                    let _ = weak.update_in(cx, |palette, window, cx| {
+                Rc::new(move |window: &mut gpui::Window, cx: &mut App| {
+                    let _ = weak.update(cx, |palette, cx| {
                         palette.on_footer_effect(Effect::OpenSettings, window, cx);
                     });
                 })
@@ -213,8 +215,8 @@ impl gpui::Render for Palette {
             mixer_visible: vm.footer.volume_mixer_visible,
             on_open_mixer: Some({
                 let weak = weak.clone();
-                Rc::new(move |_window: &mut gpui::Window, cx: &mut App| {
-                    let _ = weak.update_in(cx, |palette, window, cx| {
+                Rc::new(move |window: &mut gpui::Window, cx: &mut App| {
+                    let _ = weak.update(cx, |palette, cx| {
                         palette.on_footer_effect(Effect::OpenVolumeMixer, window, cx);
                     });
                 })
@@ -222,8 +224,8 @@ impl gpui::Render for Palette {
             game_mode_enabled: vm.footer.game_mode_enabled,
             on_toggle_game_mode: Some({
                 let weak = weak.clone();
-                Rc::new(move |_window: &mut gpui::Window, cx: &mut App| {
-                    let _ = weak.update_in(cx, |palette, window, cx| {
+                Rc::new(move |window: &mut gpui::Window, cx: &mut App| {
+                    let _ = weak.update(cx, |palette, cx| {
                         palette.on_footer_effect(Effect::ToggleGameMode, window, cx);
                     });
                 })
@@ -242,24 +244,24 @@ impl gpui::Render for Palette {
         if let Some(panel) = vm.action_panel.as_ref() {
             let on_back: Option<ActionCallback> = Some({
                 let weak = weak.clone();
-                Rc::new(move |_window: &mut gpui::Window, cx: &mut App| {
-                    let _ = weak.update_in(cx, |palette, window, cx| {
+                Rc::new(move |window: &mut gpui::Window, cx: &mut App| {
+                    let _ = weak.update(cx, |palette, cx| {
                         palette.on_action_back(window, cx);
                     });
                 })
             });
             let on_select: RowSelectCallback = {
                 let weak = weak.clone();
-                Rc::new(move |index, _window, cx| {
-                    let _ = weak.update_in(cx, |palette, window, cx| {
+                Rc::new(move |index, window, cx| {
+                    let _ = weak.update(cx, |palette, cx| {
                         palette.on_action_click(index, window, cx);
                     });
                 })
             };
             let on_hover: RowSelectCallback = {
                 let weak = weak.clone();
-                Rc::new(move |index, _window, cx| {
-                    let _ = weak.update_in(cx, |palette, window, cx| {
+                Rc::new(move |index, window, cx| {
+                    let _ = weak.update(cx, |palette, cx| {
                         palette.on_action_hover(index, window, cx);
                     });
                 })
@@ -283,16 +285,16 @@ impl gpui::Render for Palette {
         if let Some(confirm) = vm.confirm.as_ref() {
             let on_toggle: ActionCallback = {
                 let weak = weak.clone();
-                Rc::new(move |_window: &mut gpui::Window, cx: &mut App| {
-                    let _ = weak.update_in(cx, |palette, window, cx| {
+                Rc::new(move |window: &mut gpui::Window, cx: &mut App| {
+                    let _ = weak.update(cx, |palette, cx| {
                         palette.on_toggle_confirm_remember(window, cx);
                     });
                 })
             };
             let on_resolve: ResolveCallback = {
                 let weak = weak.clone();
-                Rc::new(move |accepted, _window, cx| {
-                    let _ = weak.update_in(cx, |palette, window, cx| {
+                Rc::new(move |accepted, window, cx| {
+                    let _ = weak.update(cx, |palette, cx| {
                         palette.on_resolve_confirm(accepted, window, cx);
                     });
                 })

@@ -35,14 +35,15 @@ impl Palette {
     ) {
         match event {
             EngineEvent::Action(action) => {
-                let should_show = !self.visible && matches!(action, PaletteAction::PushStep { .. });
+                // Command hotkeys and deep links show the palette before they
+                // ask for a step, so a step that arrives now is from a session
+                // the user has already closed.
+                if !self.visible && matches!(action, PaletteAction::PushStep { .. }) {
+                    return;
+                }
                 let vm = self.engine.apply_action(&mut self.state, action);
                 self.vm = Rc::new(vm);
-                if should_show {
-                    self.open_palette(window, cx);
-                } else {
-                    self.sync_ui(window, cx);
-                }
+                self.sync_ui(window, cx);
             }
             EngineEvent::CatalogChanged { .. } | EngineEvent::UsageChanged => {
                 let vm = self.engine.observe(&self.state);

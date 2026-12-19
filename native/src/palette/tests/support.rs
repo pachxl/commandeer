@@ -407,6 +407,7 @@ pub(super) fn open_world(
         autostart_enabled: Arc::new(AtomicBool::new(false)),
         runtime: Arc::new(RuntimeShared::new(scale)),
         overlay_handle: None,
+        startup_notice: None,
         enable_icons: false,
         os_shell: false,
         auto_hide: AutoHidePolicy::Enabled,

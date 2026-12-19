@@ -1256,6 +1256,38 @@ impl PendingOperation {
             | Self::OpenFile { snapshot, .. } => snapshot,
         }
     }
+
+    /// Usage to record once the operation has succeeded.
+    fn record_completion(&self, effects: &mut Vec<Effect>) {
+        match self {
+            Self::CommandAction {
+                command_id,
+                no_close,
+                ..
+            } => {
+                effects.push(Effect::RecordUse {
+                    item_id: ItemId::new(command_id.as_str()),
+                });
+                if !no_close {
+                    effects.push(Effect::RecordLastCommand {
+                        command_id: command_id.clone(),
+                    });
+                }
+            }
+            Self::OpenUrl {
+                record_use: Some(item_id),
+                ..
+            }
+            | Self::OpenFile { item_id, .. } => effects.push(Effect::RecordUse {
+                item_id: item_id.clone(),
+            }),
+            Self::OpenUrl {
+                record_use: None, ..
+            }
+            | Self::StepSelect { .. }
+            | Self::CommitQuery { .. } => {}
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1381,7 +1413,11 @@ pub struct PaletteState {
     pub action_panel: ActionPanelState,
     pub confirmation: ConfirmationState,
     pub slider_value: f64,
+    /// The operation the next Enter must not repeat.
     pub pending_operation: Option<PendingOperation>,
+    /// Operations still running after the user typed or moved on. Their
+    /// completion still counts, but they no longer block the next Enter.
+    pub detached_operations: Vec<PendingOperation>,
     pub view_generation: u64,
 }
 
@@ -1406,6 +1442,7 @@ pub fn initial_state() -> PaletteState {
         confirmation: ConfirmationState::default(),
         slider_value: 0.0,
         pending_operation: None,
+        detached_operations: Vec::new(),
         view_generation: 0,
     }
 }
@@ -1905,12 +1942,17 @@ impl PaletteState {
                 }
             }
             PaletteAction::CompleteOperation { request, outcome } => {
-                let Some(pending) = self.pending_operation.as_ref() else {
-                    return;
+                let detached = self
+                    .detached_operations
+                    .iter()
+                    .position(|pending| pending.request_id() == request);
+                let pending = match detached {
+                    Some(index) => &self.detached_operations[index],
+                    None => match self.pending_operation.as_ref() {
+                        Some(pending) if pending.request_id() == request => pending,
+                        _ => return,
+                    },
                 };
-                if pending.request_id() != request {
-                    return;
-                }
                 let compatible = matches!(
                     (pending, &outcome),
                     (
@@ -1926,23 +1968,27 @@ impl PaletteState {
                 if !compatible {
                     return;
                 }
-                let pending = self.pending_operation.take().expect("validated");
+                let pending = match detached {
+                    Some(index) => self.detached_operations.remove(index),
+                    None => self.pending_operation.take().expect("validated"),
+                };
+                if !self.in_place(pending.snapshot()) {
+                    // The palette was closed or went elsewhere meanwhile. What
+                    // ran still counts as used, but it must not touch the UI.
+                    if outcome == OperationOutcome::Succeeded {
+                        pending.record_completion(effects);
+                    }
+                    return;
+                }
+                if outcome == OperationOutcome::Succeeded {
+                    pending.record_completion(effects);
+                }
                 match (pending, outcome) {
                     (
-                        PendingOperation::CommandAction {
-                            command_id,
-                            no_close,
-                            ..
-                        },
+                        PendingOperation::CommandAction { no_close, .. },
                         OperationOutcome::Succeeded,
                     ) => {
-                        effects.push(Effect::RecordUse {
-                            item_id: ItemId::new(command_id.as_str()),
-                        });
                         if !no_close {
-                            effects.push(Effect::RecordLastCommand {
-                                command_id: command_id.clone(),
-                            });
                             self.reset_core(effects);
                             *hide = true;
                         }
@@ -1963,15 +2009,10 @@ impl PaletteState {
                         // preserveSelectionOnReplace in the baseline.
                         self.apply_step_result_core(result, false, effects, hide);
                     }
-                    (PendingOperation::OpenUrl { record_use, .. }, OperationOutcome::Succeeded) => {
-                        if let Some(item_id) = record_use {
-                            effects.push(Effect::RecordUse { item_id });
-                        }
-                        self.reset_core(effects);
-                        *hide = true;
-                    }
-                    (PendingOperation::OpenFile { item_id, .. }, OperationOutcome::Succeeded) => {
-                        effects.push(Effect::RecordUse { item_id });
+                    (
+                        PendingOperation::OpenUrl { .. } | PendingOperation::OpenFile { .. },
+                        OperationOutcome::Succeeded,
+                    ) => {
                         self.reset_core(effects);
                         *hide = true;
                     }
@@ -2301,28 +2342,37 @@ impl PaletteState {
             self.close_action_panel();
         }
 
-        if let Some(pending) = self.pending_operation.as_ref() {
+        self.sync_operations(before, effects);
+    }
+
+    /// Whether the palette still shows the session and step an operation
+    /// started from.
+    fn in_place(&self, snapshot: &ActivationSnapshot) -> bool {
+        snapshot.session == self.session_id
+            && snapshot.step_instance == self.current_step_instance()
+    }
+
+    /// Commands, links and files keep running whatever the user does next, so
+    /// only a step operation whose step is gone, or an operation still waiting
+    /// for an answer about a target the user left, is cancelled.
+    fn sync_operations(&mut self, before: &DerivedKeys, effects: &mut Vec<Effect>) {
+        if let Some(pending) = self.pending_operation.take() {
             let snapshot = pending.snapshot();
-            let step_results_changed = matches!(pending, PendingOperation::StepSelect { .. })
-                && snapshot.view_generation != self.view_generation;
-            let invalid = snapshot.session != self.session_id
-                || snapshot.step_instance != self.current_step_instance()
-                || snapshot.query != self.query
-                || before.context_selected != self.selected_index
-                || step_results_changed;
-            if invalid {
-                let pending = self.pending_operation.take().expect("pending operation");
-                let operation = pending.request_id();
-                effects.push(Effect::CancelRequest {
-                    request: operation,
-                    lane: pending.lane(),
-                });
-                if self
-                    .confirmation
-                    .pending
-                    .as_ref()
-                    .is_some_and(|confirm| confirm.operation == Some(operation))
-                {
+            let in_place = self.in_place(snapshot);
+            let query_changed = snapshot.query != self.query;
+            let waiting = self
+                .confirmation
+                .pending
+                .as_ref()
+                .is_some_and(|confirm| confirm.operation == Some(pending.request_id()));
+            if waiting {
+                if in_place && !query_changed {
+                    self.pending_operation = Some(pending);
+                } else {
+                    effects.push(Effect::CancelRequest {
+                        request: pending.request_id(),
+                        lane: pending.lane(),
+                    });
                     let confirm = self
                         .confirmation
                         .pending
@@ -2333,6 +2383,21 @@ impl PaletteState {
                         accepted: false,
                     });
                 }
+            } else if in_place && !query_changed && before.context_selected == self.selected_index {
+                self.pending_operation = Some(pending);
+            } else {
+                self.detached_operations.push(pending);
+            }
+        }
+
+        for pending in std::mem::take(&mut self.detached_operations) {
+            if pending.lane() == RequestLane::StepOperation && !self.in_place(pending.snapshot()) {
+                effects.push(Effect::CancelRequest {
+                    request: pending.request_id(),
+                    lane: pending.lane(),
+                });
+            } else {
+                self.detached_operations.push(pending);
             }
         }
     }
@@ -4271,14 +4336,16 @@ mod tests {
 
         // Applying a Replace with same id preserves query/selection.
         state.apply(PaletteAction::SetSelection { index: 1 });
-        // Moving selection invalidates the in-flight target and cancels it.
-        // (Verify via completing the old request afterwards.)
-        let stale = state.apply(PaletteAction::CompleteOperation {
+        // Moving the selection frees Enter, but the running selection still
+        // applies its result, as the reference does.
+        assert!(state.pending_operation.is_none());
+        assert_eq!(state.detached_operations.len(), 1);
+        state.apply(PaletteAction::CompleteOperation {
             request,
             outcome: OperationOutcome::StepResult(StepResult::Pop),
         });
-        assert!(stale.is_empty());
-        assert_eq!(state.step_stack.len(), 1);
+        assert!(state.detached_operations.is_empty());
+        assert!(state.step_stack.is_empty());
     }
 
     #[test]
@@ -4502,30 +4569,102 @@ mod tests {
     }
 
     #[test]
-    fn stale_input_commit_is_dropped_after_query_edit() {
-        let mut state = initial_state();
-        state.apply(PaletteAction::PushStep {
-            step: input_step("input", true),
-        });
-        state.apply(PaletteAction::SetQuery { query: "a".into() });
-        let view = mk_view(&[], &[], &[]);
-        let outcome = state.handle_key(KeyEvent::new(Key::Enter), &view);
-        let request = operation_request(&outcome.effects);
-        let edit_effects = state.apply(PaletteAction::SetQuery { query: "ab".into() });
-        assert!(edit_effects.iter().any(|effect| matches!(
-            effect,
-            Effect::CancelRequest {
-                request: r,
-                lane: RequestLane::StepOperation
-            } if *r == request
-        )));
-        let effects = state.apply(PaletteAction::CompleteOperation {
-            request,
-            outcome: OperationOutcome::StepResult(StepResult::Pop),
-        });
-        assert!(effects.is_empty());
-        assert_eq!(state.step_stack.len(), 1);
-        assert_eq!(state.query, "ab");
+    fn input_commit_survives_a_query_edit_but_not_its_step() {
+        for leave in [false, true] {
+            let mut state = initial_state();
+            state.apply(PaletteAction::PushStep {
+                step: input_step("input", true),
+            });
+            state.apply(PaletteAction::SetQuery { query: "a".into() });
+            let view = mk_view(&[], &[], &[]);
+            let outcome = state.handle_key(KeyEvent::new(Key::Enter), &view);
+            let request = operation_request(&outcome.effects);
+            let effects = state.apply(PaletteAction::SetQuery { query: "ab".into() });
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::CancelRequest { .. }))
+            );
+            if leave {
+                let effects = state.apply(PaletteAction::PopStep);
+                assert!(effects.iter().any(|effect| matches!(
+                    effect,
+                    Effect::CancelRequest {
+                        request: r,
+                        lane: RequestLane::StepOperation
+                    } if *r == request
+                )));
+            }
+            let effects = state.apply(PaletteAction::CompleteOperation {
+                request,
+                outcome: OperationOutcome::Failed("no".into()),
+            });
+            assert!(effects.is_empty());
+            assert_eq!(state.error.as_deref(), (!leave).then_some("no"));
+        }
+    }
+
+    #[test]
+    fn command_completion_survives_typing_moving_and_closing() {
+        let commands = [Command {
+            has_action: true,
+            ..command("test:slow")
+        }];
+        let items = [item("test:slow", "Slow"), item("test:other", "Other")];
+        let view = mk_view(&items, &[], &commands);
+        let used = |effects: &[Effect]| {
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::RecordUse { .. }))
+                && effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::RecordLastCommand { .. }))
+        };
+        let hides = |effects: &[Effect]| {
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::HidePalette))
+        };
+
+        for action in [
+            PaletteAction::SetQuery {
+                query: "next".into(),
+            },
+            PaletteAction::SetSelection { index: 1 },
+        ] {
+            let mut state = initial_state();
+            let outcome = state.handle_key(KeyEvent::new(Key::Enter), &view);
+            let request = operation_request(&outcome.effects);
+            let effects = state.apply(action);
+            assert!(!effects.iter().any(
+                |effect| matches!(effect, Effect::CancelRequest { request: r, .. } if *r == request)
+            ));
+            let effects = state.apply(PaletteAction::CompleteOperation {
+                request,
+                outcome: OperationOutcome::Succeeded,
+            });
+            assert!(used(&effects));
+            assert!(hides(&effects));
+        }
+
+        // Closing the palette keeps the usage but leaves the next session alone.
+        for (outcome, recorded) in [
+            (OperationOutcome::Succeeded, true),
+            (OperationOutcome::Failed("late".into()), false),
+        ] {
+            let mut state = initial_state();
+            let enter = state.handle_key(KeyEvent::new(Key::Enter), &view);
+            let request = operation_request(&enter.effects);
+            state.apply(PaletteAction::Dismiss);
+            state.apply(PaletteAction::SetQuery {
+                query: "again".into(),
+            });
+            let effects = state.apply(PaletteAction::CompleteOperation { request, outcome });
+            assert_eq!(used(&effects), recorded);
+            assert!(!hides(&effects));
+            assert_eq!(state.query, "again");
+            assert_eq!(state.error, None);
+        }
     }
 
     #[test]

@@ -65,6 +65,7 @@ pub fn action_panel(
 
     let mut panel = div()
         .id("palette-action-panel")
+        .occlude()
         .role(Role::Menu)
         .aria_label(title.unwrap_or("Actions").to_owned())
         .absolute()

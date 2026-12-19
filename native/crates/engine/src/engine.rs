@@ -914,17 +914,10 @@ impl EngineShared {
     ) -> Option<LivePreview> {
         if let Some(step) = state.current_step() {
             if step.capabilities.has_live_preview {
-                let provider_step = {
-                    let instance = state.current_step_instance()?;
-                    self.steps
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&instance)
-                        .cloned()
-                };
-                if let Some(provider_step) = provider_step {
-                    return provider_step.live_preview(&state.query, rates);
-                }
+                let instance = state.current_step_instance()?;
+                return self
+                    .provider_step_for(&step.id, instance)?
+                    .live_preview(&state.query, rates);
             }
             None
         } else {

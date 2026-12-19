@@ -229,7 +229,9 @@ pub fn load_root_catalog(
     external: &[ProviderBucket],
 ) -> Result<Vec<ProviderCommand>, String> {
     validate_provider_order(external)?;
-    let features = host.read_features()?;
+    // Damaged preferences must not take the commands away as well. Writes still
+    // fail with the reason and leave the damaged file alone.
+    let features = host.read_features().unwrap_or_default();
     let mut buckets: Vec<ProviderBucket> = Vec::new();
     for provider in ordered_providers() {
         let result: Result<Vec<ProviderCommand>, String> = match provider.id {
@@ -576,7 +578,10 @@ mod tests {
             "quicklinks failed",
         );
         host.fail(&crate::host::HostRequest::ListBookmarks, "bookmarks failed");
-        host.features.web_search = false;
+        host.fail(
+            &crate::host::HostRequest::ReadFeatures,
+            "damaged preferences",
+        );
         let commands = load_root_catalog(&[], &mut host, &[]).unwrap();
         let ids: Vec<&str> = commands.iter().map(|command| command.id.as_str()).collect();
         // Apps, monitor-input, quicklinks and bookmarks are omitted; the other

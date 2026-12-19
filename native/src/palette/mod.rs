@@ -90,6 +90,7 @@ pub struct Palette {
     desired_height: i32,
     resize_generation: u64,
     resize_task: Option<Task<()>>,
+    startup_notice: Option<String>,
     toasts: Vec<ToastMessage>,
     next_toast_id: u64,
     hud: Option<HudState>,

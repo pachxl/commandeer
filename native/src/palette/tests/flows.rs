@@ -3,7 +3,7 @@
 use commandeer_core::palette::{
     CacheKey, CommandSource, ConfirmOptions, ItemPayload, PaletteAction,
 };
-use gpui::{InputPreference, Keystroke, KeystrokeEvent, TestAppContext};
+use gpui::{InputPreference, Keystroke, KeystrokeEvent, Modifiers, TestAppContext, point, px};
 
 use super::support::*;
 use crate::palette::PaletteIntent;
@@ -436,4 +436,109 @@ fn external_toggle_settles_pending_confirmation(cx: &mut TestAppContext) {
         !palette.visible && palette.vm.confirm.is_none()
     });
     assert!(world.view(cx, |palette| palette.state.confirmation.pending.is_none()));
+}
+
+/// A point in the result row at `index` of a root list.
+fn row_point(index: usize) -> gpui::Point<gpui::Pixels> {
+    use crate::views::layout::{RESULT_ROW_HEIGHT, SEARCH_HEIGHT};
+    point(
+        px(100.),
+        px(SEARCH_HEIGHT + RESULT_ROW_HEIGHT * (index as f32 + 0.75)),
+    )
+}
+
+// Real mouse events go through GPUI's dispatch, where the window is already in
+// use; calling the handlers directly would hide a listener that cannot run.
+#[gpui::test]
+fn real_mouse_events_hover_and_run_rows(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(
+        cx,
+        vec![
+            script("Alpha", "C:/synthetic/alpha.ps1"),
+            script("Beta", "C:/synthetic/beta.ps1"),
+        ],
+    );
+    world.show(cx);
+    world.wait_until(cx, |palette| palette.vm.rows.len() >= 2);
+    world.draw(cx);
+    cx.simulate_mouse_move(row_point(1), None, Modifiers::default());
+    assert_eq!(world.view(cx, |palette| palette.state.selected_index), 1);
+    let label = world.view(cx, |palette| palette.vm.rows[1].item.label.clone());
+    world.draw(cx);
+    cx.simulate_click(row_point(1), Modifiers::default());
+    world.wait_until(cx, |_| !world.scripts.runs.lock().unwrap().is_empty());
+    let expected = format!("C:/synthetic/{}.ps1", label.to_lowercase());
+    assert_eq!(
+        world.scripts.runs.lock().unwrap().as_slice(),
+        [expected.as_str()]
+    );
+}
+
+#[gpui::test]
+fn overlays_keep_the_mouse_from_the_rows_behind(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(
+        cx,
+        vec![
+            script("Alpha", "C:/synthetic/alpha.ps1"),
+            script("Beta", "C:/synthetic/beta.ps1"),
+        ],
+    );
+    world.show(cx);
+    world.wait_until(cx, |palette| palette.vm.rows.len() >= 2);
+    apply(
+        &world,
+        cx,
+        PaletteAction::RequestConfirm {
+            options: ConfirmOptions {
+                key: Some("danger".into()),
+                message: "Delete?".into(),
+                detail: None,
+                confirm_label: None,
+                cancel_label: None,
+                danger: true,
+            },
+        },
+    );
+    world.draw(cx);
+    let backdrop = point(px(6.), row_point(1).y);
+    cx.simulate_mouse_move(backdrop, None, Modifiers::default());
+    cx.simulate_click(backdrop, Modifiers::default());
+    assert!(world.view(cx, |palette| palette.state.confirmation.pending.is_some()));
+    assert_eq!(world.view(cx, |palette| palette.state.selected_index), 0);
+    cx.simulate_keystrokes("escape");
+    world.draw(cx);
+
+    cx.simulate_keystrokes("ctrl-k");
+    world.draw(cx);
+    assert!(world.view(cx, |palette| palette.state.action_panel.open));
+    let panel = cx.update(|window, _| window.viewport_size().width) - px(3.);
+    cx.simulate_click(point(panel, row_point(1).y), Modifiers::default());
+    // A row click would close the panel and start the row's script.
+    assert!(world.view(cx, |palette| palette.state.action_panel.open));
+    assert!(world.view(cx, |palette| palette.state.pending_operation.is_none()));
+}
+
+#[gpui::test]
+fn calculator_step_previews_what_is_typed(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    world.wait_until(cx, |palette| {
+        palette
+            .engine
+            .catalog()
+            .find("builtin:calculator")
+            .is_some()
+    });
+    cx.simulate_input("calculator");
+    world.draw(cx);
+    cx.simulate_keystrokes("enter");
+    world.wait_until(cx, |palette| palette.vm.is_input_step);
+    world.draw(cx);
+    cx.simulate_input("2+2");
+    world.draw(cx);
+    let preview = world.view(cx, |palette| palette.vm.live_preview.clone());
+    assert!(preview.is_some_and(|preview| preview.copy == "4"));
 }

@@ -15,7 +15,7 @@ use crate::{
     theme,
     tray::Tray,
     usage_panels::UsagePanels,
-    views::DetailContent,
+    views::{DetailContent, ToastKind},
     window_frame,
 };
 
@@ -86,6 +86,7 @@ impl Palette {
             desired_height: 0,
             resize_generation: 0,
             resize_task: None,
+            startup_notice: init.startup_notice,
             toasts: Vec::new(),
             next_toast_id: 0,
             hud: None,
@@ -181,6 +182,9 @@ impl Palette {
         self.visible = true;
         self.restore_on_hide = false;
         self.reset_feedback(cx);
+        if let Some(notice) = self.startup_notice.take() {
+            self.push_toast_raw(notice, ToastKind::Error, cx);
+        }
         self.click_away = ClickAwayBoundary::new(ResidentSurface::Palette, self.auto_hide);
         let _ = self.click_away.shown_focused();
         let vm = self.engine.apply_action(

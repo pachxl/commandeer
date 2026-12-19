@@ -32,12 +32,14 @@ its engine, the screenshot overlay and the visual parity harness.
 
 ## In progress
 
-- The independent review of the palette, the engine, and the preflight files
-  `extractor.rs`, `profile.rs` and `webview2.rs`.
+- The task "Finish GPUI parity audit and release check" (DeepSeek, its own
+  worktree): row-by-row command parity, remaining pointer handling, ledger and
+  docs, and a compiled release package. Merge its branch with
+  `git merge --no-ff`.
 
 ## Next
 
-1. Fix what the palette review finds.
+1. Review and merge the branch above.
 2. First keystrokes: with no delay after the hotkey, 22 of 25 synthetic runs
    kept every key against 25 of 25 in the Tauri app. Fix this or show that the
    final palette no longer has it.
@@ -69,7 +71,7 @@ cargo test --workspace
 powershell -File packaging/validate.ps1
 ```
 
-The last full run, after the second review's fixes, had 692 passing tests. The C: drive has only
+The last full run, after the palette review's fixes, had 696 passing tests. The C: drive has only
 about 8 GB free, so avoid release builds and extra target directories.
 
 ## Keeping this document current

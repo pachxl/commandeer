@@ -195,6 +195,8 @@ pub fn confirm_overlay(
 
     div()
         .id("confirm-overlay")
+        // The rows behind the dialog must not see its clicks or hovers.
+        .occlude()
         .role(Role::Dialog)
         .aria_label(options.message.clone())
         .absolute()

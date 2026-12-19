@@ -177,6 +177,12 @@ pub fn start(
         let runtime = Arc::new(RuntimeShared::new(scale));
         let auto_hide = AutoHidePolicy::from_process_env();
 
+        let startup_notice = matches!(
+            profile.preference_status,
+            PreferenceStartupStatus::Failed(_)
+        )
+        .then(|| "Saved settings could not be read, so defaults are in use".to_owned());
+
         let init = PaletteInit {
             usage_session,
             engine,
@@ -192,6 +198,7 @@ pub fn start(
             autostart_enabled: autostart_enabled.clone(),
             runtime: Arc::clone(&runtime),
             overlay_handle,
+            startup_notice,
             enable_icons: true,
             os_shell: true,
             auto_hide,

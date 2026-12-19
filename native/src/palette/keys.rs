@@ -154,7 +154,10 @@ impl Palette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.visible || self.input.read(cx).composing() {
+        if !self.visible
+            || self.input.read(cx).composing()
+            || self.state.confirmation.pending.is_some()
+        {
             return;
         }
         if self.action_panel_open() {
@@ -193,6 +196,7 @@ impl Palette {
         if !self.visible
             || self.input.read(cx).composing()
             || self.action_panel_open()
+            || self.state.confirmation.pending.is_some()
             || self.state.selected_index == index
         {
             return;
