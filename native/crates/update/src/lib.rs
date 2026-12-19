@@ -26,6 +26,8 @@
 
 pub mod flow;
 pub mod handoff;
+#[cfg(feature = "http")]
+pub mod http;
 pub mod manifest;
 pub mod policy;
 pub mod stage;
@@ -39,6 +41,8 @@ pub use handoff::{
     HandoffError, InstallerHandoff, InstallerLauncher, MAX_WINDOWS_COMMAND_LINE, NsisInstallMode,
     build_nsis_handoff, escape_nsis_arg,
 };
+#[cfg(feature = "http")]
+pub use http::HttpUpdateSource;
 pub use manifest::{
     ManifestError, PlatformAsset, ReleaseManifest, TARGET_WINDOWS, TARGET_WINDOWS_NSIS,
     UPDATE_ENDPOINT, UpdateCandidate, WINDOWS_TARGETS,

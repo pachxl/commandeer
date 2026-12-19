@@ -3,8 +3,10 @@
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
-    Foundation::{HWND, POINT, RECT},
-    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+    Foundation::{COLORREF, HWND, POINT, RECT},
+    Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    },
     System::Threading::{AttachThreadInput, GetCurrentThreadId},
     UI::{
         HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
@@ -13,14 +15,38 @@ use windows::Win32::{
             KEYEVENTF_KEYUP, SendInput, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT, VK_V,
         },
         WindowsAndMessaging::{
-            GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-            HWND_TOPMOST, IsWindow, IsWindowVisible, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
+            GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+            GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, IsWindowVisible, LWA_ALPHA, SW_HIDE,
+            SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+            SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, ShowWindow, WS_EX_LAYERED,
         },
     },
 };
 
 pub const WIDTH: i32 = 669;
+
+/// Smallest supported palette scale multiplier.
+pub const MIN_PALETTE_SCALE: f64 = 0.5;
+/// Largest supported palette scale multiplier.
+pub const MAX_PALETTE_SCALE: f64 = 1.5;
+
+/// Clamp a palette scale multiplier to 0.5x–1.5x. Non-finite values fall back
+/// to the default 1.0x.
+pub fn clamp_palette_scale(scale: f64) -> f64 {
+    if scale.is_finite() {
+        scale.clamp(MIN_PALETTE_SCALE, MAX_PALETTE_SCALE)
+    } else {
+        1.0
+    }
+}
+
+/// Logical palette width at `scale`: `WIDTH * scale`, rounded to the nearest
+/// logical pixel and clamped to 0.5x–1.5x.
+pub fn width_for_scale(scale: f64) -> i32 {
+    ((WIDTH as f64) * clamp_palette_scale(scale))
+        .round()
+        .max(1.0) as i32
+}
 
 #[derive(Clone, Copy)]
 pub struct Foreground {
@@ -115,8 +141,13 @@ fn key(key: VIRTUAL_KEY, up: bool) -> INPUT {
 }
 
 pub fn show(window: isize, height: i32) -> anyhow::Result<Option<Foreground>> {
+    show_scaled(window, height, 1.0)
+}
+
+/// Show the palette using a palette-scale-aware width (0.5x–1.5x).
+pub fn show_scaled(window: isize, height: i32, scale: f64) -> anyhow::Result<Option<Foreground>> {
     let previous = Foreground::capture();
-    place(window, height, true)?;
+    place(window, width_for_scale(scale), height, true)?;
     let window = HWND(window as *mut _);
     unsafe {
         if GetForegroundWindow() != window {
@@ -133,10 +164,15 @@ pub fn show(window: isize, height: i32) -> anyhow::Result<Option<Foreground>> {
 }
 
 pub fn prepare(window: isize, height: i32) -> anyhow::Result<()> {
-    place(window, height, false)
+    prepare_scaled(window, height, 1.0)
 }
 
-fn place(window: isize, height: i32, reveal: bool) -> anyhow::Result<()> {
+/// Position and size the hidden palette using a palette-scale-aware width.
+pub fn prepare_scaled(window: isize, height: i32, scale: f64) -> anyhow::Result<()> {
+    place(window, width_for_scale(scale), height, false)
+}
+
+fn place(window: isize, logical_width: i32, height: i32, reveal: bool) -> anyhow::Result<()> {
     let window = HWND(window as *mut _);
     unsafe {
         let mut pointer = POINT::default();
@@ -152,7 +188,7 @@ fn place(window: isize, height: i32, reveal: bool) -> anyhow::Result<()> {
         );
         let (mut dpi_x, mut dpi_y) = (96, 96);
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)?;
-        let width = (WIDTH * dpi_x as i32 + 48) / 96;
+        let width = (logical_width * dpi_x as i32 + 48) / 96;
         let height = (height * dpi_y as i32 + 48) / 96;
         let area = info.rcWork;
         let x = area.left + (area.right - area.left - width) / 2;
@@ -219,23 +255,89 @@ pub fn is_foreground(window: isize) -> bool {
 }
 
 pub fn resize_height(window: &Window, logical_height: i32) -> anyhow::Result<()> {
+    resize_height_scaled(window, logical_height, 1.0)
+}
+
+/// Resize the palette height while keeping the palette-scale-aware width. A
+/// width change recenters horizontally on the monitor the palette sits on
+/// without moving its top edge; a height-only change keeps the origin.
+pub fn resize_height_scaled(
+    window: &Window,
+    logical_height: i32,
+    scale: f64,
+) -> anyhow::Result<()> {
     let handle = hwnd(window)?;
     unsafe {
         let mut rect = RECT::default();
         GetWindowRect(handle, &mut rect)?;
         let dpi = GetDpiForWindow(handle).max(96) as i32;
         let height = (logical_height * dpi + 48) / 96;
-        if (rect.bottom - rect.top - height).abs() >= 2 {
-            SetWindowPos(
-                handle,
-                None,
-                0,
-                0,
-                rect.right - rect.left,
-                height,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
-            )?;
+        let width = (width_for_scale(scale) * dpi + 48) / 96;
+        let width_changed = rect.right - rect.left != width;
+        let height_changed = (rect.bottom - rect.top - height).abs() >= 2;
+        if !width_changed && !height_changed {
+            return Ok(());
         }
+        let mut left = rect.left;
+        if width_changed {
+            let monitor = MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let area = info.rcWork;
+                left = area.left + (area.right - area.left - width) / 2;
+            }
+        }
+        SetWindowPos(
+            handle,
+            None,
+            left,
+            rect.top,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )?;
+    }
+    Ok(())
+}
+
+/// Set whole-window opacity (0.0 = fully opaque, 1.0 = fully transparent).
+///
+/// Matches `commands/window.rs` from the Tauri reference: ensure
+/// `WS_EX_LAYERED` and apply the clamped constant alpha with
+/// `SetLayeredWindowAttributes(LWA_ALPHA)`.
+///
+/// Verified against the pinned GPUI Windows backend (rev `531fd5df`): its
+/// D3D11 renderer presents a premultiplied composition swap chain through a
+/// DirectComposition visual on a `WS_EX_NOREDIRECTIONBITMAP` popup. Windows
+/// still applies the layered window's constant alpha to that final composed
+/// window (a D3D11 composition-swapchain probe measured exact alpha blending),
+/// so the reference mechanism is visually equivalent and no fallback is
+/// needed.
+#[allow(dead_code, reason = "wired by the palette rewrite")]
+pub fn set_transparency(window: isize, transparency: f64) -> anyhow::Result<()> {
+    let handle = HWND(window as *mut _);
+    anyhow::ensure!(
+        unsafe { IsWindow(Some(handle)).as_bool() },
+        "Palette window is unavailable"
+    );
+    let transparency = if transparency.is_finite() {
+        transparency.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    // Alpha 0-255, where 0 is transparent and 255 is opaque.
+    let alpha = ((1.0 - transparency) * 255.0) as u8;
+    unsafe {
+        let style = GetWindowLongW(handle, GWL_EXSTYLE);
+        let layered = WS_EX_LAYERED.0 as i32;
+        if style & layered == 0 {
+            let _ = SetWindowLongW(handle, GWL_EXSTYLE, style | layered);
+        }
+        SetLayeredWindowAttributes(handle, COLORREF(0), alpha, LWA_ALPHA)
+            .map_err(|error| anyhow::anyhow!("Failed to set window transparency: {error}"))?;
     }
     Ok(())
 }
@@ -267,5 +369,25 @@ fn set_foreground(window: HWND) {
             let _ = SetForegroundWindow(window);
             let _ = AttachThreadInput(current_thread, foreground_thread, false);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_width_tracks_scale_and_clamps_to_reference_bounds() {
+        assert_eq!(width_for_scale(1.0), WIDTH);
+        assert_eq!(width_for_scale(0.5), 335);
+        assert_eq!(width_for_scale(1.5), 1004);
+        assert_eq!(width_for_scale(0.1), 335);
+        assert_eq!(width_for_scale(99.0), 1004);
+        assert_eq!(width_for_scale(f64::NAN), WIDTH);
+        assert_eq!(width_for_scale(f64::INFINITY), WIDTH);
+        assert_eq!(clamp_palette_scale(0.5), 0.5);
+        assert_eq!(clamp_palette_scale(1.5), 1.5);
+        assert_eq!(clamp_palette_scale(-3.0), 0.5);
+        assert_eq!(clamp_palette_scale(f64::NEG_INFINITY), 1.0);
     }
 }

@@ -25,16 +25,21 @@ workspace keeps its integration list unchanged.
   arguments, raw extra installer args, and injected `InstallerLauncher`.
 - **Flow** (`flow.rs`): one pass combining the above with injected
   `UpdateSource` network access and `InstallerLauncher` execution.
+- **HTTP** (`http.rs`, `http` feature): production blocking `reqwest`/rustls
+  `HttpUpdateSource` enforcing HTTPS for manifests, installers and redirects,
+  bounded response sizes and request timeouts. Its transport tests use local
+  `TcpListener` fixtures only; production construction never permits HTTP.
 
-No production network, registry, process or installer call exists in this
-crate. Tests use only synthetic manifests and the public `minisign-verify`
-fixture key/signature; the production private key is never read or used.
+The default build performs no network, registry, process or installer calls.
+Tests use only synthetic manifests, local socket fixtures and the public
+`minisign-verify` fixture key/signature; the production private key is never
+read or used.
 
 ## Integration notes and remaining gaps
 
-- A production `UpdateSource` (HTTPS-only, timeouts/bounds) and Windows
-  `InstallerLauncher` (`ShellExecuteW` result > 32 checked, no unconditional
-  exit, restart/exit coordination) are subsequent composition-root work.
+- The Windows `InstallerLauncher` (`ShellExecuteW` result > 32 checked, no
+  unconditional exit, restart/exit coordination) and the installed-release-only
+  update loop live in the composition root.
 - The release-only build gate (`not(debug_assertions)`) and `request_restart`
   remain host responsibilities; the schedule state machine models the loop.
 - The payload is signature-verified but not inspected as a PE/`.exe`; the
