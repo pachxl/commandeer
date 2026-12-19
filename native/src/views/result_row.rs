@@ -5,11 +5,13 @@ use std::{rc::Rc, sync::Arc};
 use commandeer_core::palette::PaletteItem;
 use gpui::{
     AnyElement, BoxShadow, CursorStyle, FontWeight, RenderImage, Rgba, Role, SharedString, div,
-    img, prelude::*, px, rgba,
+    img, prelude::*, rgba,
 };
 
+use crate::theme::font_family_mono;
+use crate::views::layout::scaled_px as px;
 use crate::{
-    theme::{FONT_FAMILY, FONT_FAMILY_MONO, PaletteTheme, parse_color},
+    theme::{FONT_FAMILY, PaletteTheme, parse_color},
     views::{
         highlighted_label::highlighted_label,
         icons::{has_icon, icon},
@@ -111,7 +113,7 @@ pub fn result_row(
                 .min_w(px(0.))
                 .flex_shrink_0()
                 .truncate()
-                .font_family(FONT_FAMILY_MONO)
+                .font_family(font_family_mono())
                 .text_size(px(SUBLABEL_FONT_SIZE))
                 .line_height(px(mono_normal_line(SUBLABEL_FONT_SIZE)))
                 .text_color(sub_fg)
@@ -137,6 +139,9 @@ pub fn result_row(
         .rounded(px(ROW_RADIUS))
         .cursor(CursorStyle::PointingHand)
         .bg(background)
+        .when(!selected, |row| {
+            row.hover(|style| style.bg(theme.row_hover_bg))
+        })
         .text_color(fg);
 
     if let Some(icon_well) = icon_well {
@@ -174,7 +179,7 @@ pub fn result_row(
                 .py(px(1.))
                 .rounded(px(ACCESSORY_RADIUS))
                 .bg(theme.accessory_bg)
-                .font_family(FONT_FAMILY_MONO)
+                .font_family(font_family_mono())
                 .text_size(px(ACCESSORY_FONT_SIZE))
                 .line_height(px(mono_normal_line(ACCESSORY_FONT_SIZE)))
                 .text_color(color)

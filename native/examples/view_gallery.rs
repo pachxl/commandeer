@@ -745,9 +745,11 @@ impl Gallery {
                         copy: "42".into(),
                     }),
                 ))
-                .child(views::error_panel(
+                .child(views::state_panel(
                     &theme,
-                    "Permission denied while reading the file.",
+                    views::StateKind::Error,
+                    "Something went wrong",
+                    Some("Permission denied while reading the file."),
                 ))
                 .child(views::breadcrumb(
                     &theme,
@@ -757,11 +759,17 @@ impl Gallery {
                         "Choose Theme".to_owned(),
                     ],
                 ))
-                .child(views::loading_panel(&theme, "Loading commands…"))
-                .child(views::empty_panel(
+                .child(views::state_panel(
                     &theme,
-                    "No commands matching “zzz”",
-                    "Try fewer words, or use @find for files.",
+                    views::StateKind::Loading,
+                    "Loading commands?",
+                    Some("This may take a moment on the first load."),
+                ))
+                .child(views::state_panel(
+                    &theme,
+                    views::StateKind::Empty,
+                    "No commands matching ?zzz?",
+                    Some("Try fewer words, or use @find for files."),
                 ))
                 .child(self.footer())
                 .into_any_element(),
@@ -806,7 +814,7 @@ impl Gallery {
                             .child(views::icon(name, 22., theme.foreground))
                             .child(
                                 div()
-                                    .font_family(theme::FONT_FAMILY_MONO)
+                                    .font_family(theme::font_family_mono())
                                     .text_size(px(9.))
                                     .line_height(px(11.))
                                     .text_color(theme.muted)

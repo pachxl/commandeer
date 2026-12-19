@@ -3,10 +3,12 @@
 
 use gpui::{
     AnyElement, FontStyle, FontWeight, HighlightStyle, Rgba, SharedString, StyledText, div,
-    prelude::*, px, rgba,
+    prelude::*, rgba,
 };
 
-use crate::theme::{FONT_FAMILY, FONT_FAMILY_MONO, PaletteTheme};
+use crate::theme::font_family_mono;
+use crate::theme::{FONT_FAMILY, PaletteTheme};
+use crate::views::layout::scaled_px as px;
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct InlineSpan {
@@ -40,29 +42,6 @@ pub enum MarkdownBlock {
         items: Vec<Vec<InlineSpan>>,
     },
     Rule,
-}
-
-impl MarkdownBlock {
-    pub fn plain_text(&self) -> String {
-        let spans_text = |spans: &[InlineSpan]| {
-            spans
-                .iter()
-                .map(|span| span.text.as_str())
-                .collect::<String>()
-        };
-        match self {
-            Self::Heading { spans, .. } | Self::Paragraph(spans) | Self::Quote(spans) => {
-                spans_text(spans)
-            }
-            Self::CodeBlock(code) => code.clone(),
-            Self::List { items, .. } => items
-                .iter()
-                .map(|item| spans_text(item))
-                .collect::<Vec<_>>()
-                .join(" "),
-            Self::Rule => String::new(),
-        }
-    }
 }
 
 fn safe_href(url: &str) -> bool {
@@ -540,7 +519,7 @@ fn inline_styled_text(spans: &[InlineSpan], theme: &PaletteTheme) -> StyledText 
             continue;
         }
         if span.code {
-            font_overrides.push((start..end, SharedString::from(FONT_FAMILY_MONO)));
+            font_overrides.push((start..end, SharedString::from(font_family_mono())));
         }
         let style = HighlightStyle {
             color: if span.link.is_some() {
@@ -603,7 +582,7 @@ pub fn markdown_body(source: &str, theme: &PaletteTheme) -> AnyElement {
         .flex()
         .flex_col()
         .w_full()
-        .font_family(FONT_FAMILY_MONO)
+        .font_family(font_family_mono())
         .text_size(px(12.))
         .line_height(px(18.))
         .text_color(theme.foreground);
@@ -632,7 +611,7 @@ pub fn markdown_body(source: &str, theme: &PaletteTheme) -> AnyElement {
                 container = container.child(div().mt(px(4.)).mb(px(4.)).child(inline_block(
                     &spans,
                     theme,
-                    FONT_FAMILY_MONO,
+                    font_family_mono(),
                     12.,
                     18.,
                     theme.foreground,
@@ -650,7 +629,7 @@ pub fn markdown_body(source: &str, theme: &PaletteTheme) -> AnyElement {
                         .child(inline_block(
                             &spans,
                             theme,
-                            FONT_FAMILY_MONO,
+                            font_family_mono(),
                             12.,
                             18.,
                             theme.muted,
@@ -668,7 +647,7 @@ pub fn markdown_body(source: &str, theme: &PaletteTheme) -> AnyElement {
                         .border_1()
                         .border_color(theme.divider)
                         .overflow_hidden()
-                        .font_family(FONT_FAMILY_MONO)
+                        .font_family(font_family_mono())
                         .text_size(px(11.))
                         .line_height(px(12.88))
                         .text_color(theme.foreground)
@@ -693,7 +672,7 @@ pub fn markdown_body(source: &str, theme: &PaletteTheme) -> AnyElement {
                                 div()
                                     .absolute()
                                     .left(px(4.))
-                                    .font_family(FONT_FAMILY_MONO)
+                                    .font_family(font_family_mono())
                                     .text_size(px(12.))
                                     .line_height(px(18.))
                                     .text_color(theme.foreground)
@@ -702,7 +681,7 @@ pub fn markdown_body(source: &str, theme: &PaletteTheme) -> AnyElement {
                             .child(inline_block(
                                 &item,
                                 theme,
-                                FONT_FAMILY_MONO,
+                                font_family_mono(),
                                 12.,
                                 18.,
                                 theme.foreground,

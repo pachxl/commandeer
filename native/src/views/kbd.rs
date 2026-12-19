@@ -1,8 +1,9 @@
 //! Reference keyboard hint (`kbd`) styling shared by footer and action panel.
 
-use gpui::{AnyElement, Rgba, div, prelude::*, px};
+use gpui::{AnyElement, Rgba, div, prelude::*};
 
-use crate::theme::{FONT_FAMILY_MONO, PaletteTheme};
+use crate::theme::{PaletteTheme, font_family_mono};
+use crate::views::layout::{mono_normal_line, scaled_px as px};
 
 pub fn kbd(theme: &PaletteTheme, label: impl Into<String>) -> AnyElement {
     kbd_styled(theme, label.into(), theme.kbd_bg, theme.kbd_fg)
@@ -18,9 +19,9 @@ pub fn kbd_styled(
         .flex()
         .items_center()
         .flex_shrink_0()
-        .font_family(FONT_FAMILY_MONO)
+        .font_family(font_family_mono())
         .text_size(px(10.))
-        .line_height(px(10. * 1.1708984))
+        .line_height(px(mono_normal_line(10.)))
         .px(px(5.))
         .py(px(1.))
         .rounded(px(3.))

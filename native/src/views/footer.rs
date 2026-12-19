@@ -2,10 +2,12 @@
 
 use std::rc::Rc;
 
-use gpui::{AnyElement, CursorStyle, Role, div, prelude::*, px};
+use gpui::{AnyElement, CursorStyle, Role, div, prelude::*};
 
+use crate::theme::font_family_mono;
+use crate::views::layout::scaled_px as px;
 use crate::{
-    theme::{FONT_FAMILY, FONT_FAMILY_MONO, PaletteTheme},
+    theme::{FONT_FAMILY, PaletteTheme},
     views::{
         icons::{has_icon, icon},
         kbd::kbd,
@@ -65,7 +67,7 @@ fn footer_button(
         .py(px(2.))
         .rounded(px(4.))
         .cursor(CursorStyle::PointingHand)
-        .font_family(FONT_FAMILY_MONO)
+        .font_family(font_family_mono())
         .text_size(px(11.))
         .line_height(px(mono_normal_line(11.)))
         .text_color(color)
@@ -126,7 +128,7 @@ pub fn footer(theme: &PaletteTheme, props: &FooterProps) -> AnyElement {
                     div()
                         .min_w(px(0.))
                         .truncate()
-                        .font_family(FONT_FAMILY_MONO)
+                        .font_family(font_family_mono())
                         .text_size(px(11.))
                         .line_height(px(mono_normal_line(11.)))
                         .text_color(theme.footer_primary_fg)
@@ -155,7 +157,7 @@ pub fn footer(theme: &PaletteTheme, props: &FooterProps) -> AnyElement {
                     div()
                         .min_w(px(0.))
                         .truncate()
-                        .font_family(FONT_FAMILY_MONO)
+                        .font_family(font_family_mono())
                         .text_size(px(11.))
                         .line_height(px(mono_normal_line(11.)))
                         .text_color(theme.muted)
@@ -176,7 +178,7 @@ pub fn footer(theme: &PaletteTheme, props: &FooterProps) -> AnyElement {
     if props.actions_hint {
         right = right.child(
             div()
-                .font_family(FONT_FAMILY_MONO)
+                .font_family(font_family_mono())
                 .text_size(px(11.))
                 .line_height(px(mono_normal_line(11.)))
                 .text_color(theme.muted)
@@ -262,7 +264,7 @@ pub fn footer(theme: &PaletteTheme, props: &FooterProps) -> AnyElement {
         .border_t_1()
         .border_color(theme.divider)
         .bg(theme.footer_bg)
-        .font_family(FONT_FAMILY_MONO)
+        .font_family(font_family_mono())
         .text_size(px(11.))
         .line_height(px(mono_normal_line(11.)))
         .text_color(theme.muted)

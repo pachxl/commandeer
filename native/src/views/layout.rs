@@ -1,14 +1,13 @@
 //! Layout constants and the pure height model matching the Default reference
 //! CSS (`usePaletteWindowSize` measures the same stack and takes its ceil).
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use commandeer_core::palette::{FormField, FormFieldType};
+use gpui::{Pixels, px as raw_px};
 
 /// Base unscaled palette width (`DEFAULT_PALETTE_WIDTH`).
 pub const BASE_WIDTH: f32 = 669.0;
-/// Reference `--icon-size`.
-pub const ICON_SIZE: f32 = 18.0;
-/// Reference `--row-svg-size`.
-pub const ROW_SVG_SIZE: f32 = 16.0;
 /// Reference `--label-font-size`.
 pub const LABEL_FONT_SIZE: f32 = 13.0;
 /// Reference `--sublabel-font-size`.
@@ -21,8 +20,6 @@ pub const ACCESSORY_RADIUS: f32 = 3.0;
 pub const SEARCH_ICON_SIZE: f32 = 16.0;
 /// Reference `--grid-icon-size`.
 pub const GRID_ICON_SIZE: f32 = 28.0;
-/// Reference `--action-icon-size`.
-pub const ACTION_ICON_SIZE: f32 = 14.0;
 /// Reference `--detail-width` (`40%`).
 pub const DETAIL_WIDTH_FRACTION: f32 = 0.4;
 
@@ -75,18 +72,10 @@ pub const ACTION_PANEL_WIDTH: f32 = 240.0;
 pub const ACTION_PANEL_PADDING_Y: f32 = 8.0;
 /// `--action-panel-padding` X.
 pub const ACTION_PANEL_PADDING_X: f32 = 6.0;
-/// `--action-row-padding: 5px 8px`.
-pub const ACTION_ROW_PADDING_Y: f32 = 5.0;
 /// `--action-row-padding` X.
 pub const ACTION_ROW_PADDING_X: f32 = 8.0;
 /// `--action-row-radius`.
 pub const ACTION_ROW_RADIUS: f32 = 5.0;
-/// Action panel header `2px 8px 8px`.
-pub const ACTION_HEADER_PADDING_TOP: f32 = 2.0;
-/// Action panel header bottom padding.
-pub const ACTION_HEADER_PADDING_BOTTOM: f32 = 8.0;
-/// Action panel header height (10px mono line-height 11.711 + 2 + 8).
-pub const ACTION_HEADER_HEIGHT: f32 = 21.711;
 /// Action panel row height (12px UI line-height 15.961 + 10).
 pub const ACTION_ROW_HEIGHT: f32 = 25.961;
 
@@ -122,15 +111,48 @@ pub const FORM_SUBMIT_MARGIN_TOP: f32 = 4.0;
 
 /// Normal line-height ratio for the Default UI font (Segoe UI metrics).
 pub const UI_NORMAL_LINE_RATIO: f32 = 1.330_078_1;
-/// Normal line-height ratio for the Default mono font (Consolas metrics).
-pub const MONO_NORMAL_LINE_RATIO: f32 = 1.170_898_4;
+/// Normal line-height ratio for Consolas, the final monospace fallback.
+pub const CONSOLAS_MONO_LINE_RATIO: f32 = 1.170_898_4;
+
+static MONO_NORMAL_LINE_RATIO_BITS: AtomicU32 = AtomicU32::new(CONSOLAS_MONO_LINE_RATIO.to_bits());
+static PALETTE_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+/// Normal line-height ratio for the selected monospace family.
+pub fn mono_normal_line_ratio() -> f32 {
+    f32::from_bits(MONO_NORMAL_LINE_RATIO_BITS.load(Ordering::Relaxed))
+}
+
+pub fn set_mono_line_ratio(ratio: f32) {
+    if ratio.is_finite() && ratio > 0.0 {
+        MONO_NORMAL_LINE_RATIO_BITS.store(ratio.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Palette zoom factor (0.5x-1.5x), applied to every rendered measurement.
+pub fn palette_scale() -> f32 {
+    f32::from_bits(PALETTE_SCALE_BITS.load(Ordering::Relaxed))
+}
+
+pub fn set_palette_scale(scale: f32) {
+    let clamped = if scale.is_finite() {
+        scale.clamp(0.5, 1.5)
+    } else {
+        1.0
+    };
+    PALETTE_SCALE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+/// Scale a logical pixel measurement by the current palette zoom.
+pub fn scaled_px(value: f32) -> Pixels {
+    raw_px(value * palette_scale())
+}
 
 pub const fn ui_normal_line(font_size: f32) -> f32 {
     font_size * UI_NORMAL_LINE_RATIO
 }
 
-pub const fn mono_normal_line(font_size: f32) -> f32 {
-    font_size * MONO_NORMAL_LINE_RATIO
+pub fn mono_normal_line(font_size: f32) -> f32 {
+    font_size * mono_normal_line_ratio()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -257,12 +279,6 @@ pub fn results_grid_height(columns: u32, cell_heights: &[f32]) -> f32 {
     GRID_PADDING_Y * 2.0 + rows.iter().sum::<f32>() + total_gap
 }
 
-/// Action panel natural height (used when it is laid out as an overlay, not
-/// part of the palette content stack).
-pub fn action_panel_height(item_count: usize) -> f32 {
-    ACTION_PANEL_PADDING_Y * 2.0 + ACTION_HEADER_HEIGHT + ACTION_ROW_HEIGHT * item_count as f32
-}
-
 /// Pure height model for one form field (assumes descriptions fit on one line
 /// unless a line count is supplied).
 pub fn form_field_height(field: &FormField, description_lines: usize) -> f32 {
@@ -317,8 +333,9 @@ pub fn content_height(layout: &PaletteLayout) -> f32 {
     height
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn window_height(layout: &PaletteLayout) -> i32 {
-    content_height(layout).ceil() as i32
+    (content_height(layout) * palette_scale()).ceil() as i32
 }
 
 #[cfg(test)]

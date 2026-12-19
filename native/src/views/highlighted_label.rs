@@ -3,9 +3,10 @@
 
 use std::ops::Range;
 
+use crate::views::layout::scaled_px as px;
 use commandeer_core::ranking::{get_highlight_positions, highlight_segments};
 use gpui::{
-    AnyElement, FontWeight, HighlightStyle, Rgba, SharedString, StyledText, div, prelude::*, px,
+    AnyElement, FontWeight, HighlightStyle, Rgba, SharedString, StyledText, div, prelude::*,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]

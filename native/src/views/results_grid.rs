@@ -2,11 +2,13 @@
 
 use commandeer_core::palette::PaletteItem;
 use gpui::{
-    AnyElement, CursorStyle, FontWeight, Role, ScrollHandle, SharedString, div, img, prelude::*, px,
+    AnyElement, CursorStyle, FontWeight, Role, ScrollHandle, SharedString, div, img, prelude::*,
 };
 
+use crate::theme::font_family_mono;
+use crate::views::layout::scaled_px as px;
 use crate::{
-    theme::{FONT_FAMILY, FONT_FAMILY_MONO, PaletteTheme},
+    theme::{FONT_FAMILY, PaletteTheme},
     views::{
         highlighted_label::highlighted_text,
         icons::{has_icon, icon},
@@ -164,7 +166,7 @@ pub fn results_grid(
                     .w_full()
                     .truncate()
                     .text_center()
-                    .font_family(FONT_FAMILY_MONO)
+                    .font_family(font_family_mono())
                     .text_size(px(9.))
                     .line_height(px(11.))
                     .text_color(sub_fg)

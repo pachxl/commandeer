@@ -6,12 +6,14 @@ use std::collections::BTreeMap;
 use commandeer_core::palette::{FormField, FormFieldType, FormValue};
 use gpui::{
     App, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    KeyBinding, MouseButton, Role, Window, actions, div, prelude::*, px,
+    KeyBinding, MouseButton, Role, Window, actions, div, prelude::*,
 };
 
+use crate::theme::font_family_mono;
+use crate::views::layout::scaled_px as px;
 use crate::{
     input::TextInput,
-    theme::{FONT_FAMILY, FONT_FAMILY_MONO, PaletteTheme},
+    theme::{FONT_FAMILY, PaletteTheme},
     views::layout::{
         FORM_CHECKBOX_ROW_HEIGHT, FORM_DROPDOWN_HEIGHT, FORM_FIELD_GAP, FORM_FIELD_RADIUS,
         FORM_GAP, FORM_PADDING_X, FORM_PADDING_Y, FORM_SUBMIT_HEIGHT, FORM_SUBMIT_MARGIN_TOP,
@@ -226,21 +228,8 @@ impl FormView {
         }
     }
 
-    pub fn submit_label(&self) -> &str {
-        &self.submit_label
-    }
-
     pub fn set_theme(&mut self, theme: PaletteTheme, cx: &mut Context<Self>) {
         self.theme = theme;
-        cx.notify();
-    }
-
-    pub fn input(&self, index: usize) -> Option<&Entity<TextInput>> {
-        self.inputs.get(index).and_then(|input| input.as_ref())
-    }
-
-    pub fn set_submit_label(&mut self, label: impl Into<String>, cx: &mut Context<Self>) {
-        self.submit_label = label.into();
         cx.notify();
     }
 
@@ -715,7 +704,7 @@ impl Render for FormView {
                 .gap(px(FORM_FIELD_GAP))
                 .child(
                     div()
-                        .font_family(FONT_FAMILY_MONO)
+                        .font_family(font_family_mono())
                         .text_size(px(11.))
                         .line_height(px(mono_normal_line(11.)))
                         .font_weight(FontWeight::MEDIUM)
@@ -727,7 +716,7 @@ impl Render for FormView {
                 wrapper = wrapper.child(
                     div()
                         .w_full()
-                        .font_family(FONT_FAMILY_MONO)
+                        .font_family(font_family_mono())
                         .text_size(px(11.))
                         .line_height(px(11. * 1.4))
                         .text_color(theme.muted)
@@ -757,7 +746,7 @@ impl Render for FormView {
             } else {
                 theme.form_field_bg
             })
-            .font_family(FONT_FAMILY_MONO)
+            .font_family(font_family_mono())
             .text_size(px(13.))
             .line_height(px(mono_normal_line(13.)))
             .font_weight(FontWeight::MEDIUM)

@@ -1,0 +1,439 @@
+//! Palette keyboard, pointer, form and slider flow tests.
+
+use commandeer_core::palette::{
+    CacheKey, CommandSource, ConfirmOptions, ItemPayload, PaletteAction,
+};
+use gpui::{InputPreference, Keystroke, KeystrokeEvent, TestAppContext};
+
+use super::support::*;
+use crate::palette::PaletteIntent;
+
+#[gpui::test]
+fn typing_then_enter_runs_painted_row(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(
+        cx,
+        vec![
+            script("Alpha", "C:/synthetic/alpha.ps1"),
+            script("Beta", "C:/synthetic/beta.ps1"),
+        ],
+    );
+    world.show(cx);
+    world.wait_until(cx, |palette| palette.vm.rows.len() >= 2);
+    world.draw(cx);
+    cx.simulate_input("alp");
+    world.draw(cx);
+    let (query, rows): (String, Vec<String>) = world.view(cx, |palette| {
+        (
+            palette.state.query.clone(),
+            palette
+                .vm
+                .rows
+                .iter()
+                .map(|row| row.item.label.clone())
+                .collect(),
+        )
+    });
+    assert_eq!(query, "alp");
+    assert_eq!(rows.first().map(String::as_str), Some("Alpha"));
+    cx.simulate_keystrokes("enter");
+    world.wait_until(cx, |_| !world.scripts.runs.lock().unwrap().is_empty());
+    assert_eq!(
+        world.scripts.runs.lock().unwrap().as_slice(),
+        ["C:/synthetic/alpha.ps1"]
+    );
+}
+
+#[gpui::test]
+fn late_result_does_not_retarget_enter_before_paint(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    // Enter @find mode with a pre-existing painted file result.
+    let old = commandeer_core::palette::PaletteItem {
+        id: "file:C:/old.txt".into(),
+        label: "old.txt".into(),
+        icon: "file".into(),
+        data: ItemPayload::Text("C:/old.txt".into()),
+        source: Some(CommandSource::File),
+        ..Default::default()
+    };
+    let new = commandeer_core::palette::PaletteItem {
+        id: "file:C:/new.txt".into(),
+        label: "new.txt".into(),
+        icon: "file".into(),
+        data: ItemPayload::Text("C:/new.txt".into()),
+        source: Some(CommandSource::File),
+        ..Default::default()
+    };
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.apply_user_action(
+                PaletteAction::SetQuery {
+                    query: "@find report".into(),
+                },
+                window,
+                cx,
+            );
+            palette.apply_user_action(
+                PaletteAction::SetItems {
+                    target: CacheKey::Global,
+                    items: vec![old],
+                    preserve_selection: false,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    world.draw(cx);
+    assert_eq!(world.view(cx, |palette| palette.rendered_vm.rows.len()), 1);
+    // A late completion arrives and Enter is handled before the next paint.
+    // The reducer must keep targeting the painted row, not the late result.
+    let (target_id, painted_id, shown_id, activated) = cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.on_engine_event(
+                commandeer_engine::EngineEvent::Action(PaletteAction::SetItems {
+                    target: CacheKey::Global,
+                    items: vec![new],
+                    preserve_selection: false,
+                }),
+                window,
+                cx,
+            );
+            let before = (
+                palette.vm.rows[0].item.id.as_str().to_owned(),
+                palette.rendered_vm.rows[0].item.id.as_str().to_owned(),
+                palette.shown_vm.rows[0].item.id.as_str().to_owned(),
+            );
+            let event = KeystrokeEvent {
+                keystroke: Keystroke::parse("enter").unwrap(),
+                input_preference: InputPreference::KeyBindings,
+                action: None,
+                context_stack: Vec::new(),
+            };
+            assert!(palette.on_keystroke(&event, window, cx));
+            let activated = format!("{:?}", palette.state.pending_operation);
+            (before.0, before.1, before.2, activated)
+        })
+    });
+    assert_eq!(target_id, "file:C:/new.txt");
+    assert_eq!(painted_id, "file:C:/old.txt");
+    assert_eq!(shown_id, "file:C:/old.txt");
+    assert!(activated.contains("file:C:/old.txt"), "{activated}");
+    world.wait_until(cx, |_| !world.shell.opened_paths.lock().unwrap().is_empty());
+    assert_eq!(
+        world.shell.opened_paths.lock().unwrap().as_slice(),
+        ["C:/old.txt"]
+    );
+}
+
+#[gpui::test]
+fn escape_layers_form_step_and_root(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, vec![script("Alpha", "C:/synthetic/alpha.ps1")]);
+    world.show(cx);
+    world.wait_until(cx, |palette| !palette.vm.rows.is_empty());
+    world.draw(cx);
+    open_settings_flow(&world, cx, "scripts directory");
+    cx.simulate_keystrokes("enter");
+    world.wait_until(cx, |palette| {
+        palette.vm.is_form_step && palette.form.is_some()
+    });
+    world.draw(cx);
+    cx.simulate_keystrokes("escape");
+    world.wait_until(cx, |palette| {
+        !palette.vm.is_form_step && palette.state.step_stack.len() == 1
+    });
+    world.draw(cx);
+    cx.simulate_keystrokes("escape");
+    world.wait_until(cx, |palette| palette.state.step_stack.is_empty());
+    world.draw(cx);
+    cx.simulate_keystrokes("escape");
+    world.wait_until(cx, |palette| !palette.visible);
+}
+
+#[gpui::test]
+fn ctrl_k_action_panel_escape_and_shortcut(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    apply(
+        &world,
+        cx,
+        PaletteAction::SetQuery {
+            query: "@find report".into(),
+        },
+    );
+    apply(
+        &world,
+        cx,
+        PaletteAction::SetItems {
+            target: CacheKey::Global,
+            items: vec![file_item("C:/old.txt")],
+            preserve_selection: false,
+        },
+    );
+    world.draw(cx);
+    cx.simulate_keystrokes("ctrl-k");
+    world.draw(cx);
+    assert!(world.view(cx, |palette| palette.vm.action_panel.is_some()));
+    cx.simulate_keystrokes("escape");
+    world.draw(cx);
+    assert!(world.view(cx, |palette| palette.vm.action_panel.is_none()));
+    assert!(world.view(cx, |palette| palette.visible));
+    cx.simulate_keystrokes("ctrl-k down");
+    world.draw(cx);
+    assert_eq!(
+        world.view(cx, |palette| palette
+            .vm
+            .action_panel
+            .as_ref()
+            .map(|panel| panel.effective_index)),
+        Some(1)
+    );
+    cx.simulate_keystrokes("r");
+    world.wait_until(cx, |_| !world.shell.revealed.lock().unwrap().is_empty());
+    assert_eq!(
+        world.shell.revealed.lock().unwrap().as_slice(),
+        ["C:/old.txt"]
+    );
+}
+
+#[gpui::test]
+fn confirm_keys_accept_cancel_and_remember(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    apply(
+        &world,
+        cx,
+        PaletteAction::RequestConfirm {
+            options: ConfirmOptions {
+                key: Some("test-confirm".into()),
+                message: "Proceed?".into(),
+                detail: None,
+                confirm_label: None,
+                cancel_label: None,
+                danger: false,
+            },
+        },
+    );
+    world.draw(cx);
+    assert!(world.view(cx, |palette| palette.vm.confirm.is_some()));
+    cx.simulate_keystrokes("space");
+    world.draw(cx);
+    assert!(world.view(cx, |palette| {
+        palette
+            .vm
+            .confirm
+            .as_ref()
+            .is_some_and(|pending| pending.remember)
+    }));
+    cx.simulate_keystrokes("enter");
+    world.wait_until(cx, |palette| palette.vm.confirm.is_none());
+    world.wait_until(cx, |_| {
+        world
+            .prefs
+            .suppressed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|key| key == "test-confirm")
+    });
+    apply(
+        &world,
+        cx,
+        PaletteAction::RequestConfirm {
+            options: ConfirmOptions {
+                key: None,
+                message: "Cancel?".into(),
+                detail: None,
+                confirm_label: None,
+                cancel_label: None,
+                danger: false,
+            },
+        },
+    );
+    world.draw(cx);
+    cx.simulate_keystrokes("tab");
+    world.draw(cx);
+    assert_eq!(
+        world.view(cx, |palette| palette
+            .vm
+            .confirm
+            .as_ref()
+            .map(|pending| pending.focus)),
+        Some(commandeer_core::palette::ConfirmFocus::Cancel)
+    );
+    cx.simulate_keystrokes("enter");
+    world.wait_until(cx, |palette| palette.vm.confirm.is_none());
+    apply(
+        &world,
+        cx,
+        PaletteAction::RequestConfirm {
+            options: ConfirmOptions {
+                key: None,
+                message: "Escape?".into(),
+                detail: None,
+                confirm_label: None,
+                cancel_label: None,
+                danger: false,
+            },
+        },
+    );
+    world.draw(cx);
+    cx.simulate_keystrokes("escape");
+    world.wait_until(cx, |palette| palette.vm.confirm.is_none());
+    assert!(world.view(cx, |palette| palette.visible));
+}
+
+#[gpui::test]
+fn form_cancel_and_submit(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    open_settings_flow(&world, cx, "scripts directory");
+    cx.simulate_keystrokes("enter");
+    world.wait_until(cx, |palette| {
+        palette.vm.is_form_step && palette.form.is_some()
+    });
+    world.draw(cx);
+    cx.simulate_keystrokes("escape");
+    world.wait_until(cx, |palette| {
+        !palette.vm.is_form_step && palette.state.step_stack.len() == 1
+    });
+    world.draw(cx);
+    cx.simulate_keystrokes("enter");
+    world.wait_until(cx, |palette| {
+        palette.vm.is_form_step && palette.form.is_some()
+    });
+    world.draw(cx);
+    cx.simulate_keystrokes("ctrl-enter");
+    world.wait_until(cx, |_| !world.config.writes.lock().unwrap().is_empty());
+    world.wait_until(cx, |palette| !palette.visible);
+    let writes = world.config.writes.lock().unwrap();
+    assert_eq!(writes.last().unwrap().scripts_dir, "C:/synthetic/scripts");
+}
+
+#[gpui::test]
+fn slider_keys_apply_live_and_enter_pops(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    open_settings_flow(&world, cx, "window transparency");
+    cx.simulate_keystrokes("enter");
+    world.wait_until(cx, |palette| {
+        palette.vm.is_slider_step && palette.vm.slider.is_some()
+    });
+    world.draw(cx);
+    let before = world.view(cx, |palette| palette.state.slider_value);
+    cx.simulate_keystrokes("right");
+    world.draw(cx);
+    let after = world.view(cx, |palette| palette.state.slider_value);
+    assert!(after > before, "{before} -> {after}");
+    world.wait_until(cx, |palette| palette.transparency.is_some());
+    cx.simulate_keystrokes("enter");
+    world.wait_until(cx, |palette| {
+        !palette.vm.is_slider_step && palette.state.step_stack.len() == 1
+    });
+    world.draw(cx);
+}
+
+#[gpui::test]
+fn pointer_hover_and_click_target_painted_rows(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(
+        cx,
+        vec![
+            script("Alpha", "C:/synthetic/alpha.ps1"),
+            script("Beta", "C:/synthetic/beta.ps1"),
+        ],
+    );
+    world.show(cx);
+    world.wait_until(cx, |palette| palette.vm.rows.len() >= 2);
+    world.draw(cx);
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.on_row_hover(1, window, cx);
+        });
+    });
+    world.draw(cx);
+    assert_eq!(world.view(cx, |palette| palette.state.selected_index), 1);
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.on_row_click(1, window, cx);
+        });
+    });
+    world.wait_until(cx, |_| !world.scripts.runs.lock().unwrap().is_empty());
+    assert_eq!(
+        world.scripts.runs.lock().unwrap().as_slice(),
+        ["C:/synthetic/beta.ps1"]
+    );
+}
+
+#[gpui::test]
+fn input_select_all_paste_and_undo_pass_through(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(
+        cx,
+        vec![
+            script("Alpha", "C:/synthetic/alpha.ps1"),
+            script("Beta", "C:/synthetic/beta.ps1"),
+        ],
+    );
+    world.show(cx);
+    world.wait_until(cx, |palette| palette.vm.rows.len() >= 2);
+    world.draw(cx);
+    cx.simulate_input("alp");
+    world.draw(cx);
+    assert_eq!(world.view(cx, |palette| palette.state.query.clone()), "alp");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("beta");
+    world.draw(cx);
+    assert_eq!(
+        world.view(cx, |palette| palette.state.query.clone()),
+        "beta"
+    );
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("alpha".into()));
+    cx.simulate_keystrokes("ctrl-a ctrl-v");
+    world.draw(cx);
+    assert_eq!(
+        world.view(cx, |palette| palette.state.query.clone()),
+        "alpha"
+    );
+    cx.simulate_keystrokes("ctrl-z");
+    world.draw(cx);
+    assert_eq!(
+        world.view(cx, |palette| palette.state.query.clone()),
+        "beta"
+    );
+}
+
+#[gpui::test]
+fn external_toggle_settles_pending_confirmation(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    apply(
+        &world,
+        cx,
+        PaletteAction::RequestConfirm {
+            options: ConfirmOptions {
+                key: None,
+                message: "Dismiss?".into(),
+                detail: None,
+                confirm_label: None,
+                cancel_label: None,
+                danger: false,
+            },
+        },
+    );
+    world.draw(cx);
+    assert!(world.view(cx, |palette| palette.vm.confirm.is_some()));
+    world.intents.try_send(PaletteIntent::Toggle).unwrap();
+    world.wait_until(cx, |palette| {
+        !palette.visible && palette.vm.confirm.is_none()
+    });
+    assert!(world.view(cx, |palette| palette.state.confirmation.pending.is_none()));
+}

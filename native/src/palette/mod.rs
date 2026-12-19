@@ -1,0 +1,297 @@
+//! Native GPUI palette wired to the GPUI-free orchestration engine.
+//!
+//! The palette owns one [`PaletteState`], one [`Engine`], the text input,
+//! scroll handles, forms, mixer and usage panels. It performs no ranking,
+//! provider, formatting or action logic itself: input edits become
+//! [`PaletteAction::SetQuery`], keys go through [`Engine::handle_key`], engine
+//! events update state/UI, and the returned [`ViewModel`] drives every view.
+
+mod detail;
+mod events;
+mod icons;
+mod keys;
+mod layout_calc;
+mod lifecycle;
+mod render;
+mod startup;
+mod state;
+mod sync;
+mod ui_requests;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    rc::Rc,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+};
+
+use async_channel::Receiver;
+use commandeer_core::palette::{PaletteState, StepKind};
+use commandeer_engine::{Engine, EngineEvent, ViewModel};
+use commandeer_runtime::{
+    focus::{AutoHidePolicy, ClickAwayBoundary},
+    identity::ProfileIdentity,
+};
+use gpui::{
+    AnyWindowHandle, App, Context, Entity, FocusHandle, ScrollHandle, Subscription, Task,
+    UniformListScrollHandle, Window, WindowHandle, px,
+};
+
+use commandeer_services::AppPaths;
+
+use crate::{
+    autostart::Autostart,
+    capture::Overlay,
+    hotkeys::Hotkeys,
+    input::TextInput,
+    mixer::{self, Mixer},
+    residents::Residents,
+    shell::{self, Foreground},
+    theme::{PaletteTheme, ThemeChoices},
+    tray::Tray,
+    usage_panels::{PanelVisibility, UsagePanels},
+    views::{DetailContent, FormView, ToastMessage},
+};
+
+pub(crate) use state::{ActiveStep, HudState, PaletteInit, PaletteIntent, RuntimeShared};
+
+pub(crate) const ROOT_PLACEHOLDER: &str = "Search commands...";
+
+pub struct Palette {
+    engine: Engine,
+    state: PaletteState,
+    vm: Rc<ViewModel>,
+    /// The view model the user saw (or synchronously produced by user input).
+    shown_vm: Rc<ViewModel>,
+    rendered_vm: Rc<ViewModel>,
+    input: Entity<TextInput>,
+    mixer: Entity<Mixer>,
+    usage_panels: Entity<UsagePanels>,
+    form: Option<Entity<FormView>>,
+    form_subs: Vec<Subscription>,
+    active_step: Option<ActiveStep>,
+    root_focus: FocusHandle,
+    window_handle: AnyWindowHandle,
+    window_id: isize,
+    overlay_handle: Option<WindowHandle<Overlay>>,
+    runtime: Arc<RuntimeShared>,
+    theme_choices: ThemeChoices,
+    theme: PaletteTheme,
+    scale: f64,
+    applied_scale: f64,
+    transparency: Option<f64>,
+    auto_hide: AutoHidePolicy,
+    click_away: ClickAwayBoundary,
+    visible: bool,
+    restore_on_hide: bool,
+    previous: Option<Foreground>,
+    layout_height: i32,
+    desired_height: i32,
+    resize_generation: u64,
+    resize_task: Option<Task<()>>,
+    toasts: Vec<ToastMessage>,
+    next_toast_id: u64,
+    hud: Option<HudState>,
+    hud_generation: u64,
+    icons: icons::IconLoader,
+    icon_task: Option<Task<()>>,
+    icon_worker: Option<Task<()>>,
+    icon_request_signature: String,
+    detail: DetailContent,
+    detail_item_id: Option<String>,
+    detail_generation: u64,
+    detail_task: Option<Task<()>>,
+    last_placeholder: String,
+    last_panel_visibility: PanelVisibility,
+    list_scroll: UniformListScrollHandle,
+    grid_scroll: ScrollHandle,
+    action_scroll: ScrollHandle,
+    hotkeys: Option<Hotkeys>,
+    tray: Option<Tray>,
+    residents: Arc<Mutex<Option<Residents>>>,
+    autostart: Option<Arc<Autostart>>,
+    autostart_enabled: Arc<AtomicBool>,
+    os_shell: bool,
+    subscriptions: Vec<Subscription>,
+    engine_task: Option<Task<()>>,
+    intent_task: Option<Task<()>>,
+}
+
+impl Palette {
+    fn install_observers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.input.clone();
+        let input_obs = cx.observe_in(&input, window, |this, input, window, cx| {
+            let query = input.read(cx).query().to_owned();
+            let composing = input.read(cx).composing();
+            this.on_query_changed(query, composing, window, cx);
+        });
+        let panels = self.usage_panels.clone();
+        let panels_obs = cx.observe_in(&panels, window, |this, _, window, cx| {
+            this.on_child_layout_changed(window, cx);
+        });
+        let mixer = self.mixer.clone();
+        let mixer_obs = cx.observe_in(&mixer, window, |this, _, window, cx| {
+            this.on_child_layout_changed(window, cx);
+        });
+        let mixer_closed =
+            cx.subscribe_in(&mixer, window, |this, _, _: &mixer::Closed, window, cx| {
+                this.on_mixer_closed(window, cx);
+            });
+        let activation_obs = cx.observe_window_activation(window, |this, window, cx| {
+            this.on_activation_changed(window, cx);
+        });
+        let quit_obs = cx.on_app_quit(|this, _cx| {
+            this.shutdown_resources();
+            async move {}
+        });
+        self.subscriptions.push(input_obs);
+        self.subscriptions.push(panels_obs);
+        self.subscriptions.push(mixer_obs);
+        self.subscriptions.push(mixer_closed);
+        self.subscriptions.push(activation_obs);
+        self.subscriptions.push(quit_obs);
+        self.install_key_interceptor(window, cx);
+    }
+
+    fn start_tasks(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        events_rx: Receiver<EngineEvent>,
+        intent_rx: Receiver<PaletteIntent>,
+    ) {
+        let engine_task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = events_rx.recv().await {
+                if this
+                    .update_in(cx, |palette, window, cx| {
+                        palette.on_engine_event(event, window, cx);
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let intent_task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(intent) = intent_rx.recv().await {
+                if this
+                    .update_in(cx, |palette, window, cx| {
+                        palette.on_intent(intent, window, cx);
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        self.engine_task = Some(engine_task);
+        self.intent_task = Some(intent_task);
+    }
+
+    fn apply_input_visuals(&self, cx: &mut Context<Self>) {
+        let theme = self.theme;
+        self.input.update(cx, |input, cx| {
+            input.set_colors(
+                theme.muted.into(),
+                theme.accent.into(),
+                theme.background_select.into(),
+                cx,
+            );
+            input.set_text_metrics(15., px(20.), cx);
+            input.set_placeholder(&self.last_placeholder, cx);
+        });
+    }
+
+    fn on_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.visible {
+            return;
+        }
+        let focused = if self.os_shell {
+            self.window_id != 0 && shell::is_foreground(self.window_id)
+        } else {
+            true
+        };
+        if focused {
+            let Some(generation) = self.click_away.visible_generation() else {
+                return;
+            };
+            let _ = self.click_away.focus_changed(generation, true);
+            if self.os_shell
+                && let Some(transparency) = self.transparency
+            {
+                let _ = shell::set_transparency(self.window_id, transparency);
+            }
+            self.engine.refresh_catalog();
+            return;
+        }
+        let Some(generation) = self.click_away.visible_generation() else {
+            return;
+        };
+        if let commandeer_runtime::focus::ClickAwayDecision::Dismiss(_) =
+            self.click_away.focus_changed(generation, false)
+        {
+            self.hide_palette(window, cx, false);
+        }
+    }
+
+    fn on_child_layout_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_window_height(window, cx);
+        cx.notify();
+    }
+
+    fn on_mixer_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .active_step
+            .as_ref()
+            .is_some_and(|step| matches!(step.kind, StepKind::VolumeMixer))
+        {
+            self.apply_user_action(commandeer_core::palette::PaletteAction::PopStep, window, cx);
+        }
+    }
+
+    fn shutdown_resources(&mut self) {
+        self.icon_task = None;
+        self.icon_worker = None;
+        self.resize_task = None;
+        self.detail_task = None;
+        self.engine_task = None;
+        self.intent_task = None;
+        self.engine.flush_writes();
+        if let Some(mut residents) = self
+            .residents
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            residents.stop();
+        }
+        self.tray = None;
+    }
+}
+
+impl Drop for Palette {
+    fn drop(&mut self) {
+        self.subscriptions.clear();
+        self.shutdown_resources();
+    }
+}
+
+pub(crate) fn panel_visibility(features: commandeer_providers::FeatureFlags) -> PanelVisibility {
+    PanelVisibility {
+        claude: features.claude_usage,
+        codex: features.codex_usage,
+        antigravity: features.antigravity_usage,
+        system_stats: features.system_stats,
+    }
+}
+
+pub fn start(
+    paths: AppPaths,
+    identity: ProfileIdentity,
+    instance: commandeer_runtime::single_instance::PrimaryInstance,
+    initial_intent: commandeer_runtime::intent::ActivationIntent,
+    cx: &mut App,
+) {
+    startup::start(paths, identity, instance, initial_intent, cx);
+}

@@ -1,0 +1,311 @@
+//! GPUI view for the palette: the ViewModel drives every visible row, label,
+//! selection, footer action, action panel and overlay.
+
+use std::rc::Rc;
+
+use commandeer_core::palette::{Effect, PaletteAction, StepKind};
+use gpui::{App, Context, Role, div, prelude::*};
+
+use crate::{
+    palette::Palette,
+    theme::FONT_FAMILY,
+    views::{
+        ActionCallback, FooterNavigation, FooterProps, ResolveCallback, RowSelectCallback,
+        SliderChangeCallback, StateKind, action_panel, breadcrumb, confirm_overlay, detail_pane,
+        footer, hud, layout::scaled_px as px, results_grid, results_list, search_bar, slider_input,
+        state_panel, toasts,
+    },
+};
+
+impl gpui::Render for Palette {
+    fn render(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> impl gpui::IntoElement {
+        let vm = Rc::clone(&self.vm);
+        self.shown_vm = Rc::clone(&vm);
+        self.rendered_vm = Rc::clone(&vm);
+        self.sync_window_height(window, cx);
+
+        let theme = self.theme;
+        let weak = cx.entity().downgrade();
+        let layout = self.compute_palette_layout(cx);
+        let results_height = layout.results.height();
+
+        let mut root = div()
+            .id("palette")
+            .role(Role::Application)
+            .aria_label("Commandeer")
+            .key_context("Palette")
+            .track_focus(&self.root_focus)
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .overflow_hidden()
+            .rounded(px(8.))
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .font_family(FONT_FAMILY);
+
+        // Header: slider, search bar, or none for form/mixer steps.
+        if vm.is_slider_step
+            && let Some(slider) = vm.slider.as_ref()
+        {
+            let weak = weak.clone();
+            let on_change: SliderChangeCallback = Rc::new(move |value, _window, cx| {
+                let _ = weak.update_in(cx, |palette, window, cx| {
+                    palette.apply_user_action(PaletteAction::SetSliderValue { value }, window, cx);
+                });
+            });
+            root = root.child(slider_input(
+                &theme,
+                slider.value,
+                slider.min,
+                slider.max,
+                slider.step,
+                slider.icon.as_deref().unwrap_or("eye"),
+                on_change,
+            ));
+        } else if !vm.is_form_step && !vm.is_volume_mixer_step {
+            root = root.child(search_bar(
+                &theme,
+                self.input.clone(),
+                self.state.loading,
+                vm.live_preview.as_ref(),
+            ));
+        }
+
+        if let Some(error) = vm.error.as_ref() {
+            root = root.child(state_panel(
+                &theme,
+                StateKind::Error,
+                &error.title,
+                Some(&error.message),
+            ));
+        }
+        if !vm.breadcrumb.is_empty() {
+            let labels: Vec<String> = vm
+                .breadcrumb
+                .iter()
+                .map(|entry| entry.label.clone())
+                .collect();
+            root = root.child(breadcrumb(&theme, &labels));
+        }
+        if let Some(loading) = vm.loading.as_ref() {
+            root = root.child(state_panel(
+                &theme,
+                StateKind::Loading,
+                &loading.title,
+                Some(&loading.message),
+            ));
+        }
+        if let Some(empty) = vm.empty.as_ref() {
+            root = root.child(state_panel(
+                &theme,
+                StateKind::Empty,
+                &empty.title,
+                Some(&empty.message),
+            ));
+        }
+
+        let show_results = !vm.is_input_step
+            && !vm.is_slider_step
+            && !vm.is_form_step
+            && !vm.is_volume_mixer_step
+            && !vm.rows.is_empty();
+        if show_results {
+            let icons = self.icons.icon_map(&vm.rows);
+            let query_owned = (!vm.highlight_query.is_empty()).then(|| vm.highlight_query.clone());
+            let on_select: RowSelectCallback = {
+                let weak = weak.clone();
+                Rc::new(move |index, _window, cx| {
+                    let _ = weak.update_in(cx, |palette, window, cx| {
+                        palette.on_row_click(index, window, cx);
+                    });
+                })
+            };
+            let on_hover: RowSelectCallback = {
+                let weak = weak.clone();
+                Rc::new(move |index, _window, cx| {
+                    let _ = weak.update_in(cx, |palette, window, cx| {
+                        palette.on_row_hover(index, window, cx);
+                    });
+                })
+            };
+            let list_element = if vm.is_grid_step {
+                let items: Vec<_> = vm.rows.iter().map(|row| row.item.clone()).collect();
+                let columns = match self.state.current_step().map(|step| &step.kind) {
+                    Some(StepKind::Grid { columns }) => *columns,
+                    _ => None,
+                };
+                results_grid(
+                    &theme,
+                    &items,
+                    vm.selected_index,
+                    query_owned.as_deref(),
+                    columns,
+                    &icons,
+                    on_select,
+                    on_hover,
+                    &self.grid_scroll,
+                )
+            } else {
+                let items: Vec<_> = vm.rows.iter().map(|row| row.item.clone()).collect();
+                results_list(
+                    items,
+                    vm.selected_index,
+                    query_owned,
+                    theme,
+                    icons,
+                    on_select,
+                    on_hover,
+                    &self.list_scroll,
+                )
+            };
+            let mut results_row = div()
+                .id("palette-results")
+                .flex()
+                .w_full()
+                .h(px(results_height))
+                .min_h(px(0.))
+                .child(div().flex_1().min_w(px(0.)).child(list_element));
+            if vm.detail_visible && self.detail.has_content() {
+                results_row = results_row.child(detail_pane(&theme, &self.detail));
+            }
+            root = root.child(results_row);
+        }
+
+        if vm.is_volume_mixer_step {
+            let mixer_height = self.mixer.read(cx).height();
+            root = root.child(
+                div()
+                    .w_full()
+                    .h(px(mixer_height))
+                    .flex()
+                    .flex_col()
+                    .child(self.mixer.clone()),
+            );
+        }
+        if vm.is_form_step
+            && let Some(form) = self.form.clone()
+        {
+            root = root.child(form);
+        }
+
+        // Usage panels render between the body and the footer.
+        root = root.child(self.usage_panels.clone());
+
+        let footer_props = FooterProps {
+            selected_icon: vm.footer.selected_icon.clone(),
+            primary_action: vm.footer.primary_action.clone(),
+            actions_hint: false,
+            settings_visible: vm.footer.settings_visible,
+            on_open_settings: Some({
+                let weak = weak.clone();
+                Rc::new(move |_window: &mut gpui::Window, cx: &mut App| {
+                    let _ = weak.update_in(cx, |palette, window, cx| {
+                        palette.on_footer_effect(Effect::OpenSettings, window, cx);
+                    });
+                })
+            }),
+            mixer_visible: vm.footer.volume_mixer_visible,
+            on_open_mixer: Some({
+                let weak = weak.clone();
+                Rc::new(move |_window: &mut gpui::Window, cx: &mut App| {
+                    let _ = weak.update_in(cx, |palette, window, cx| {
+                        palette.on_footer_effect(Effect::OpenVolumeMixer, window, cx);
+                    });
+                })
+            }),
+            game_mode_enabled: vm.footer.game_mode_enabled,
+            on_toggle_game_mode: Some({
+                let weak = weak.clone();
+                Rc::new(move |_window: &mut gpui::Window, cx: &mut App| {
+                    let _ = weak.update_in(cx, |palette, window, cx| {
+                        palette.on_footer_effect(Effect::ToggleGameMode, window, cx);
+                    });
+                })
+            }),
+            navigation: vm
+                .footer
+                .navigation_title
+                .as_ref()
+                .map(|title| FooterNavigation {
+                    title: title.clone(),
+                    icon: vm.footer.navigation_icon.clone(),
+                }),
+        };
+        root = root.child(footer(&theme, &footer_props));
+
+        if let Some(panel) = vm.action_panel.as_ref() {
+            let on_back: Option<ActionCallback> = Some({
+                let weak = weak.clone();
+                Rc::new(move |_window: &mut gpui::Window, cx: &mut App| {
+                    let _ = weak.update_in(cx, |palette, window, cx| {
+                        palette.on_action_back(window, cx);
+                    });
+                })
+            });
+            let on_select: RowSelectCallback = {
+                let weak = weak.clone();
+                Rc::new(move |index, _window, cx| {
+                    let _ = weak.update_in(cx, |palette, window, cx| {
+                        palette.on_action_click(index, window, cx);
+                    });
+                })
+            };
+            let on_hover: RowSelectCallback = {
+                let weak = weak.clone();
+                Rc::new(move |index, _window, cx| {
+                    let _ = weak.update_in(cx, |palette, window, cx| {
+                        palette.on_action_hover(index, window, cx);
+                    });
+                })
+            };
+            root = root.child(action_panel(
+                &theme,
+                &panel.items,
+                panel.effective_index,
+                panel.title.as_deref(),
+                on_back,
+                on_select,
+                on_hover,
+                &self.action_scroll,
+            ));
+        }
+
+        root = root.child(toasts(&theme, &self.toasts));
+        if let Some(hud_state) = self.hud.as_ref() {
+            root = root.child(hud(&theme, &hud_state.message, hud_state.icon.as_deref()));
+        }
+        if let Some(confirm) = vm.confirm.as_ref() {
+            let on_toggle: ActionCallback = {
+                let weak = weak.clone();
+                Rc::new(move |_window: &mut gpui::Window, cx: &mut App| {
+                    let _ = weak.update_in(cx, |palette, window, cx| {
+                        palette.on_toggle_confirm_remember(window, cx);
+                    });
+                })
+            };
+            let on_resolve: ResolveCallback = {
+                let weak = weak.clone();
+                Rc::new(move |accepted, _window, cx| {
+                    let _ = weak.update_in(cx, |palette, window, cx| {
+                        palette.on_resolve_confirm(accepted, window, cx);
+                    });
+                })
+            };
+            root = root.child(confirm_overlay(
+                &theme,
+                &confirm.options,
+                confirm.remember,
+                confirm.focus,
+                on_toggle,
+                on_resolve,
+            ));
+        }
+        root
+    }
+}

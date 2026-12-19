@@ -1,8 +1,9 @@
 //! Reference `SearchInput.tsx` Default header.
 
 use commandeer_core::palette::LivePreview;
-use gpui::{AnyElement, Entity, FontWeight, div, prelude::*, px, relative};
+use gpui::{AnyElement, Entity, FontWeight, div, prelude::*, relative};
 
+use crate::views::layout::scaled_px as px;
 use crate::{
     input::TextInput,
     theme::{FONT_FAMILY, PaletteTheme},

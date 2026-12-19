@@ -4,12 +4,13 @@
 
 use std::ops::Range;
 
+use crate::views::layout::scaled_px as px;
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Role,
     ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
-    actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    actions, div, fill, point, prelude::*, relative, rgb, rgba, size,
 };
 use unicode_segmentation::*;
 
@@ -120,20 +121,6 @@ impl TextInput {
         self.marked_range.is_some()
     }
 
-    #[allow(dead_code)]
-    pub fn is_multiline(&self) -> bool {
-        self.multiline
-    }
-
-    #[allow(dead_code)]
-    pub fn set_multiline(&mut self, multiline: bool, cx: &mut Context<Self>) {
-        if self.multiline != multiline {
-            self.multiline = multiline;
-            cx.notify();
-        }
-    }
-
-    #[allow(dead_code)]
     pub fn set_text_metrics(
         &mut self,
         font_size: f32,
@@ -146,7 +133,6 @@ impl TextInput {
         cx.notify();
     }
 
-    #[allow(dead_code)]
     pub fn set_colors(
         &mut self,
         placeholder: Hsla,
@@ -157,12 +143,6 @@ impl TextInput {
         self.placeholder_color = placeholder;
         self.caret_color = caret;
         self.selection_color = selection;
-        cx.notify();
-    }
-
-    #[allow(dead_code)]
-    pub fn set_aria_label(&mut self, label: &str, cx: &mut Context<Self>) {
-        self.aria_label = label.to_owned().into();
         cx.notify();
     }
 
@@ -182,14 +162,6 @@ impl TextInput {
         self.last_line_starts.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
-    }
-
-    #[allow(dead_code)]
-    pub fn set_value(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_initial_value(value);
-        window.notify_text_input_changed(&self.focus_handle);
-        window.notify_text_selection_changed(&self.focus_handle);
-        cx.notify();
     }
 
     pub fn set_query(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {

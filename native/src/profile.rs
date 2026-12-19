@@ -12,24 +12,18 @@
 //! seeded-script cleanup, config/store load, then preference import through the
 //! installer-preflight export and [`PreferenceBridge`].
 
-#![allow(
-    dead_code,
-    reason = "profile selection and preference writer setters are an additive API for the engine integration"
-)]
-
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::thread::JoinHandle;
 
 use commandeer_core::ranking::{CommandOverride, FrecencyEntry, FrecencyStore, Overrides};
 use commandeer_preferences::{
     BadExportReason, BridgeError, ImportStatus, InterruptionRecovery, NATIVE_STATE_FILE,
     NativeStateError, NativeUiPreferences, PreferenceBridge, RAW_EXPORT_FILE, StaleExportReason,
-    VisibilityPreferences, WINDOWS_TAURI_ORIGIN, unix_time_ms,
+    VisibilityPreferences, WINDOWS_TAURI_ORIGIN,
 };
 use commandeer_runtime::identity::{ProfileIdentity, namespace_key};
-use commandeer_services::{AppPaths, ConfigService, StoreService};
+use commandeer_services::{AppConfig, AppPaths, ConfigService, StoreService};
 
 use crate::theme::{self, PaletteTheme, ThemeChoices};
 
@@ -56,20 +50,6 @@ pub enum ProfileMode {
     Preview,
 }
 
-impl ProfileMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Isolated => "isolated",
-            Self::Production => "production",
-            Self::Preview => "preview",
-        }
-    }
-
-    pub fn is_production(self) -> bool {
-        self == Self::Production
-    }
-}
-
 /// Pure profile selection rule used by both path and identity selection.
 pub fn mode_for(isolated_root: Option<&OsStr>, production_enabled: bool) -> ProfileMode {
     if isolated_root.is_some_and(|root| !root.is_empty()) {
@@ -79,10 +59,6 @@ pub fn mode_for(isolated_root: Option<&OsStr>, production_enabled: bool) -> Prof
     } else {
         ProfileMode::Preview
     }
-}
-
-pub fn production_profile_enabled() -> bool {
-    PRODUCTION_PROFILE_ENABLED
 }
 
 fn current_isolated_root() -> Option<PathBuf> {
@@ -276,20 +252,28 @@ fn load_preferences(bridge: &PreferenceBridge) -> LoadedPreferences {
 }
 
 pub struct Profile {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub mode: ProfileMode,
+    pub config: AppConfig,
+    pub command_overrides: HashMap<String, commandeer_services::CommandOverride>,
     pub theme: PaletteTheme,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub theme_name: String,
     pub themes: ThemeChoices,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub frecency: FrecencyStore,
     pub game_mode: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub visibility: VisibilityPreferences,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub last_command: Option<String>,
     pub suppressed: Vec<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub overrides: Overrides,
-    pub rate_cache: Option<commandeer_tools::CurrencyRates>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub preference_status: PreferenceStartupStatus,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub preference_recovery: Option<InterruptionRecovery>,
-    pub writer: PreferenceWriter,
 }
 
 impl Profile {
@@ -300,45 +284,42 @@ impl Profile {
     /// Load with an explicit mode/path pair (used by startup tests with
     /// synthetic temporary profiles).
     pub fn load_with_mode(paths: AppPaths, mode: ProfileMode) -> anyhow::Result<Self> {
-        // 1. Copy-only, non-overwriting legacy identifier migration. Failures
-        // must never block startup or touch the legacy source directory.
-        let config_service = ConfigService::new(paths.clone());
-        if let Err(error) = config_service.migrate_legacy_identifier() {
+        // 1. Legacy identifier migration + retired starter-script cleanup run
+        // exactly once here, before config, databases or keys are opened.
+        if let Err(error) = crate::residents::migrate(&paths) {
             eprintln!(
                 "Commandeer {APP_VERSION}: legacy profile migration could not complete: {error}"
             );
         }
 
-        // 2. Remove only pristine retired starter scripts (reads config).
-        config_service.cleanup_legacy_seeded_scripts();
-
-        // 3. Config and store load. Missing/invalid files fall back to usable
+        // 2. Config and store load. Missing/invalid files fall back to usable
         // defaults without overwriting existing user files.
+        let config_service = ConfigService::new(paths.clone());
         let config = config_service.load_config();
         let store = StoreService::new(paths.clone());
         let themes = theme::choices(store.read_themes().unwrap_or_default());
         let theme = theme::resolve(config.theme.as_deref(), &themes);
         let theme_name = theme::current_name(config.theme.as_deref()).to_owned();
-        let overrides = store
-            .read_overrides()
-            .unwrap_or_default()
-            .into_iter()
+        let command_overrides = store.read_overrides().unwrap_or_default();
+        let overrides = command_overrides
+            .iter()
             .map(|(id, row)| {
                 (
-                    id,
+                    id.clone(),
                     CommandOverride {
-                        alias: row.alias,
+                        alias: row.alias.clone(),
                         pinned: row.pinned.unwrap_or(false),
-                        hotkey: row.hotkey,
+                        hotkey: row.hotkey.clone(),
                         show_at_root: row.show_at_root,
                     },
                 )
             })
             .collect();
 
-        // 4. Preference import through the preflight export and bridge. A
+        // 3. Preference import through the preflight export and bridge. A
         // failed import/load leaves source files untouched, uses defaults or
-        // the preserved native state, and retries on the next start.
+        // the preserved native state, and retries on the next start. The
+        // engine's PreferenceBackend is the only post-startup writer.
         let bridge = PreferenceBridge::new(
             paths.data_dir.join(NATIVE_STATE_FILE),
             paths.data_dir.join(RAW_EXPORT_FILE),
@@ -368,6 +349,8 @@ impl Profile {
             }));
         Ok(Self {
             mode,
+            config,
+            command_overrides,
             theme,
             theme_name,
             themes,
@@ -377,213 +360,10 @@ impl Profile {
             last_command,
             suppressed: suppressed_confirmations,
             overrides,
-            rate_cache: commandeer_tools::read_rates_cache(&paths.rates_path())
-                .map(|rates| rates.currency_rates()),
+
             preference_status: status,
             preference_recovery: recovery,
-            writer: PreferenceWriter::start(bridge)?,
         })
-    }
-
-    pub fn set_game_mode(&self, enabled: bool) {
-        self.writer.set_game_mode(enabled);
-    }
-
-    pub fn set_visibility(&self, visibility: VisibilityPreferences) {
-        self.writer.set_visibility(visibility);
-    }
-
-    pub fn set_panel_visibility(&self, visibility: VisibilityPreferences) {
-        self.writer.set_panel_visibility(visibility);
-    }
-
-    pub fn set_claude_usage_visible(&self, visible: bool) {
-        self.writer.set_claude_usage_visible(visible);
-    }
-
-    pub fn set_codex_usage_visible(&self, visible: bool) {
-        self.writer.set_codex_usage_visible(visible);
-    }
-
-    pub fn set_antigravity_usage_visible(&self, visible: bool) {
-        self.writer.set_antigravity_usage_visible(visible);
-    }
-
-    pub fn set_web_search_visible(&self, visible: bool) {
-        self.writer.set_web_search_visible(visible);
-    }
-
-    pub fn set_system_stats_visible(&self, visible: bool) {
-        self.writer.set_system_stats_visible(visible);
-    }
-
-    pub fn suppress_confirmation(&self, key: impl Into<String>) {
-        self.writer.suppress_confirmation(key);
-    }
-
-    pub fn set_suppressed_confirmations(&self, keys: Vec<String>) {
-        self.writer.set_suppressed_confirmations(keys);
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VisibilityField {
-    ClaudeUsage,
-    CodexUsage,
-    AntigravityUsage,
-    WebSearch,
-    SystemStats,
-}
-
-enum PreferenceUpdate {
-    Record(String),
-    GameMode(bool),
-    Visibility(VisibilityPreferences),
-    VisibilityField(VisibilityField, bool),
-    SuppressConfirmation(String),
-    ReplaceSuppressed(Vec<String>),
-}
-
-pub struct PreferenceWriter {
-    events: Option<mpsc::Sender<PreferenceUpdate>>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl PreferenceWriter {
-    fn start(bridge: PreferenceBridge) -> anyhow::Result<Self> {
-        let (send, receive) = mpsc::channel::<PreferenceUpdate>();
-        let worker = match std::thread::Builder::new()
-            .name("commandeer-preferences".into())
-            .spawn(move || {
-                for update in receive {
-                    let now = unix_time_ms();
-                    let result = bridge.update_native(now, |state| match update {
-                        PreferenceUpdate::Record(id) => {
-                            state.frecency.record_use(&id, now as f64);
-                            state.last_command = Some(id);
-                        }
-                        PreferenceUpdate::GameMode(enabled) => {
-                            state.game_mode = enabled;
-                        }
-                        PreferenceUpdate::Visibility(visibility) => {
-                            state.visibility = visibility;
-                        }
-                        PreferenceUpdate::VisibilityField(field, visible) => match field {
-                            VisibilityField::ClaudeUsage => {
-                                state.visibility.claude_usage = visible;
-                            }
-                            VisibilityField::CodexUsage => {
-                                state.visibility.codex_usage = visible;
-                            }
-                            VisibilityField::AntigravityUsage => {
-                                state.visibility.antigravity_usage = visible;
-                            }
-                            VisibilityField::WebSearch => {
-                                state.visibility.web_search = visible;
-                            }
-                            VisibilityField::SystemStats => {
-                                state.visibility.system_stats = visible;
-                            }
-                        },
-                        PreferenceUpdate::SuppressConfirmation(key) => {
-                            let _ = state.suppress_confirmation(&key);
-                        }
-                        PreferenceUpdate::ReplaceSuppressed(keys) => {
-                            state.suppressed_confirmations = keys;
-                        }
-                    });
-                    if let Err(error) = result {
-                        eprintln!(
-                            "Commandeer {APP_VERSION}: native preferences could not be saved: {}",
-                            describe_bridge_error(&error)
-                        );
-                    }
-                }
-            }) {
-            Ok(worker) => Some(worker),
-            Err(error) => {
-                eprintln!("Commandeer {APP_VERSION}: preference writer could not start: {error}");
-                None
-            }
-        };
-        Ok(Self {
-            events: worker.as_ref().map(|_| send),
-            worker,
-        })
-    }
-
-    fn send(&self, update: PreferenceUpdate) {
-        if let Some(events) = &self.events {
-            let _ = events.send(update);
-        }
-    }
-
-    pub fn record(&self, id: String) {
-        self.send(PreferenceUpdate::Record(id));
-    }
-
-    pub fn set_game_mode(&self, enabled: bool) {
-        self.send(PreferenceUpdate::GameMode(enabled));
-    }
-
-    pub fn set_visibility(&self, visibility: VisibilityPreferences) {
-        self.send(PreferenceUpdate::Visibility(visibility));
-    }
-
-    pub fn set_panel_visibility(&self, visibility: VisibilityPreferences) {
-        self.set_visibility(visibility);
-    }
-
-    pub fn set_claude_usage_visible(&self, visible: bool) {
-        self.send(PreferenceUpdate::VisibilityField(
-            VisibilityField::ClaudeUsage,
-            visible,
-        ));
-    }
-
-    pub fn set_codex_usage_visible(&self, visible: bool) {
-        self.send(PreferenceUpdate::VisibilityField(
-            VisibilityField::CodexUsage,
-            visible,
-        ));
-    }
-
-    pub fn set_antigravity_usage_visible(&self, visible: bool) {
-        self.send(PreferenceUpdate::VisibilityField(
-            VisibilityField::AntigravityUsage,
-            visible,
-        ));
-    }
-
-    pub fn set_web_search_visible(&self, visible: bool) {
-        self.send(PreferenceUpdate::VisibilityField(
-            VisibilityField::WebSearch,
-            visible,
-        ));
-    }
-
-    pub fn set_system_stats_visible(&self, visible: bool) {
-        self.send(PreferenceUpdate::VisibilityField(
-            VisibilityField::SystemStats,
-            visible,
-        ));
-    }
-
-    pub fn suppress_confirmation(&self, key: impl Into<String>) {
-        self.send(PreferenceUpdate::SuppressConfirmation(key.into()));
-    }
-
-    pub fn set_suppressed_confirmations(&self, keys: Vec<String>) {
-        self.send(PreferenceUpdate::ReplaceSuppressed(keys));
-    }
-}
-
-impl Drop for PreferenceWriter {
-    fn drop(&mut self) {
-        self.events.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
@@ -885,48 +665,32 @@ mod tests {
     }
 
     #[test]
-    fn preference_writer_setters_persist_visibility_game_mode_and_confirmations() {
+    fn profile_exposes_config_and_store_overrides_without_persisting_writes() {
         let temp = tempfile::tempdir().unwrap();
         let paths = AppPaths::isolated(temp.path());
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        fs::write(
+            paths.config_path(),
+            r#"{"scripts_dir":"C:/fixture/scripts","theme":"Light","transparency":0.25,"palette_scale":1.25,"ui_style":"Onix"}"#,
+        )
+        .unwrap();
+        fs::write(
+            paths.data_dir.join("overrides.json"),
+            r#"{"builtin:settings":{"hotkey":"Ctrl+Alt+P"}}"#,
+        )
+        .unwrap();
         let profile = Profile::load_with_mode(paths.clone(), ProfileMode::Production).unwrap();
-        profile.set_game_mode(true);
-        profile.set_visibility(VisibilityPreferences {
-            claude_usage: true,
-            codex_usage: false,
-            antigravity_usage: true,
-            web_search: false,
-            system_stats: false,
-        });
-        profile.set_web_search_visible(true);
-        profile.suppress_confirmation("delete-note");
-        profile.suppress_confirmation("unknown-action");
-        profile.set_suppressed_confirmations(vec![
-            "delete-quicklink".to_string(),
-            "unknown-action".to_string(),
-        ]);
-        profile.writer.record("builtin:calculator".to_string());
-        drop(profile);
-
-        let bridge = PreferenceBridge::new(
-            paths.data_dir.join(NATIVE_STATE_FILE),
-            paths.data_dir.join(RAW_EXPORT_FILE),
-            WINDOWS_TAURI_ORIGIN,
-        );
-        let state = bridge.load_native_now().unwrap().unwrap();
-        assert!(state.preferences.game_mode);
-        assert!(state.preferences.visibility.claude_usage);
-        assert!(!state.preferences.visibility.codex_usage);
-        assert!(state.preferences.visibility.antigravity_usage);
-        assert!(state.preferences.visibility.web_search);
-        assert!(!state.preferences.visibility.system_stats);
+        assert_eq!(profile.config.theme.as_deref(), Some("Light"));
+        assert_eq!(profile.config.transparency, Some(0.25));
+        assert_eq!(profile.config.palette_scale, Some(1.25));
+        assert_eq!(profile.config.ui_style.as_deref(), Some("Onix"));
         assert_eq!(
-            state.preferences.suppressed_confirmations,
-            vec!["delete-quicklink".to_string()]
+            profile.command_overrides["builtin:settings"]
+                .hotkey
+                .as_deref(),
+            Some("Ctrl+Alt+P")
         );
-        assert_eq!(
-            state.preferences.last_command.as_deref(),
-            Some("builtin:calculator")
-        );
+        assert!(!paths.data_dir.join(NATIVE_STATE_FILE).exists());
     }
 
     #[test]

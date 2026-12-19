@@ -17,10 +17,11 @@ use gpui::{
     AnyView, App, Bounds, BoxShadow, Context, EventEmitter, FocusHandle, FontWeight, KeyBinding,
     MouseButton, MouseDownEvent, Pixels, Render, RenderImage, Rgba, Role, ScrollHandle,
     SharedString, Stateful, Task, Window, actions, canvas, div, img, linear_color_stop,
-    linear_gradient, prelude::*, px, relative, rgb, rgba, svg,
+    linear_gradient, prelude::*, relative, rgb, rgba, svg,
 };
 
-use crate::theme::PaletteTheme;
+use crate::theme::{PaletteTheme, font_family_mono};
+use crate::views::layout::scaled_px as px;
 
 actions!(
     mixer,
@@ -241,7 +242,6 @@ impl Mixer {
         }
     }
 
-    #[allow(dead_code, reason = "wired by the palette rewrite")]
     pub fn set_theme(&mut self, theme: PaletteTheme, cx: &mut Context<Self>) {
         let mapped = MixerTheme::from(theme);
         if mapped != self.theme {
@@ -250,7 +250,6 @@ impl Mixer {
         }
     }
 
-    #[allow(dead_code, reason = "wired by the palette rewrite")]
     pub fn height(&self) -> f32 {
         content_height(self.sessions.len(), self.loading, self.error.is_some())
     }
@@ -893,7 +892,7 @@ impl Mixer {
                     .w(px(42.0))
                     .flex_none()
                     .text_right()
-                    .font_family("Consolas")
+                    .font_family(font_family_mono())
                     .text_size(px(10.0))
                     .line_height(px(12.0))
                     .text_color(percent_color)

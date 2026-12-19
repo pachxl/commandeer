@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, BoxShadow, Rgba, SharedString, div, ease_out_quint,
-    prelude::*, px, relative, rgba,
+    prelude::*, relative, rgba,
 };
 
+use crate::views::layout::scaled_px as px;
 use crate::{
     theme::{FONT_FAMILY, PaletteTheme},
     views::layout::ui_normal_line,
@@ -32,30 +33,6 @@ fn kind_color(theme: &PaletteTheme, kind: ToastKind) -> Rgba {
         ToastKind::Error => theme.danger,
         ToastKind::Info => theme.foreground,
     }
-}
-
-pub fn toast(theme: &PaletteTheme, message: &str, kind: ToastKind) -> AnyElement {
-    let color = kind_color(theme, kind);
-    div()
-        .px(px(12.))
-        .py(px(6.))
-        .rounded(px(6.))
-        .bg(theme.opaque_elevated())
-        .border_1()
-        .border_color(theme.divider)
-        .font_family(FONT_FAMILY)
-        .text_size(px(13.))
-        .line_height(px(ui_normal_line(13.)))
-        .text_color(color)
-        .shadow(vec![
-            BoxShadow::new(px(0.), px(4.), rgba(0x0000002e).into()).blur_radius(px(20.)),
-        ])
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_ellipsis()
-        .max_w(relative(0.9))
-        .child(message.to_owned())
-        .into_any_element()
 }
 
 pub fn toasts(theme: &PaletteTheme, messages: &[ToastMessage]) -> AnyElement {

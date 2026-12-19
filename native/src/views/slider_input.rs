@@ -2,8 +2,9 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use gpui::{AnyElement, Bounds, CursorStyle, MouseButton, Pixels, div, prelude::*, px, relative};
+use gpui::{AnyElement, Bounds, CursorStyle, MouseButton, Pixels, div, prelude::*, relative};
 
+use crate::views::layout::scaled_px as px;
 use crate::{
     theme::{FONT_FAMILY, PaletteTheme},
     views::{icons::icon, layout::SLIDER_HEIGHT},

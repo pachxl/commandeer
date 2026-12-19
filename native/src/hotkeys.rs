@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use commandeer_services::{AppConfig, CommandOverride, ConfigService, StoreService};
+use commandeer_services::{AppConfig, CommandOverride};
 use global_hotkey::{
     GlobalHotKeyManager,
     hotkey::{Code, HotKey, Modifiers},
@@ -357,22 +357,24 @@ pub struct Hotkeys {
     manager: GlobalHotKeyManager,
     active: Active,
     routes: HotkeyRoutes,
-    config: Arc<ConfigService>,
-    store: Arc<StoreService>,
+    config: AppConfig,
+    overrides: Overrides,
 }
 
 impl Hotkeys {
+    /// Create the manager for the GPUI thread using configuration snapshots
+    /// loaded on a worker thread. Registration never reads or writes disk.
     pub fn new(
         routes: HotkeyRoutes,
-        config: Arc<ConfigService>,
-        store: Arc<StoreService>,
+        config: AppConfig,
+        overrides: Overrides,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             manager: GlobalHotKeyManager::new()?,
             active: Active::default(),
             routes,
             config,
-            store,
+            overrides,
         })
     }
 
@@ -387,17 +389,15 @@ impl Hotkeys {
     /// binding is required. A screenshot or command binding owned by another
     /// application must not stop the launcher.
     pub fn reload(&mut self, game_mode: bool) -> Result<(), String> {
-        let config = self.config.read_config()?;
-        let result = self.active.set_base(&self.manager, &config, game_mode);
+        let result = self.active.set_base(&self.manager, &self.config, game_mode);
         if result.is_ok() {
-            if let Err(error) = self.active.set_screenshot(&self.manager, &config) {
+            if let Err(error) = self.active.set_screenshot(&self.manager, &self.config) {
                 eprintln!("Screenshot hotkey is unavailable: {error}");
             }
-            let commands = self
-                .store
-                .read_overrides()
-                .and_then(|overrides| self.active.set_commands(&self.manager, &config, &overrides));
-            if let Err(error) = commands {
+            if let Err(error) =
+                self.active
+                    .set_commands(&self.manager, &self.config, &self.overrides)
+            {
                 eprintln!("Command hotkeys are unavailable: {error}");
             }
         }
@@ -405,6 +405,16 @@ impl Hotkeys {
         result
     }
 
+    /// Swap the registered base hotkey for game mode without touching disk.
+    pub fn set_game_mode(&mut self, enabled: bool) -> Result<(), String> {
+        let result = self.active.set_base(&self.manager, &self.config, enabled);
+        self.publish();
+        result
+    }
+
+    /// Register the new base hotkeys in memory. Persistence is owned by the
+    /// engine host; on a persistence failure the host asks the UI to roll back
+    /// by sending the previous bindings through this same request.
     pub fn set_global(
         &mut self,
         hotkey: &str,
@@ -415,77 +425,43 @@ impl Hotkeys {
         let game_hotkey = game_hotkey.map(str::trim);
         parse(hotkey)?;
         game_hotkey.map(parse).transpose()?;
-        let previous = self.config.read_config()?;
-        let mut next = previous.clone();
+        let mut next = self.config.clone();
         next.global_hotkey = Some(hotkey.to_owned());
         if let Some(game) = game_hotkey {
             next.global_hotkey_game = Some(game.to_owned());
         }
         reserved(&next, &self.active.commands)?;
         self.active.set_base(&self.manager, &next, game_mode)?;
-        let saved = self.config.update_config(|config| {
-            config.global_hotkey = next.global_hotkey.clone();
-            config.global_hotkey_game = next.global_hotkey_game.clone();
-        });
-        let result = saved.map(drop).map_err(|error| {
-            let rollback = self
-                .active
-                .set_base(&self.manager, &previous, game_mode)
-                .err()
-                .map(|error| format!("; active-hotkey rollback also failed: {error}"))
-                .unwrap_or_default();
-            format!("failed to persist the hotkey: {error}{rollback}")
-        });
+        self.config = next;
         self.publish();
-        result
+        Ok(())
     }
 
     pub fn set_screenshot(&mut self, hotkey: &str) -> Result<(), String> {
         let hotkey = hotkey.trim();
         parse(hotkey)?;
-        let previous = self.config.read_config()?;
-        let mut next = previous.clone();
+        let mut next = self.config.clone();
         next.screenshot_hotkey = Some(hotkey.to_owned());
         self.active.set_screenshot(&self.manager, &next)?;
-        let saved = self
-            .config
-            .update_config(|config| config.screenshot_hotkey = next.screenshot_hotkey.clone());
-        let result = saved.map(drop).map_err(|error| {
-            let rollback = self
-                .active
-                .set_screenshot(&self.manager, &previous)
-                .err()
-                .map(|error| format!("; active-hotkey rollback also failed: {error}"))
-                .unwrap_or_default();
-            format!("failed to persist the hotkey: {error}{rollback}")
-        });
+        self.config = next;
         self.publish();
-        result
+        Ok(())
     }
 
     pub fn set_command(&mut self, id: &str, hotkey: Option<&str>) -> Result<(), String> {
         let hotkey = hotkey.map(str::trim).filter(|binding| !binding.is_empty());
         hotkey.map(parse).transpose()?;
-        let config = self.config.read_config()?;
-        let previous = self.store.read_overrides()?;
-        let mut next = previous.clone();
+        let mut next = self.overrides.clone();
         let mut row = next.remove(id).unwrap_or_default();
         row.hotkey = hotkey.map(str::to_owned);
         if row != CommandOverride::default() {
             next.insert(id.to_owned(), row);
         }
-        self.active.set_commands(&self.manager, &config, &next)?;
-        let result = self.store.write_overrides(&next).map_err(|error| {
-            let rollback = self
-                .active
-                .set_commands(&self.manager, &config, &previous)
-                .err()
-                .map(|error| format!("; command-hotkey rollback also failed: {error}"))
-                .unwrap_or_default();
-            format!("failed to persist command hotkeys: {error}{rollback}")
-        });
+        self.active
+            .set_commands(&self.manager, &self.config, &next)?;
+        self.overrides = next;
         self.publish();
-        result
+        Ok(())
     }
 }
 
