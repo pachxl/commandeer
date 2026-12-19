@@ -39,6 +39,9 @@ mod tool_views;
 #[cfg(target_os = "windows")]
 #[allow(dead_code, reason = "wired by the palette rewrite")]
 mod tray;
+#[cfg(target_os = "windows")]
+#[allow(dead_code, reason = "wired by the palette rewrite")]
+mod usage_panels;
 
 #[cfg(target_os = "windows")]
 fn main() -> anyhow::Result<()> {

@@ -105,6 +105,19 @@ Across 25 warmed samples, SQLite FTS measured p95 0.69 ms, short-query LIKE
 measured p95 0.86 ms, and the active-folder listing measured p95 2.81 ms.
 The synthetic trace measures each service operation in isolation.
 
+## Shared build cache
+
+Cargo identifies workspace crates by relative path. Worktrees that share one
+`CARGO_TARGET_DIR` can therefore reuse each other's crates and pass tests
+against the wrong source. Record evidence only from a build directory used by a
+single checkout, such as the default `native/target`.
+
+## Release version
+
+The updater compares `CARGO_PKG_VERSION` with the published release. A packaged
+build must carry a version newer than the last Tauri release, or it will install
+that release over itself. Check this before enabling the updater in a package.
+
 ## Command inventory
 
 The 71 rows match the live reference's `generate_handler!` order. Record the
@@ -112,76 +125,76 @@ implementation symbol, focused test, Windows observation and reviewer before
 marking behavior verified. Retained behavior may move behind a direct Rust API
 or an internal UI event.
 
-|  ID | Reference registration                            | Native implementation or disposition   | Evidence                                     | Status            |
-| --: | ------------------------------------------------- | -------------------------------------- | -------------------------------------------- | ----------------- |
-|   1 | `commands::appearance::set_dark_mode`             | `windows::appearance::set_dark_mode`   | Compile verified                             | Service extracted |
-|   2 | `commands::config::read_config`                   | `ConfigService::read_config`           | Profile fixtures                             | Service extracted |
-|   3 | `commands::config::write_config`                  | `ConfigService::write_config`          | Atomic save and legacy fixtures              | Service extracted |
-|   4 | `commands::fs::list_scripts`                      | `scripts::list_scripts`                | Synthetic script fixtures                    | Service extracted |
-|   5 | `commands::fs::run_script`                        | `scripts::run_script`                  | Compile verified                             | Service extracted |
-|   6 | `commands::fs::run_script_capture`                | `scripts::run_script_capture`          | Synthetic command capture                    | Service extracted |
-|   7 | `commands::fs::reveal_path`                       | `scripts::reveal_path`                 | Compile verified                             | Service extracted |
-|   8 | `commands::antigravity::antigravity_usage`        | —                                      | —                                            | Open              |
-|   9 | `commands::claude::claude_usage`                  | —                                      | —                                            | Open              |
-|  10 | `commands::codex::codex_usage`                    | —                                      | —                                            | Open              |
-|  11 | `commands::store::data_dir`                       | `AppPaths::data_dir_string`            | Isolated paths tests                         | Service extracted |
-|  12 | `commands::store::read_quicklinks`                | `StoreService::read_quicklinks`        | Isolated store fixtures                      | Service extracted |
-|  13 | `commands::store::write_quicklinks`               | `StoreService::write_quicklinks`       | Isolated store fixtures                      | Service extracted |
-|  14 | `commands::store::read_notes`                     | `StoreService::read_notes`             | Isolated store fixtures                      | Service extracted |
-|  15 | `commands::store::write_notes`                    | `StoreService::write_notes`            | Isolated store fixtures                      | Service extracted |
-|  16 | `commands::store::read_overrides`                 | `StoreService::read_overrides`         | Isolated store fixtures                      | Service extracted |
-|  17 | `commands::store::write_overrides`                | `StoreService::write_overrides`        | Isolated store fixtures                      | Service extracted |
-|  18 | `commands::store::read_themes`                    | `StoreService::read_themes`            | Isolated store fixtures                      | Service extracted |
-|  19 | `commands::paste::paste_to_previous`              | `Foreground::paste`                    | Native prototype Ctrl+Shift+V                | In progress       |
-|  20 | `commands::permissions::permission_status`        | macOS permissions status               | —                                            | Retired by scope  |
-|  21 | `commands::permissions::open_permission_settings` | macOS privacy panes                    | —                                            | Retired by scope  |
-|  22 | `commands::clipboard::read_clipboard_history`     | `ClipboardDb::read_all`                | Synthetic DPAPI SQLite tests                 | Service extracted |
-|  23 | `commands::clipboard::clear_clipboard_history`    | `ClipboardDb::clear`                   | Synthetic DPAPI SQLite tests                 | Service extracted |
-|  24 | `commands::clipboard::write_clipboard_text`       | `clipboard::write_clipboard_text`      | Compile verified                             | Service extracted |
-|  25 | `commands::rates::get_rates`                      | `RatesService`                         | Injected fetch and stale cache fixtures      | Service extracted |
-|  26 | `commands::explorer::explorer_location`           | `ExplorerSession::capture_hwnd`        | Session and synthetic location tests         | In progress       |
-|  27 | `commands::explorer::list_files_recursive`        | `explorer::list_files_recursive`       | Injected directory tests                     | In progress       |
-|  28 | `commands::launcher::list_apps`                   | `apps::installed_apps`                 | Windows app catalog and search smoke         | In progress       |
-|  29 | `commands::launcher::running_app_paths`           | —                                      | —                                            | Open              |
-|  30 | `commands::launcher::run_app`                     | `apps::launch`                         | Character Map search and launch smoke        | In progress       |
-|  31 | `commands::bookmarks::list_bookmarks`             | `BookmarkService::list_bookmarks`      | Synthetic Chromium and Firefox fixtures      | Service extracted |
-|  32 | `commands::search::search_files`                  | `FileSearchService::search_files`      | FTS5, Everything adapter and walk tests      | In progress       |
-|  33 | `commands::search::file_info`                     | `search::file_info`                    | Synthetic file fixtures                      | Service extracted |
-|  34 | `commands::search::path_icon`                     | `IconService::path_icon`               | Synthetic cache reuse tests                  | Service extracted |
-|  35 | `commands::fs::read_text_preview`                 | `scripts::read_text_preview`           | Synthetic preview tests                      | Service extracted |
-|  36 | `commands::process::list_processes`               | `process::list_processes`              | Windows snapshot smoke                       | Service extracted |
-|  37 | `commands::process::kill_process`                 | `process::kill_process`                | Compile verified                             | Service extracted |
-|  38 | `commands::stats::system_stats`                   | `stats::system_stats`                  | Windows stats smoke                          | Service extracted |
-|  39 | `commands::system::system_action`                 | `system::system_action`                | Compile verified                             | Service extracted |
-|  40 | `commands::audio::list_audio_devices`             | `audio::list_audio_devices`            | Windows Core Audio smoke                     | Service extracted |
-|  41 | `commands::audio::get_volume`                     | `audio::get_volume`                    | Windows Core Audio smoke                     | Service extracted |
-|  42 | `commands::audio::set_volume`                     | `audio::set_volume`                    | Windows Core Audio smoke                     | Service extracted |
-|  43 | `commands::audio::list_audio_sessions`            | `audio::list_audio_sessions`           | Windows Core Audio smoke and GPUI mixer path | In progress       |
-|  44 | `commands::audio::set_audio_session_volume`       | `audio::set_audio_session_volume`      | Windows Core Audio smoke and GPUI mixer path | In progress       |
-|  45 | `commands::audio::toggle_audio_session_mute`      | `audio::toggle_audio_session_mute`     | GPUI mixer path                              | In progress       |
-|  46 | `commands::audio::toggle_mute`                    | `audio::toggle_mute`                   | Compile verified                             | Service extracted |
-|  47 | `commands::monitor_input::cached_monitor_inputs`  | `monitor_input::cached_monitor_inputs` | Capability parser tests                      | Service extracted |
-|  48 | `commands::monitor_input::list_monitor_inputs`    | `monitor_input::list_monitor_inputs`   | Capability parser tests                      | Service extracted |
-|  49 | `commands::monitor_input::set_monitor_input`      | `monitor_input::set_monitor_input`     | Compile verified                             | Service extracted |
-|  50 | `commands::palette_surface::set_palette_surface`  | Onix native surface handoff            | —                                            | Retired by scope  |
-|  51 | `commands::window::resize_palette_window`         | macOS animated Onix resize             | —                                            | Retired by scope  |
-|  52 | `commands::window::set_window_transparency`       | —                                      | —                                            | Open              |
-|  53 | `commands::window_drag::set_window_drag`          | `window_drag::set_window_drag`         | Geometry and overlay tests                   | Service extracted |
-|  54 | `commands::alt_tab::set_per_monitor_alt_tab`      | `alt_tab::set_per_monitor_alt_tab`     | Switcher and selection tests                 | Service extracted |
-|  55 | `commands::alt_tab::set_alt_tab_theme`            | `alt_tab::set_alt_tab_theme`           | Compile verified                             | Service extracted |
-|  56 | `commands::screenshot::start_screenshot`          | `Overlay::start`                       | Synthetic desktop smoke                      | In progress       |
-|  57 | `commands::screenshot::show_screenshot_overlay`   | `show_cloaked`                         | DWM and focus smoke                          | In progress       |
-|  58 | `commands::screenshot::reveal_screenshot_overlay` | `cloak`                                | DWM and focus smoke                          | In progress       |
-|  59 | `commands::screenshot::hide_screenshot_overlay`   | `shell::hide`                          | Escape and recapture smoke                   | In progress       |
-|  60 | `commands::screenshot::finish_screenshot`         | `DesktopFrame::save_and_copy`          | File reservation and stroke tests            | In progress       |
-|  61 | `commands::screenshot::pick_frame_color`          | `DesktopFrame::color`                  | Native raw frame sampling                    | In progress       |
-|  62 | `commands::screenshot::cancel_screenshot`         | `Overlay::cancel`                      | Escape and recapture smoke                   | In progress       |
-|  63 | `commands::shortcuts::set_global_hotkey`          | `RegisterHotKey via global-hotkey`     | Fixed Ctrl+Space smoke                       | In progress       |
-|  64 | `commands::shortcuts::set_screenshot_hotkey`      | `RegisterHotKey via global-hotkey`     | Fixed Insert smoke                           | In progress       |
-|  65 | `commands::shortcuts::set_command_hotkey`         | —                                      | —                                            | Open              |
-|  66 | `set_autostart`                                   | —                                      | —                                            | Open              |
-|  67 | `get_autostart`                                   | —                                      | —                                            | Open              |
-|  68 | `set_game_mode`                                   | —                                      | —                                            | Open              |
-|  69 | `resize_palette`                                  | Wayland layer-shell sizing             | —                                            | Retired by scope  |
-|  70 | `recenter_palette`                                | —                                      | —                                            | Open              |
-|  71 | `env_info`                                        | —                                      | —                                            | Open              |
+|  ID | Reference registration                            | Native implementation or disposition          | Evidence                                      | Status            |
+| --: | ------------------------------------------------- | --------------------------------------------- | --------------------------------------------- | ----------------- |
+|   1 | `commands::appearance::set_dark_mode`             | `windows::appearance::set_dark_mode`          | Compile verified                              | Service extracted |
+|   2 | `commands::config::read_config`                   | `ConfigService::read_config`                  | Profile fixtures                              | Service extracted |
+|   3 | `commands::config::write_config`                  | `ConfigService::write_config`                 | Atomic save and legacy fixtures               | Service extracted |
+|   4 | `commands::fs::list_scripts`                      | `scripts::list_scripts`                       | Synthetic script fixtures                     | Service extracted |
+|   5 | `commands::fs::run_script`                        | `scripts::run_script`                         | Compile verified                              | Service extracted |
+|   6 | `commands::fs::run_script_capture`                | `scripts::run_script_capture`                 | Synthetic command capture                     | Service extracted |
+|   7 | `commands::fs::reveal_path`                       | `scripts::reveal_path`                        | Compile verified                              | Service extracted |
+|   8 | `commands::antigravity::antigravity_usage`        | `usage::antigravity::fetch_antigravity_usage` | Synthetic CLI output tests                    | Service extracted |
+|   9 | `commands::claude::claude_usage`                  | `usage::claude::fetch_claude_usage`           | Synthetic credentials and local HTTP fixtures | Service extracted |
+|  10 | `commands::codex::codex_usage`                    | `usage::codex::fetch_codex_usage`             | Synthetic credentials and local HTTP fixtures | Service extracted |
+|  11 | `commands::store::data_dir`                       | `AppPaths::data_dir_string`                   | Isolated paths tests                          | Service extracted |
+|  12 | `commands::store::read_quicklinks`                | `StoreService::read_quicklinks`               | Isolated store fixtures                       | Service extracted |
+|  13 | `commands::store::write_quicklinks`               | `StoreService::write_quicklinks`              | Isolated store fixtures                       | Service extracted |
+|  14 | `commands::store::read_notes`                     | `StoreService::read_notes`                    | Isolated store fixtures                       | Service extracted |
+|  15 | `commands::store::write_notes`                    | `StoreService::write_notes`                   | Isolated store fixtures                       | Service extracted |
+|  16 | `commands::store::read_overrides`                 | `StoreService::read_overrides`                | Isolated store fixtures                       | Service extracted |
+|  17 | `commands::store::write_overrides`                | `StoreService::write_overrides`               | Isolated store fixtures                       | Service extracted |
+|  18 | `commands::store::read_themes`                    | `StoreService::read_themes`                   | Isolated store fixtures                       | Service extracted |
+|  19 | `commands::paste::paste_to_previous`              | `Foreground::paste`                           | Native prototype Ctrl+Shift+V                 | In progress       |
+|  20 | `commands::permissions::permission_status`        | macOS permissions status                      | —                                             | Retired by scope  |
+|  21 | `commands::permissions::open_permission_settings` | macOS privacy panes                           | —                                             | Retired by scope  |
+|  22 | `commands::clipboard::read_clipboard_history`     | `ClipboardDb::read_all`                       | Synthetic DPAPI SQLite tests                  | Service extracted |
+|  23 | `commands::clipboard::clear_clipboard_history`    | `ClipboardDb::clear`                          | Synthetic DPAPI SQLite tests                  | Service extracted |
+|  24 | `commands::clipboard::write_clipboard_text`       | `clipboard::write_clipboard_text`             | Compile verified                              | Service extracted |
+|  25 | `commands::rates::get_rates`                      | `RatesService`                                | Injected fetch and stale cache fixtures       | Service extracted |
+|  26 | `commands::explorer::explorer_location`           | `ExplorerSession::capture_hwnd`               | Session and synthetic location tests          | In progress       |
+|  27 | `commands::explorer::list_files_recursive`        | `explorer::list_files_recursive`              | Injected directory tests                      | In progress       |
+|  28 | `commands::launcher::list_apps`                   | `apps::installed_apps`                        | Windows app catalog and search smoke          | In progress       |
+|  29 | `commands::launcher::running_app_paths`           | —                                             | —                                             | Open              |
+|  30 | `commands::launcher::run_app`                     | `apps::launch`                                | Character Map search and launch smoke         | In progress       |
+|  31 | `commands::bookmarks::list_bookmarks`             | `BookmarkService::list_bookmarks`             | Synthetic Chromium and Firefox fixtures       | Service extracted |
+|  32 | `commands::search::search_files`                  | `FileSearchService::search_files`             | FTS5, Everything adapter and walk tests       | In progress       |
+|  33 | `commands::search::file_info`                     | `search::file_info`                           | Synthetic file fixtures                       | Service extracted |
+|  34 | `commands::search::path_icon`                     | `IconService::path_icon`                      | Synthetic cache reuse tests                   | Service extracted |
+|  35 | `commands::fs::read_text_preview`                 | `scripts::read_text_preview`                  | Synthetic preview tests                       | Service extracted |
+|  36 | `commands::process::list_processes`               | `process::list_processes`                     | Windows snapshot smoke                        | Service extracted |
+|  37 | `commands::process::kill_process`                 | `process::kill_process`                       | Compile verified                              | Service extracted |
+|  38 | `commands::stats::system_stats`                   | `stats::system_stats`                         | Windows stats smoke                           | Service extracted |
+|  39 | `commands::system::system_action`                 | `system::system_action`                       | Compile verified                              | Service extracted |
+|  40 | `commands::audio::list_audio_devices`             | `audio::list_audio_devices`                   | Windows Core Audio smoke                      | Service extracted |
+|  41 | `commands::audio::get_volume`                     | `audio::get_volume`                           | Windows Core Audio smoke                      | Service extracted |
+|  42 | `commands::audio::set_volume`                     | `audio::set_volume`                           | Windows Core Audio smoke                      | Service extracted |
+|  43 | `commands::audio::list_audio_sessions`            | `audio::list_audio_sessions`                  | Windows Core Audio smoke and GPUI mixer path  | In progress       |
+|  44 | `commands::audio::set_audio_session_volume`       | `audio::set_audio_session_volume`             | Windows Core Audio smoke and GPUI mixer path  | In progress       |
+|  45 | `commands::audio::toggle_audio_session_mute`      | `audio::toggle_audio_session_mute`            | GPUI mixer path                               | In progress       |
+|  46 | `commands::audio::toggle_mute`                    | `audio::toggle_mute`                          | Compile verified                              | Service extracted |
+|  47 | `commands::monitor_input::cached_monitor_inputs`  | `monitor_input::cached_monitor_inputs`        | Capability parser tests                       | Service extracted |
+|  48 | `commands::monitor_input::list_monitor_inputs`    | `monitor_input::list_monitor_inputs`          | Capability parser tests                       | Service extracted |
+|  49 | `commands::monitor_input::set_monitor_input`      | `monitor_input::set_monitor_input`            | Compile verified                              | Service extracted |
+|  50 | `commands::palette_surface::set_palette_surface`  | Onix native surface handoff                   | —                                             | Retired by scope  |
+|  51 | `commands::window::resize_palette_window`         | macOS animated Onix resize                    | —                                             | Retired by scope  |
+|  52 | `commands::window::set_window_transparency`       | `shell::set_transparency`                     | Layered composition probe                     | In progress       |
+|  53 | `commands::window_drag::set_window_drag`          | `window_drag::set_window_drag`                | Geometry and overlay tests                    | Service extracted |
+|  54 | `commands::alt_tab::set_per_monitor_alt_tab`      | `alt_tab::set_per_monitor_alt_tab`            | Switcher and selection tests                  | Service extracted |
+|  55 | `commands::alt_tab::set_alt_tab_theme`            | `alt_tab::set_alt_tab_theme`                  | Compile verified                              | Service extracted |
+|  56 | `commands::screenshot::start_screenshot`          | `Overlay::start`                              | Synthetic desktop smoke                       | In progress       |
+|  57 | `commands::screenshot::show_screenshot_overlay`   | `show_cloaked`                                | DWM and focus smoke                           | In progress       |
+|  58 | `commands::screenshot::reveal_screenshot_overlay` | `cloak`                                       | DWM and focus smoke                           | In progress       |
+|  59 | `commands::screenshot::hide_screenshot_overlay`   | `shell::hide`                                 | Escape and recapture smoke                    | In progress       |
+|  60 | `commands::screenshot::finish_screenshot`         | `DesktopFrame::save_and_copy`                 | File reservation and stroke tests             | In progress       |
+|  61 | `commands::screenshot::pick_frame_color`          | `DesktopFrame::color`                         | Native raw frame sampling                     | In progress       |
+|  62 | `commands::screenshot::cancel_screenshot`         | `Overlay::cancel`                             | Escape and recapture smoke                    | In progress       |
+|  63 | `commands::shortcuts::set_global_hotkey`          | `Hotkeys::set_global`                         | Transactional binding tests                   | In progress       |
+|  64 | `commands::shortcuts::set_screenshot_hotkey`      | `Hotkeys::set_screenshot`                     | Transactional binding tests                   | In progress       |
+|  65 | `commands::shortcuts::set_command_hotkey`         | `Hotkeys::set_command`                        | Transactional binding tests                   | In progress       |
+|  66 | `set_autostart`                                   | `Autostart::set`                              | Throwaway registry key tests                  | Service extracted |
+|  67 | `get_autostart`                                   | `Autostart::is_enabled`                       | Throwaway registry key tests                  | Service extracted |
+|  68 | `set_game_mode`                                   | —                                             | —                                             | Open              |
+|  69 | `resize_palette`                                  | Wayland layer-shell sizing                    | —                                             | Retired by scope  |
+|  70 | `recenter_palette`                                | —                                             | —                                             | Open              |
+|  71 | `env_info`                                        | —                                             | —                                             | Open              |

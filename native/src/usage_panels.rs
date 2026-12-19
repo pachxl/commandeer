@@ -1,0 +1,1687 @@
+//! Claude, Codex, Antigravity and System Stats panels rendered between the
+//! palette results and footer, with the reference focus-gated polling rules.
+//!
+//! The entity owns only display state. Command I/O, credential lookup, caching
+//! and backoff live in `commandeer_usage` and run on the GPUI background
+//! executor. A visibility generation guards every in-flight task so late
+//! results from a previous palette visibility session are dropped.
+
+use std::{sync::Arc, time::Duration};
+
+use commandeer_usage::{
+    AntigravityUsage, ClaudeLimit, ClaudeUsage, CodexUsage, FileStore, UsageContext, UsageSession,
+    format::{
+        StatLevel, format_duration_ms, format_gb, format_reset_epoch, format_reset_iso,
+        group_label, normalized_percent, plan_label, stat_level, window_label,
+    },
+};
+use commandeer_windows::stats::{self, SystemStats};
+use gpui::{
+    AnyView, App, Context, Div, FontWeight, Render, Rgba, Role, SharedString, Stateful, Task,
+    TimedTransformation, Transformation, Window, div, prelude::*, px, relative, svg,
+};
+
+use crate::theme::PaletteTheme;
+
+const MONO_11_LINE: f32 = 13.0;
+const MONO_10_LINE: f32 = 12.0;
+const MONO_9_LINE: f32 = 11.0;
+
+const PANEL_BORDER: f32 = 1.0;
+const PANEL_PAD_TOP: f32 = 8.0;
+const PANEL_PAD_BOTTOM: f32 = 10.0;
+const PANEL_CHROME: f32 = PANEL_BORDER + PANEL_PAD_TOP + PANEL_PAD_BOTTOM;
+const PANEL_GAP: f32 = 8.0;
+const PANEL_HEADER_H: f32 = 13.0;
+
+const LIMIT_HEADER_H: f32 = 13.0;
+const LIMIT_HEADER_GAP: f32 = 4.0;
+const LIMIT_TRACK_H: f32 = 4.0;
+const LIMIT_ROW_H: f32 = LIMIT_HEADER_H + LIMIT_HEADER_GAP + LIMIT_TRACK_H;
+const LIMIT_GAP: f32 = 10.0;
+
+const RATE_NOTICE_H: f32 = 2.0 + MONO_10_LINE + 2.0;
+const ERROR_NOTICE_H: f32 = 4.0 + 15.0 + 4.0;
+const EMPTY_NOTICE_H: f32 = 4.0 + MONO_11_LINE + 4.0;
+const CREDITS_H: f32 = MONO_10_LINE;
+
+const STATS_PANEL_H: f32 = PANEL_CHROME + PANEL_HEADER_H + LIMIT_HEADER_GAP + LIMIT_TRACK_H;
+
+const TRACK_BG: Rgba = Rgba {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 0.06,
+};
+
+const COLOR_BLUE: Rgba = Rgba {
+    r: 74.0 / 255.0,
+    g: 158.0 / 255.0,
+    b: 1.0,
+    a: 1.0,
+};
+const COLOR_YELLOW: Rgba = Rgba {
+    r: 245.0 / 255.0,
+    g: 197.0 / 255.0,
+    b: 66.0 / 255.0,
+    a: 1.0,
+};
+const COLOR_RED: Rgba = Rgba {
+    r: 247.0 / 255.0,
+    g: 72.0 / 255.0,
+    b: 79.0 / 255.0,
+    a: 1.0,
+};
+const COLOR_ERROR_TEXT: Rgba = Rgba {
+    r: 247.0 / 255.0,
+    g: 118.0 / 255.0,
+    b: 142.0 / 255.0,
+    a: 1.0,
+};
+const STAT_HEALTHY: Rgba = Rgba {
+    r: 48.0 / 255.0,
+    g: 209.0 / 255.0,
+    b: 88.0 / 255.0,
+    a: 1.0,
+};
+const STAT_WARNING: Rgba = Rgba {
+    r: 1.0,
+    g: 159.0 / 255.0,
+    b: 10.0 / 255.0,
+    a: 1.0,
+};
+const STAT_CRITICAL: Rgba = Rgba {
+    r: 1.0,
+    g: 69.0 / 255.0,
+    b: 58.0 / 255.0,
+    a: 1.0,
+};
+
+const SPINNER_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>"##;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PanelVisibility {
+    pub claude: bool,
+    pub codex: bool,
+    pub antigravity: bool,
+    pub system_stats: bool,
+}
+
+impl Default for PanelVisibility {
+    fn default() -> Self {
+        Self {
+            claude: false,
+            codex: false,
+            antigravity: false,
+            system_stats: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrafficColor {
+    Blue,
+    Yellow,
+    Red,
+}
+
+impl TrafficColor {
+    fn rgba(self) -> Rgba {
+        match self {
+            Self::Blue => COLOR_BLUE,
+            Self::Yellow => COLOR_YELLOW,
+            Self::Red => COLOR_RED,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LimitView {
+    label: String,
+    percent: u8,
+    reset: String,
+    color: TrafficColor,
+    description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ClaudeView {
+    loading: bool,
+    limits: Vec<LimitView>,
+    rate_notice: Option<String>,
+    error_notice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct CodexView {
+    loading: bool,
+    plan: Option<String>,
+    limits: Vec<LimitView>,
+    credits: Option<String>,
+    rate_notice: Option<String>,
+    error_notice: Option<String>,
+    empty_notice: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct AntigravityView {
+    loading: bool,
+    limits: Vec<LimitView>,
+    error_notice: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct StatCellView {
+    id: &'static str,
+    label: &'static str,
+    percent: Option<u8>,
+    detail: Option<String>,
+    level: StatLevel,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct StatsView {
+    cells: Vec<StatCellView>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Views {
+    claude: Option<ClaudeView>,
+    codex: Option<CodexView>,
+    antigravity: Option<AntigravityView>,
+    system_stats: Option<StatsView>,
+}
+
+fn with_alpha(color: Rgba, factor: f32) -> Rgba {
+    Rgba {
+        a: (color.a * factor).clamp(0.0, 1.0),
+        ..color
+    }
+}
+
+fn stat_color(level: StatLevel) -> Rgba {
+    match level {
+        StatLevel::Pending | StatLevel::Healthy => STAT_HEALTHY,
+        StatLevel::Warning => STAT_WARNING,
+        StatLevel::Critical => STAT_CRITICAL,
+    }
+}
+
+fn clamp_round_percent(value: f64) -> u8 {
+    if !value.is_finite() {
+        return 0;
+    }
+    value.round().clamp(0.0, 100.0) as u8
+}
+
+fn claude_limit_label(limit: &ClaudeLimit) -> String {
+    match limit.kind.as_str() {
+        "session" => "Current session".to_owned(),
+        "weekly_all" => "Current week (all models)".to_owned(),
+        _ => {
+            let model = limit
+                .scope
+                .as_ref()
+                .and_then(|scope| scope.model.as_ref())
+                .and_then(|model| model.display_name.as_deref())
+                .filter(|name| !name.is_empty());
+            match model {
+                Some(model) => format!("Current week ({model})"),
+                None => "Current week".to_owned(),
+            }
+        }
+    }
+}
+
+fn claude_limit_view(limit: &ClaudeLimit, now: u64) -> LimitView {
+    let percent = clamp_round_percent(limit.percent);
+    let color =
+        if limit.severity == "error" || limit.severity == "exceeded" || limit.percent >= 90.0 {
+            TrafficColor::Red
+        } else if limit.severity == "warning" || limit.percent >= 75.0 {
+            TrafficColor::Yellow
+        } else {
+            TrafficColor::Blue
+        };
+    LimitView {
+        label: claude_limit_label(limit),
+        percent,
+        reset: format_reset_iso(&limit.resets_at, now),
+        color,
+        description: None,
+    }
+}
+
+fn codex_period_label(window: &commandeer_usage::CodexRateLimitWindow) -> String {
+    let seconds = window.limit_window_seconds.unwrap_or(0);
+    if seconds == 0 {
+        return "usage".to_owned();
+    }
+    if seconds <= 6 * 60 * 60 {
+        return "session".to_owned();
+    }
+    if (6 * 24 * 60 * 60..=8 * 24 * 60 * 60).contains(&seconds) {
+        return "week".to_owned();
+    }
+    if seconds.is_multiple_of(24 * 60 * 60) {
+        return format!("{} days", seconds / (24 * 60 * 60));
+    }
+    if seconds.is_multiple_of(60 * 60) {
+        return format!("{} hours", seconds / (60 * 60));
+    }
+    "usage".to_owned()
+}
+
+fn codex_limit_views(data: &CodexUsage, now: u64) -> Vec<LimitView> {
+    let mut views = Vec::new();
+    let Some(rate_limit) = &data.rate_limit else {
+        return views;
+    };
+    for window in [&rate_limit.primary_window, &rate_limit.secondary_window] {
+        let Some(window) = window else {
+            continue;
+        };
+        let period = codex_period_label(window);
+        let label = if period == "session" {
+            "Current session".to_owned()
+        } else if period == "week" {
+            "Current week".to_owned()
+        } else {
+            "Current usage".to_owned()
+        };
+        let percent = window.used_percent.min(100) as u8;
+        let exceeded = rate_limit.limit_reached || !rate_limit.allowed;
+        let color = if exceeded || percent >= 90 {
+            TrafficColor::Red
+        } else if percent >= 75 {
+            TrafficColor::Yellow
+        } else {
+            TrafficColor::Blue
+        };
+        views.push(LimitView {
+            label,
+            percent,
+            reset: format_reset_epoch(window.reset_at, now),
+            color,
+            description: None,
+        });
+    }
+    views
+}
+
+fn antigravity_limit_views(usage: &AntigravityUsage, now: u64) -> Vec<LimitView> {
+    let mut views = Vec::new();
+    for group in &usage.groups {
+        let group_label_text = group_label(&group.name);
+        for limit in &group.limits {
+            let percent = clamp_round_percent(limit.percent_used);
+            let color = if percent >= 90 {
+                TrafficColor::Red
+            } else if percent >= 75 {
+                TrafficColor::Yellow
+            } else {
+                TrafficColor::Blue
+            };
+            views.push(LimitView {
+                label: format!("{group_label_text} · {}", window_label(&limit.window)),
+                percent,
+                reset: format_reset_iso(&limit.resets_at, now),
+                color,
+                description: (!group.models.is_empty()).then(|| group.models.clone()),
+            });
+        }
+    }
+    views
+}
+
+fn rate_notice(rate_limited_until: u64, now: u64) -> Option<String> {
+    (rate_limited_until > now).then(|| {
+        format!(
+            "Rate limited — retrying in {}",
+            format_duration_ms(rate_limited_until as i128 - now as i128)
+        )
+    })
+}
+
+fn codex_credits_text(data: &CodexUsage) -> Option<String> {
+    let credits = data.credits.as_ref()?;
+    if credits.unlimited {
+        return Some("Credits: unlimited".to_owned());
+    }
+    if credits.has_credits
+        && let Some(balance) = credits
+            .balance
+            .as_deref()
+            .filter(|balance| !balance.is_empty())
+    {
+        return Some(format!("Credits: {balance}"));
+    }
+    None
+}
+
+fn stat_cells(stats: Option<&SystemStats>) -> Vec<StatCellView> {
+    let ram_detail = stats.filter(|stats| stats.mem_total > 0).map(|stats| {
+        format!(
+            "{}/{} GB",
+            format_gb(stats.mem_used),
+            format_gb(stats.mem_total)
+        )
+    });
+    let cell =
+        |id: &'static str, label: &'static str, value: Option<f32>, detail: Option<String>| {
+            let percent = value.and_then(normalized_percent);
+            let level = percent.map_or(StatLevel::Pending, stat_level);
+            StatCellView {
+                id,
+                label,
+                percent,
+                detail,
+                level,
+            }
+        };
+    vec![
+        cell("cpu", "CPU", stats.map(|stats| stats.cpu), None),
+        cell(
+            "ram",
+            "RAM",
+            stats.map(|stats| stats.mem_percent),
+            ram_detail,
+        ),
+        cell("gpu", "GPU", stats.and_then(|stats| stats.gpu), None),
+    ]
+}
+
+fn panel_height(children: &[f32]) -> f32 {
+    if children.is_empty() {
+        return 0.0;
+    }
+    PANEL_CHROME
+        + children.iter().sum::<f32>()
+        + PANEL_GAP * (children.len().saturating_sub(1)) as f32
+}
+
+fn limits_height(count: usize) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    LIMIT_ROW_H * count as f32 + LIMIT_GAP * (count - 1) as f32
+}
+
+fn claude_height(view: &ClaudeView) -> f32 {
+    let mut children = vec![PANEL_HEADER_H];
+    if !view.limits.is_empty() {
+        children.push(limits_height(view.limits.len()));
+    }
+    if view.rate_notice.is_some() {
+        children.push(RATE_NOTICE_H);
+    }
+    if view.error_notice.is_some() {
+        children.push(ERROR_NOTICE_H);
+    }
+    panel_height(&children)
+}
+
+fn codex_height(view: &CodexView) -> f32 {
+    let mut children = vec![PANEL_HEADER_H];
+    if !view.limits.is_empty() {
+        children.push(limits_height(view.limits.len()));
+    }
+    if view.credits.is_some() {
+        children.push(CREDITS_H);
+    }
+    if view.rate_notice.is_some() {
+        children.push(RATE_NOTICE_H);
+    }
+    if view.error_notice.is_some() {
+        children.push(ERROR_NOTICE_H);
+    }
+    if view.empty_notice {
+        children.push(EMPTY_NOTICE_H);
+    }
+    panel_height(&children)
+}
+
+fn antigravity_height(view: &AntigravityView) -> f32 {
+    let mut children = vec![PANEL_HEADER_H];
+    if !view.limits.is_empty() {
+        children.push(limits_height(view.limits.len()));
+    }
+    if view.error_notice.is_some() {
+        children.push(ERROR_NOTICE_H);
+    }
+    panel_height(&children)
+}
+
+pub struct UsagePanels {
+    session: UsageSession,
+    stats_source: Arc<dyn Fn() -> SystemStats + Send + Sync>,
+    visibility: PanelVisibility,
+    palette_visible: bool,
+    theme: PaletteTheme,
+    now: u64,
+    claude_loading: bool,
+    codex_loading: bool,
+    antigravity_loading: bool,
+    claude_in_flight: bool,
+    codex_in_flight: bool,
+    antigravity_in_flight: bool,
+    claude_generation: u64,
+    codex_generation: u64,
+    antigravity_generation: u64,
+    stats_generation: u64,
+    claude_task: Option<Task<()>>,
+    codex_task: Option<Task<()>>,
+    antigravity_task: Option<Task<()>>,
+    stats_task: Option<Task<()>>,
+    clock_task: Option<Task<()>>,
+    stats: Option<SystemStats>,
+    last_views: Option<Views>,
+}
+
+impl UsagePanels {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let paths = crate::profile::paths();
+        let context = UsageContext::system_defaults(paths.cache_dir.clone());
+        let store = Arc::new(FileStore::open(paths.data_dir.join("usage-cache.json")));
+        let session = UsageSession::new(context, Some(store));
+        let stats_source: Arc<dyn Fn() -> SystemStats + Send + Sync> =
+            Arc::new(stats::system_stats);
+        Self::new_with(cx, session, stats_source)
+    }
+
+    pub fn new_with(
+        _cx: &mut Context<Self>,
+        session: UsageSession,
+        stats_source: Arc<dyn Fn() -> SystemStats + Send + Sync>,
+    ) -> Self {
+        let now = session.now_ms();
+        let claude_loading = session.claude_initial_loading(now);
+        let codex_loading = session.codex_initial_loading(now);
+        let antigravity_loading = session.antigravity_initial_loading(now);
+        let mut panels = Self {
+            session,
+            stats_source,
+            visibility: PanelVisibility::default(),
+            palette_visible: false,
+            theme: PaletteTheme::default(),
+            now,
+            claude_loading,
+            codex_loading,
+            antigravity_loading,
+            claude_in_flight: false,
+            codex_in_flight: false,
+            antigravity_in_flight: false,
+            claude_generation: 0,
+            codex_generation: 0,
+            antigravity_generation: 0,
+            stats_generation: 0,
+            claude_task: None,
+            codex_task: None,
+            antigravity_task: None,
+            stats_task: None,
+            clock_task: None,
+            stats: None,
+            last_views: None,
+        };
+        let initial = panels.views();
+        panels.last_views = Some(initial);
+        panels
+    }
+
+    pub fn set_visible(&mut self, visibility: PanelVisibility, cx: &mut Context<Self>) {
+        if self.visibility == visibility {
+            return;
+        }
+        let previous = self.visibility;
+        self.visibility = visibility;
+        if previous.claude && !visibility.claude {
+            self.deactivate_claude();
+            self.session.reset_claude_ephemeral();
+        } else if self.palette_visible && !previous.claude && visibility.claude {
+            self.now = self.session.now_ms();
+            self.activate_claude(cx);
+        }
+        if previous.codex && !visibility.codex {
+            self.deactivate_codex();
+            self.session.reset_codex_ephemeral();
+        } else if self.palette_visible && !previous.codex && visibility.codex {
+            self.now = self.session.now_ms();
+            self.activate_codex(cx);
+        }
+        if previous.antigravity && !visibility.antigravity {
+            self.deactivate_antigravity();
+        } else if self.palette_visible && !previous.antigravity && visibility.antigravity {
+            self.now = self.session.now_ms();
+            self.activate_antigravity(cx);
+        }
+        if previous.system_stats && !visibility.system_stats {
+            self.deactivate_stats();
+            self.stats = None;
+        } else if self.palette_visible && !previous.system_stats && visibility.system_stats {
+            self.now = self.session.now_ms();
+            self.activate_stats(cx);
+        }
+        if self.palette_visible {
+            self.ensure_clock(cx);
+        }
+        self.notify_if_changed(cx);
+    }
+
+    pub fn set_palette_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.palette_visible == visible {
+            return;
+        }
+        self.palette_visible = visible;
+        if visible {
+            self.now = self.session.now_ms();
+            if self.visibility.claude {
+                self.activate_claude(cx);
+            }
+            if self.visibility.codex {
+                self.activate_codex(cx);
+            }
+            if self.visibility.antigravity {
+                self.activate_antigravity(cx);
+            }
+            if self.visibility.system_stats {
+                self.activate_stats(cx);
+            }
+            self.ensure_clock(cx);
+        } else {
+            self.deactivate_claude();
+            self.deactivate_codex();
+            self.deactivate_antigravity();
+            self.deactivate_stats();
+            self.clock_task = None;
+        }
+        self.notify_if_changed(cx);
+    }
+
+    pub fn set_theme(&mut self, theme: PaletteTheme, cx: &mut Context<Self>) {
+        let changed = self.theme.background != theme.background
+            || self.theme.foreground != theme.foreground
+            || self.theme.muted != theme.muted
+            || self.theme.accent != theme.accent
+            || self.theme.divider != theme.divider
+            || self.theme.border != theme.border;
+        if !changed {
+            return;
+        }
+        self.theme = theme;
+        cx.notify();
+    }
+
+    pub fn height(&self) -> f32 {
+        let views = self.views();
+        let mut height = 0.0;
+        if let Some(view) = &views.claude {
+            height += claude_height(view);
+        }
+        if let Some(view) = &views.codex {
+            height += codex_height(view);
+        }
+        if let Some(view) = &views.antigravity {
+            height += antigravity_height(view);
+        }
+        if views.system_stats.is_some() {
+            height += STATS_PANEL_H;
+        }
+        height
+    }
+
+    fn views(&self) -> Views {
+        Views {
+            claude: self.claude_view(),
+            codex: self.codex_view(),
+            antigravity: self.antigravity_view(),
+            system_stats: self.stats_view(),
+        }
+    }
+
+    fn claude_view(&self) -> Option<ClaudeView> {
+        if !self.visibility.claude {
+            return None;
+        }
+        let limits: Vec<LimitView> = self
+            .session
+            .claude_cache()
+            .map(|cache| {
+                cache
+                    .limits
+                    .iter()
+                    .map(|limit| claude_limit_view(limit, self.now))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let notice = rate_notice(self.session.claude_rate_limited_until(), self.now);
+        let error = self
+            .session
+            .claude_error()
+            .filter(|error| !error.is_empty());
+        let error_notice = error
+            .filter(|_| notice.is_none() && limits.is_empty())
+            .map(str::to_owned);
+        Some(ClaudeView {
+            loading: self.claude_loading,
+            limits,
+            rate_notice: notice,
+            error_notice,
+        })
+    }
+
+    fn codex_view(&self) -> Option<CodexView> {
+        if !self.visibility.codex {
+            return None;
+        }
+        let cache = self.session.codex_cache();
+        let limits = cache
+            .map(|cache| codex_limit_views(&cache.data, self.now))
+            .unwrap_or_default();
+        let plan = cache
+            .and_then(|cache| cache.data.plan_type.as_deref())
+            .filter(|plan| !plan.is_empty())
+            .map(plan_label);
+        let credits = cache.and_then(|cache| codex_credits_text(&cache.data));
+        let notice = rate_notice(self.session.codex_rate_limited_until(), self.now);
+        let error = self.session.codex_error().filter(|error| !error.is_empty());
+        let error_notice = error
+            .filter(|_| notice.is_none() && limits.is_empty())
+            .map(str::to_owned);
+        let has_error = error.is_some();
+        let empty_notice =
+            !has_error && limits.is_empty() && !self.codex_loading && notice.is_none();
+        Some(CodexView {
+            loading: self.codex_loading,
+            plan,
+            limits,
+            credits,
+            rate_notice: notice,
+            error_notice,
+            empty_notice,
+        })
+    }
+
+    fn antigravity_view(&self) -> Option<AntigravityView> {
+        if !self.visibility.antigravity {
+            return None;
+        }
+        let cache = self.session.antigravity_cache();
+        let has_groups = cache.is_some_and(|cache| !cache.groups.is_empty());
+        let limits = cache
+            .map(|cache| {
+                antigravity_limit_views(
+                    &AntigravityUsage {
+                        groups: cache.groups.clone(),
+                    },
+                    self.now,
+                )
+            })
+            .unwrap_or_default();
+        let error = self
+            .session
+            .antigravity_error()
+            .filter(|error| !error.is_empty());
+        let error_notice = error.filter(|_| !has_groups).map(str::to_owned);
+        Some(AntigravityView {
+            loading: self.antigravity_loading,
+            limits,
+            error_notice,
+        })
+    }
+
+    fn stats_view(&self) -> Option<StatsView> {
+        self.visibility.system_stats.then(|| StatsView {
+            cells: stat_cells(self.stats.as_ref()),
+        })
+    }
+
+    fn notify_if_changed(&mut self, cx: &mut Context<Self>) {
+        let views = self.views();
+        if self.last_views.as_ref() != Some(&views) {
+            self.last_views = Some(views);
+            cx.notify();
+        }
+    }
+
+    fn activate_claude(&mut self, cx: &mut Context<Self>) {
+        self.claude_generation = self.claude_generation.wrapping_add(1);
+        let generation = self.claude_generation;
+        self.claude_in_flight = false;
+        self.claude_task = None;
+        self.refresh_claude(generation, cx);
+    }
+
+    fn deactivate_claude(&mut self) {
+        self.claude_generation = self.claude_generation.wrapping_add(1);
+        self.claude_task = None;
+        self.claude_in_flight = false;
+        self.claude_loading = false;
+    }
+
+    fn refresh_claude(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if self.claude_in_flight {
+            return;
+        }
+        self.now = self.session.now_ms();
+        if self.now < self.session.claude_next_allowed_at() {
+            self.claude_loading = false;
+            return;
+        }
+        self.claude_loading = true;
+        self.claude_in_flight = true;
+        let context = self.session.context().clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { commandeer_usage::claude::fetch_claude_usage(&context) });
+        let listener = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| this.finish_claude(generation, result, cx));
+        });
+        self.claude_task = Some(listener);
+    }
+
+    fn finish_claude(
+        &mut self,
+        generation: u64,
+        result: Result<ClaudeUsage, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.claude_generation || !self.palette_visible || !self.visibility.claude
+        {
+            return;
+        }
+        self.claude_in_flight = false;
+        self.claude_loading = false;
+        self.session.complete_claude(result);
+        self.now = self.session.now_ms();
+        self.notify_if_changed(cx);
+    }
+
+    fn activate_codex(&mut self, cx: &mut Context<Self>) {
+        self.codex_generation = self.codex_generation.wrapping_add(1);
+        let generation = self.codex_generation;
+        self.codex_in_flight = false;
+        self.codex_task = None;
+        self.refresh_codex(generation, cx);
+    }
+
+    fn deactivate_codex(&mut self) {
+        self.codex_generation = self.codex_generation.wrapping_add(1);
+        self.codex_task = None;
+        self.codex_in_flight = false;
+        self.codex_loading = false;
+    }
+
+    fn refresh_codex(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if self.codex_in_flight {
+            return;
+        }
+        self.now = self.session.now_ms();
+        if self.now < self.session.codex_next_allowed_at() {
+            self.codex_loading = false;
+            return;
+        }
+        self.session.begin_codex_refresh();
+        self.codex_loading = true;
+        self.codex_in_flight = true;
+        let context = self.session.context().clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { commandeer_usage::codex::fetch_codex_usage(&context) });
+        let listener = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| this.finish_codex(generation, result, cx));
+        });
+        self.codex_task = Some(listener);
+    }
+
+    fn finish_codex(
+        &mut self,
+        generation: u64,
+        result: Result<CodexUsage, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.codex_generation || !self.palette_visible || !self.visibility.codex {
+            return;
+        }
+        self.codex_in_flight = false;
+        self.codex_loading = false;
+        self.session.complete_codex(result);
+        self.now = self.session.now_ms();
+        self.notify_if_changed(cx);
+    }
+
+    fn activate_antigravity(&mut self, cx: &mut Context<Self>) {
+        self.antigravity_generation = self.antigravity_generation.wrapping_add(1);
+        let generation = self.antigravity_generation;
+        self.antigravity_in_flight = false;
+        self.antigravity_task = None;
+        self.refresh_antigravity(generation, cx);
+    }
+
+    fn deactivate_antigravity(&mut self) {
+        self.antigravity_generation = self.antigravity_generation.wrapping_add(1);
+        self.antigravity_task = None;
+        self.antigravity_in_flight = false;
+        self.antigravity_loading = false;
+    }
+
+    fn refresh_antigravity(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if self.antigravity_in_flight {
+            return;
+        }
+        self.now = self.session.now_ms();
+        if self.now < self.session.antigravity_next_allowed_at() {
+            self.antigravity_loading = false;
+            return;
+        }
+        self.antigravity_loading = true;
+        self.antigravity_in_flight = true;
+        let context = self.session.context().clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { commandeer_usage::antigravity::fetch_antigravity_usage(&context) });
+        let listener = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_antigravity(generation, result, cx)
+            });
+        });
+        self.antigravity_task = Some(listener);
+    }
+
+    fn finish_antigravity(
+        &mut self,
+        generation: u64,
+        result: Result<AntigravityUsage, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.antigravity_generation
+            || !self.palette_visible
+            || !self.visibility.antigravity
+        {
+            return;
+        }
+        self.antigravity_in_flight = false;
+        self.antigravity_loading = false;
+        self.session.complete_antigravity(result);
+        self.now = self.session.now_ms();
+        self.notify_if_changed(cx);
+    }
+
+    fn activate_stats(&mut self, cx: &mut Context<Self>) {
+        self.stats_generation = self.stats_generation.wrapping_add(1);
+        let generation = self.stats_generation;
+        self.stats_task = None;
+        let source = self.stats_source.clone();
+        let executor = cx.background_executor().clone();
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                let source = source.clone();
+                let fetch = executor.spawn(async move { source() });
+                let sampled = fetch.await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        if this.stats_generation != generation
+                            || !this.palette_visible
+                            || !this.visibility.system_stats
+                        {
+                            return false;
+                        }
+                        this.stats = Some(sampled);
+                        this.notify_if_changed(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+                executor.timer(Duration::from_secs(1)).await;
+            }
+        });
+        self.stats_task = Some(task);
+    }
+
+    fn deactivate_stats(&mut self) {
+        self.stats_generation = self.stats_generation.wrapping_add(1);
+        self.stats_task = None;
+    }
+
+    fn ensure_clock(&mut self, cx: &mut Context<Self>) {
+        let needed = self.palette_visible
+            && (self.visibility.claude || self.visibility.codex || self.visibility.antigravity);
+        if needed && self.clock_task.is_none() {
+            let executor = cx.background_executor().clone();
+            let task = cx.spawn(async move |this, cx| {
+                loop {
+                    executor.timer(Duration::from_secs(1)).await;
+                    let keep = this
+                        .update(cx, |this, cx| {
+                            let still_active = this.palette_visible
+                                && (this.visibility.claude
+                                    || this.visibility.codex
+                                    || this.visibility.antigravity);
+                            if still_active {
+                                this.now = this.session.now_ms();
+                                this.notify_if_changed(cx);
+                            }
+                            still_active
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
+                }
+            });
+            self.clock_task = Some(task);
+        } else if !needed {
+            self.clock_task = None;
+        }
+    }
+}
+
+fn spinner(theme: PaletteTheme) -> impl IntoElement {
+    svg()
+        .data(SPINNER_SVG)
+        .size(px(12.0))
+        .text_color(theme.foreground)
+        .with_timed_transformation(TimedTransformation::rotation(
+            Duration::from_secs(1),
+            Transformation::default(),
+        ))
+}
+
+fn brand(brand: &'static str, theme: PaletteTheme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .line_height(px(MONO_11_LINE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(brand),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .line_height(px(MONO_11_LINE))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted)
+                .child("Usage"),
+        )
+}
+
+fn panel_root(id: &'static str, label: &'static str, theme: PaletteTheme) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Region)
+        .aria_label(label)
+        .flex()
+        .flex_col()
+        .gap(px(PANEL_GAP))
+        .pt(px(PANEL_PAD_TOP))
+        .pb(px(PANEL_PAD_BOTTOM))
+        .px(px(12.0))
+        .border_t_1()
+        .border_color(theme.divider)
+}
+
+fn render_limit_row(id: String, limit: &LimitView, theme: PaletteTheme) -> Stateful<Div> {
+    let color = limit.color.rgba();
+    let reset = limit.reset.clone();
+    let description = limit.description.clone();
+    let row = div()
+        .id(SharedString::from(id.clone()))
+        .flex()
+        .flex_col()
+        .h(px(LIMIT_ROW_H))
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .h(px(LIMIT_HEADER_H))
+                .mb(px(LIMIT_HEADER_GAP))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .line_height(px(MONO_11_LINE))
+                        .text_color(theme.foreground)
+                        .whitespace_nowrap()
+                        .child(limit.label.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .whitespace_nowrap()
+                        .text_size(px(10.0))
+                        .line_height(px(MONO_10_LINE))
+                        .text_color(theme.muted)
+                        .child(
+                            div()
+                                .text_color(if limit.percent >= 75 {
+                                    color
+                                } else {
+                                    theme.foreground
+                                })
+                                .child(format!("{}% used", limit.percent)),
+                        )
+                        .when(!reset.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .mx(px(4.0))
+                                    .text_color(with_alpha(theme.muted, 0.5))
+                                    .child("·"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(with_alpha(theme.foreground, 0.9))
+                                    .child(reset),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{id}-track")))
+                .role(Role::ProgressIndicator)
+                .aria_label(SharedString::from(format!("{} usage", limit.label)))
+                .aria_min_numeric_value(0.0)
+                .aria_max_numeric_value(100.0)
+                .aria_numeric_value(limit.percent as f64)
+                .w_full()
+                .h(px(LIMIT_TRACK_H))
+                .rounded(px(2.0))
+                .bg(TRACK_BG)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(limit.percent as f32 / 100.0))
+                        .rounded(px(2.0))
+                        .bg(color),
+                ),
+        );
+    row.when_some(description, |row, description| {
+        let shared = SharedString::from(description);
+        let builder = tooltip_builder(shared.clone(), theme);
+        row.aria_description(shared)
+            .tooltip(move |window, cx| builder(window, cx))
+    })
+}
+
+struct UsageTooltip {
+    text: SharedString,
+    theme: PaletteTheme,
+}
+
+impl Render for UsageTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(7.0))
+            .py(px(3.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(self.theme.border)
+            .bg(self.theme.background)
+            .text_color(self.theme.foreground)
+            .text_size(px(10.0))
+            .line_height(px(12.0))
+            .child(self.text.clone())
+    }
+}
+
+fn tooltip_builder(
+    text: SharedString,
+    theme: PaletteTheme,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_window, cx| {
+        let text = text.clone();
+        cx.new(|_| UsageTooltip { text, theme }).into()
+    }
+}
+
+fn render_limits(prefix: &str, limits: &[LimitView], theme: PaletteTheme) -> Div {
+    div().flex().flex_col().gap(px(LIMIT_GAP)).children(
+        limits.iter().enumerate().map(|(index, limit)| {
+            render_limit_row(format!("{prefix}-limit-{index}"), limit, theme)
+        }),
+    )
+}
+
+fn render_rate_notice(text: String, theme: PaletteTheme) -> Div {
+    div()
+        .pt(px(2.0))
+        .pb(px(2.0))
+        .text_size(px(10.0))
+        .line_height(px(MONO_10_LINE))
+        .text_color(theme.muted)
+        .child(text)
+}
+
+fn render_error_notice(id: &'static str, text: String) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Alert)
+        .pt(px(4.0))
+        .pb(px(4.0))
+        .text_size(px(11.0))
+        .line_height(px(15.0))
+        .text_color(COLOR_ERROR_TEXT)
+        .child(text)
+}
+
+fn render_claude(view: &ClaudeView, theme: PaletteTheme) -> Stateful<Div> {
+    panel_root("claude-usage-panel", "Claude usage", theme)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .h(px(PANEL_HEADER_H))
+                .child(brand("Claude", theme))
+                .when(view.loading, |row| row.child(spinner(theme))),
+        )
+        .when(!view.limits.is_empty(), |panel| {
+            panel.child(render_limits("claude", &view.limits, theme))
+        })
+        .children(
+            view.rate_notice
+                .as_ref()
+                .map(|notice| render_rate_notice(notice.clone(), theme)),
+        )
+        .children(
+            view.error_notice
+                .as_ref()
+                .map(|error| render_error_notice("claude-usage-error", error.clone())),
+        )
+}
+
+fn render_codex(view: &CodexView, theme: PaletteTheme) -> Stateful<Div> {
+    panel_root("codex-usage-panel", "Codex usage", theme)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .h(px(PANEL_HEADER_H))
+                .child(brand("Codex", theme))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .children(view.plan.as_ref().map(|plan| {
+                            div()
+                                .text_size(px(9.0))
+                                .line_height(px(MONO_9_LINE))
+                                .text_color(theme.muted)
+                                .child(plan.clone())
+                        }))
+                        .when(view.loading, |row| row.child(spinner(theme))),
+                ),
+        )
+        .when(!view.limits.is_empty(), |panel| {
+            panel.child(render_limits("codex", &view.limits, theme))
+        })
+        .children(view.credits.as_ref().map(|credits| {
+            div()
+                .text_size(px(10.0))
+                .line_height(px(MONO_10_LINE))
+                .text_color(theme.muted)
+                .child(credits.clone())
+        }))
+        .children(
+            view.rate_notice
+                .as_ref()
+                .map(|notice| render_rate_notice(notice.clone(), theme)),
+        )
+        .children(
+            view.error_notice
+                .as_ref()
+                .map(|error| render_error_notice("codex-usage-error", error.clone())),
+        )
+        .when(view.empty_notice, |panel| {
+            panel.child(
+                div()
+                    .pt(px(4.0))
+                    .pb(px(4.0))
+                    .text_size(px(11.0))
+                    .line_height(px(MONO_11_LINE))
+                    .text_color(theme.muted)
+                    .child("No usage data available."),
+            )
+        })
+}
+
+fn render_antigravity(view: &AntigravityView, theme: PaletteTheme) -> Stateful<Div> {
+    panel_root("antigravity-usage-panel", "Antigravity usage", theme)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .h(px(PANEL_HEADER_H))
+                .child(brand("Antigravity", theme))
+                .when(view.loading, |row| row.child(spinner(theme))),
+        )
+        .when(!view.limits.is_empty(), |panel| {
+            panel.child(render_limits("antigravity", &view.limits, theme))
+        })
+        .children(
+            view.error_notice
+                .as_ref()
+                .map(|error| render_error_notice("antigravity-usage-error", error.clone())),
+        )
+}
+
+fn render_stats(view: &StatsView, theme: PaletteTheme) -> Stateful<Div> {
+    div()
+        .id("system-stats")
+        .role(Role::Region)
+        .aria_label("System utilization")
+        .flex()
+        .flex_row()
+        .gap(px(16.0))
+        .pt(px(PANEL_PAD_TOP))
+        .pb(px(PANEL_PAD_BOTTOM))
+        .px(px(12.0))
+        .border_t_1()
+        .border_color(theme.divider)
+        .children(view.cells.iter().map(|cell| {
+            let level_color = stat_color(cell.level);
+            let value_text = cell
+                .percent
+                .map(|percent| format!("{percent}%"))
+                .unwrap_or_else(|| "—".to_owned());
+            let aria_text = match (cell.percent, cell.detail.as_deref()) {
+                (None, _) => "Waiting for data".to_owned(),
+                (Some(percent), Some(detail)) => format!("{percent}%, {detail}"),
+                (Some(percent), None) => format!("{percent}%"),
+            };
+            let width = relative(cell.percent.unwrap_or(0) as f32 / 100.0);
+            div()
+                .id(SharedString::from(format!("stat-cell-{}", cell.id)))
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .justify_between()
+                        .mb(px(LIMIT_HEADER_GAP))
+                        .h(px(LIMIT_HEADER_H))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .line_height(px(MONO_11_LINE))
+                                .text_color(theme.foreground)
+                                .child(cell.label),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .text_size(px(10.0))
+                                .line_height(px(MONO_10_LINE))
+                                .text_color(theme.muted)
+                                .children(
+                                    cell.detail
+                                        .as_ref()
+                                        .map(|detail| div().child(detail.clone())),
+                                )
+                                .children(cell.detail.as_ref().map(|_| {
+                                    div()
+                                        .mx(px(4.0))
+                                        .text_color(with_alpha(theme.muted, 0.5))
+                                        .child("·")
+                                }))
+                                .child(
+                                    div()
+                                        .text_color(
+                                            if cell.percent.is_some_and(|percent| percent >= 75) {
+                                                level_color
+                                            } else {
+                                                theme.foreground
+                                            },
+                                        )
+                                        .child(value_text),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("stat-track-{}", cell.id)))
+                        .role(Role::ProgressIndicator)
+                        .aria_label(SharedString::from(format!("{} utilization", cell.label)))
+                        .aria_min_numeric_value(0.0)
+                        .aria_max_numeric_value(100.0)
+                        .when_some(cell.percent, |track, percent| {
+                            track
+                                .aria_numeric_value(percent as f64)
+                                .aria_value(SharedString::from(aria_text.clone()))
+                        })
+                        .when(cell.percent.is_none(), |track| {
+                            track.aria_value(SharedString::from(aria_text.clone()))
+                        })
+                        .w_full()
+                        .h(px(LIMIT_TRACK_H))
+                        .rounded(px(2.0))
+                        .bg(TRACK_BG)
+                        .overflow_hidden()
+                        .child(div().h_full().w(width).rounded(px(2.0)).bg(level_color)),
+                )
+        }))
+}
+
+impl Render for UsagePanels {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let views = self.views();
+        div()
+            .id("usage-panels")
+            .flex()
+            .flex_col()
+            .w_full()
+            .font_family("Consolas")
+            .text_color(theme.foreground)
+            .children(views.claude.as_ref().map(|view| render_claude(view, theme)))
+            .children(views.codex.as_ref().map(|view| render_codex(view, theme)))
+            .children(
+                views
+                    .antigravity
+                    .as_ref()
+                    .map(|view| render_antigravity(view, theme)),
+            )
+            .children(
+                views
+                    .system_stats
+                    .as_ref()
+                    .map(|view| render_stats(view, theme)),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commandeer_usage::{
+        AntigravityGroup, AntigravityLimit, ClaudeModel, ClaudeScope, CodexCredits, CodexRateLimit,
+        CodexRateLimitWindow,
+    };
+
+    #[test]
+    fn claude_labels_and_colors_follow_reference_rules() {
+        let session = ClaudeLimit {
+            kind: "session".into(),
+            percent: 74.6,
+            severity: "normal".into(),
+            resets_at: String::new(),
+            scope: None,
+        };
+        let view = claude_limit_view(&session, 1_000_000);
+        assert_eq!(view.label, "Current session");
+        assert_eq!(view.percent, 75);
+        // barColor uses the raw percent: 74.6 rounds to 75% for display but
+        // stays in the blue band.
+        assert_eq!(view.color, TrafficColor::Blue);
+        let warning_percent = ClaudeLimit {
+            percent: 75.0,
+            ..session
+        };
+        assert_eq!(
+            claude_limit_view(&warning_percent, 0).color,
+            TrafficColor::Yellow
+        );
+
+        let weekly = ClaudeLimit {
+            kind: "weekly_all".into(),
+            percent: 10.0,
+            severity: "normal".into(),
+            resets_at: String::new(),
+            scope: None,
+        };
+        assert_eq!(claude_limit_label(&weekly), "Current week (all models)");
+
+        let scoped = ClaudeLimit {
+            kind: "weekly_scoped".into(),
+            percent: 95.0,
+            severity: "normal".into(),
+            resets_at: String::new(),
+            scope: Some(ClaudeScope {
+                model: Some(ClaudeModel {
+                    display_name: Some("Fable".into()),
+                }),
+            }),
+        };
+        assert_eq!(claude_limit_label(&scoped), "Current week (Fable)");
+        assert_eq!(claude_limit_view(&scoped, 0).color, TrafficColor::Red);
+
+        let warning = ClaudeLimit {
+            severity: "warning".into(),
+            percent: 10.0,
+            ..weekly.clone()
+        };
+        assert_eq!(claude_limit_view(&warning, 0).color, TrafficColor::Yellow);
+        let exceeded = ClaudeLimit {
+            severity: "exceeded".into(),
+            percent: 10.0,
+            ..weekly
+        };
+        assert_eq!(claude_limit_view(&exceeded, 0).color, TrafficColor::Red);
+    }
+
+    #[test]
+    fn codex_windows_labels_credits_and_periods() {
+        let data = CodexUsage {
+            plan_type: Some("pro_plus".into()),
+            rate_limit: Some(CodexRateLimit {
+                allowed: true,
+                limit_reached: false,
+                primary_window: Some(CodexRateLimitWindow {
+                    used_percent: 7,
+                    limit_window_seconds: Some(18_000),
+                    reset_at: Some(1_000_000),
+                }),
+                secondary_window: Some(CodexRateLimitWindow {
+                    used_percent: 80,
+                    limit_window_seconds: Some(604_800),
+                    reset_at: None,
+                }),
+            }),
+            additional_rate_limits: Vec::new(),
+            credits: Some(CodexCredits {
+                has_credits: true,
+                unlimited: false,
+                balance: Some("12.50".into()),
+            }),
+        };
+        let views = codex_limit_views(&data, 0);
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].label, "Current session");
+        assert_eq!(views[0].color, TrafficColor::Blue);
+        assert_eq!(views[1].label, "Current week");
+        assert_eq!(views[1].color, TrafficColor::Yellow);
+        let exceeded = CodexUsage {
+            rate_limit: Some(CodexRateLimit {
+                allowed: false,
+                limit_reached: false,
+                primary_window: Some(CodexRateLimitWindow {
+                    used_percent: 1,
+                    limit_window_seconds: Some(18_000),
+                    reset_at: None,
+                }),
+                secondary_window: None,
+            }),
+            ..CodexUsage::default()
+        };
+        assert_eq!(codex_limit_views(&exceeded, 0)[0].color, TrafficColor::Red);
+        assert_eq!(codex_credits_text(&data).as_deref(), Some("Credits: 12.50"));
+        assert_eq!(plan_label("pro_plus"), "Pro Plus");
+
+        let unlimited = CodexUsage {
+            credits: Some(CodexCredits {
+                has_credits: false,
+                unlimited: true,
+                balance: None,
+            }),
+            ..CodexUsage::default()
+        };
+        assert_eq!(
+            codex_credits_text(&unlimited).as_deref(),
+            Some("Credits: unlimited")
+        );
+        let zero = CodexUsage {
+            credits: Some(CodexCredits {
+                has_credits: true,
+                unlimited: false,
+                balance: Some("0".into()),
+            }),
+            ..CodexUsage::default()
+        };
+        assert_eq!(codex_credits_text(&zero).as_deref(), Some("Credits: 0"));
+    }
+
+    #[test]
+    fn codex_period_label_formats_days_and_hours() {
+        let window = |seconds| CodexRateLimitWindow {
+            used_percent: 0,
+            limit_window_seconds: Some(seconds),
+            reset_at: None,
+        };
+        assert_eq!(codex_period_label(&window(0)), "usage");
+        assert_eq!(codex_period_label(&window(18_000)), "session");
+        assert_eq!(codex_period_label(&window(3 * 3_600)), "session");
+        assert_eq!(codex_period_label(&window(604_800)), "week");
+        assert_eq!(codex_period_label(&window(2 * 86_400)), "2 days");
+        assert_eq!(codex_period_label(&window(7 * 3_600)), "7 hours");
+        assert_eq!(codex_period_label(&window(8 * 3_600 + 1)), "usage");
+    }
+
+    #[test]
+    fn antigravity_labels_match_group_and_window_rules() {
+        let usage = AntigravityUsage {
+            groups: vec![AntigravityGroup {
+                name: "Gemini Models".into(),
+                models: "Gemini 4 Neon".into(),
+                limits: vec![
+                    AntigravityLimit {
+                        id: "gemini-5h".into(),
+                        window: "5h".into(),
+                        percent_used: 4.2,
+                        resets_at: String::new(),
+                    },
+                    AntigravityLimit {
+                        id: "gemini-weekly".into(),
+                        window: "weekly".into(),
+                        percent_used: 80.0,
+                        resets_at: String::new(),
+                    },
+                ],
+            }],
+        };
+        let views = antigravity_limit_views(&usage, 0);
+        assert_eq!(views[0].label, "Gemini · 5-hour limit");
+        assert_eq!(views[0].percent, 4);
+        assert_eq!(views[0].color, TrafficColor::Blue);
+        assert_eq!(views[1].label, "Gemini · Weekly limit");
+        assert_eq!(views[1].color, TrafficColor::Yellow);
+        assert_eq!(views[0].description.as_deref(), Some("Gemini 4 Neon"));
+    }
+
+    #[test]
+    fn system_stat_cells_use_reference_thresholds_and_details() {
+        let pending = stat_cells(None);
+        assert_eq!(
+            pending
+                .iter()
+                .map(|cell| (cell.id, cell.label, cell.percent, cell.level))
+                .collect::<Vec<_>>(),
+            vec![
+                ("cpu", "CPU", None, StatLevel::Pending),
+                ("ram", "RAM", None, StatLevel::Pending),
+                ("gpu", "GPU", None, StatLevel::Pending),
+            ]
+        );
+        let stats = SystemStats {
+            cpu: 32.4,
+            mem_used: 12 * 1024 * 1024 * 1024,
+            mem_total: 16 * 1024 * 1024 * 1024,
+            mem_percent: 78.2,
+            gpu: Some(94.0),
+        };
+        let cells = stat_cells(Some(&stats));
+        assert_eq!(cells[0].percent, Some(32));
+        assert_eq!(cells[0].level, StatLevel::Healthy);
+        assert_eq!(cells[1].percent, Some(78));
+        assert_eq!(cells[1].level, StatLevel::Warning);
+        assert_eq!(cells[1].detail.as_deref(), Some("12.0/16.0 GB"));
+        assert_eq!(cells[2].percent, Some(94));
+        assert_eq!(cells[2].level, StatLevel::Critical);
+        assert_eq!(stat_color(StatLevel::Healthy), STAT_HEALTHY);
+        assert_eq!(stat_color(StatLevel::Warning), STAT_WARNING);
+        assert_eq!(stat_color(StatLevel::Critical), STAT_CRITICAL);
+    }
+
+    #[test]
+    fn heights_match_reference_box_model() {
+        let empty_claude = ClaudeView {
+            loading: true,
+            limits: Vec::new(),
+            rate_notice: None,
+            error_notice: None,
+        };
+        // 1px border + 8 top + 10 bottom + 13 header.
+        assert_eq!(claude_height(&empty_claude), 32.0);
+
+        let two_limits = ClaudeView {
+            loading: false,
+            limits: vec![
+                LimitView {
+                    label: "a".into(),
+                    percent: 0,
+                    reset: String::new(),
+                    color: TrafficColor::Blue,
+                    description: None,
+                },
+                LimitView {
+                    label: "b".into(),
+                    percent: 0,
+                    reset: String::new(),
+                    color: TrafficColor::Blue,
+                    description: None,
+                },
+            ],
+            rate_notice: None,
+            error_notice: None,
+        };
+        // 19 chrome + 13 header + 8 gap + (21*2 + 10) limits.
+        assert_eq!(claude_height(&two_limits), 19.0 + 13.0 + 8.0 + 52.0);
+
+        let with_notices = ClaudeView {
+            loading: false,
+            limits: Vec::new(),
+            rate_notice: Some("Rate limited — retrying in 5s".into()),
+            error_notice: None,
+        };
+        assert_eq!(claude_height(&with_notices), 19.0 + 13.0 + 8.0 + 16.0);
+
+        assert_eq!(STATS_PANEL_H, 40.0);
+    }
+
+    #[test]
+    fn rate_limit_notice_only_shows_while_pending() {
+        assert_eq!(
+            rate_notice(10_000, 5_500).as_deref(),
+            Some("Rate limited — retrying in 5s")
+        );
+        assert_eq!(rate_notice(10_000, 10_000), None);
+        assert_eq!(rate_notice(0, 100), None);
+    }
+}

@@ -514,6 +514,7 @@ dependencies = [
  "commandeer-services",
  "commandeer-tools",
  "commandeer-update",
+ "commandeer-usage",
  "commandeer-windows",
  "embed-resource",
  "global-hotkey",
@@ -598,6 +599,17 @@ dependencies = [
  "serde_json",
  "tempfile",
  "url",
+]
+
+[[package]]
+name = "commandeer-usage"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

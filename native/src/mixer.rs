@@ -1,12 +1,26 @@
 //! Session mixer backed by one Windows Core Audio worker while the step is open.
+//! Mirrors `src/components/VolumeMixer.tsx`: optimistic session updates, per-app
+//! coalesced writes, two-second refreshes, keyboard navigation and app icons.
 
-use std::{sync::mpsc, time::Duration};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use commandeer_files::IconService;
 use commandeer_windows::audio::{self, AudioSession};
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, KeyBinding, Role, Task, Window, actions, div,
-    prelude::*, px, relative, rgb, rgba,
+    AnyView, App, Bounds, BoxShadow, Context, EventEmitter, FocusHandle, FontWeight, KeyBinding,
+    MouseButton, MouseDownEvent, Pixels, Render, RenderImage, Rgba, Role, ScrollHandle,
+    SharedString, Stateful, Task, Window, actions, canvas, div, img, linear_color_stop,
+    linear_gradient, prelude::*, px, relative, rgb, rgba, svg,
 };
+
+use crate::theme::PaletteTheme;
 
 actions!(
     mixer,
@@ -24,20 +38,184 @@ actions!(
 
 pub struct Closed;
 
+const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const MIXER_HEADER_H: f32 = 57.0;
+const MIXER_BODY_PAD: f32 = 14.0;
+const MIXER_ROW_H: f32 = 52.0;
+const MIXER_MAX_BODY_H: f32 = 350.0;
+const MIXER_EMPTY_BLOCK_H: f32 = 97.0;
+const MIXER_ERROR_H: f32 = 27.0;
+
+const VOLUME_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>"##;
+const VOLUME_OFF_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/></svg>"##;
+
+const SELECTED_FG: Rgba = Rgba {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 1.0,
+};
+const SELECTED_SUBLABEL_FG: Rgba = Rgba {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 0.78,
+};
+const ACTIVE_INDICATOR: Rgba = Rgba {
+    r: 48.0 / 255.0,
+    g: 209.0 / 255.0,
+    b: 88.0 / 255.0,
+    a: 1.0,
+};
+const MUTE_ACCENT: Rgba = Rgba {
+    r: 247.0 / 255.0,
+    g: 118.0 / 255.0,
+    b: 142.0 / 255.0,
+    a: 1.0,
+};
+const TRANSPARENT: Rgba = Rgba {
+    r: 0.0,
+    g: 0.0,
+    b: 0.0,
+    a: 0.0,
+};
+
+type Icon = Arc<RenderImage>;
+
+#[derive(Clone, Copy, PartialEq)]
+struct MixerTheme {
+    background: Rgba,
+    foreground: Rgba,
+    muted: Rgba,
+    accent: Rgba,
+    divider: Rgba,
+    border: Rgba,
+    bg_tab: Rgba,
+    bg_select: Rgba,
+}
+
+impl MixerTheme {
+    fn blend(base: Rgba, top: Rgba, amount: f32, alpha: f32) -> Rgba {
+        Rgba {
+            r: base.r + (top.r - base.r) * amount,
+            g: base.g + (top.g - base.g) * amount,
+            b: base.b + (top.b - base.b) * amount,
+            a: alpha,
+        }
+    }
+}
+
+impl Default for MixerTheme {
+    fn default() -> Self {
+        Self::from(PaletteTheme::default())
+    }
+}
+
+impl From<PaletteTheme> for MixerTheme {
+    fn from(palette: PaletteTheme) -> Self {
+        let defaults = PaletteTheme::default();
+        let default_tokyo = palette.background == defaults.background
+            && palette.foreground == defaults.foreground
+            && palette.muted == defaults.muted
+            && palette.accent == defaults.accent
+            && palette.divider == defaults.divider
+            && palette.border == defaults.border;
+        let bg_tab = if default_tokyo {
+            Rgba {
+                r: 36.0 / 255.0,
+                g: 40.0 / 255.0,
+                b: 59.0 / 255.0,
+                a: 0.9,
+            }
+        } else {
+            Self::blend(palette.background, palette.foreground, 0.06, 0.9)
+        };
+        let bg_select = if default_tokyo {
+            Rgba {
+                a: 0.14,
+                ..rgb(0x7aa2f7)
+            }
+        } else {
+            Rgba {
+                a: 0.14,
+                ..palette.accent
+            }
+        };
+        Self {
+            background: palette.background,
+            foreground: palette.foreground,
+            muted: palette.muted,
+            accent: palette.accent,
+            divider: palette.divider,
+            border: palette.border,
+            bg_tab,
+            bg_select,
+        }
+    }
+}
+
+fn alpha(color: Rgba, factor: f32) -> Rgba {
+    Rgba {
+        a: (color.a * factor).clamp(0.0, 1.0),
+        ..color
+    }
+}
+
 enum Request {
-    Volume { id: String, delta: f32 },
+    Volume { id: String, level: f32 },
     Mute { id: String },
 }
 
-type Snapshot = Result<Vec<AudioSession>, String>;
+enum WriteOutcome {
+    Volume,
+    Mute(bool),
+}
+
+enum WorkerEvent {
+    Snapshot {
+        initial: bool,
+        result: Result<Vec<AudioSession>, String>,
+    },
+    WriteDone {
+        id: String,
+        result: Result<WriteOutcome, String>,
+    },
+}
+
+struct MixerTooltip {
+    text: SharedString,
+    theme: MixerTheme,
+}
+
+impl Render for MixerTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(7.0))
+            .py(px(3.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(self.theme.border)
+            .bg(rgb(0x1a1b26))
+            .text_color(self.theme.foreground)
+            .text_size(px(10.0))
+            .line_height(px(12.0))
+            .child(self.text.clone())
+    }
+}
 
 pub struct Mixer {
     focus: FocusHandle,
     sessions: Vec<AudioSession>,
-    selected: usize,
+    selected_id: Option<String>,
     state: Option<(mpsc::Sender<Request>, Task<()>)>,
-    error: Option<String>,
     loading: bool,
+    error: Option<String>,
+    pending: HashMap<String, u32>,
+    theme: MixerTheme,
+    scroll: ScrollHandle,
+    icon_service: Arc<IconService>,
+    icons: HashMap<String, Option<Icon>>,
+    icon_pending: HashSet<String>,
 }
 
 impl EventEmitter<Closed> for Mixer {}
@@ -47,11 +225,34 @@ impl Mixer {
         Self {
             focus: cx.focus_handle(),
             sessions: Vec::new(),
-            selected: 0,
+            selected_id: None,
             state: None,
-            error: None,
             loading: true,
+            error: None,
+            pending: HashMap::new(),
+            theme: MixerTheme::default(),
+            scroll: ScrollHandle::new(),
+            icon_service: Arc::new(IconService::windows(
+                std::env::current_exe().ok(),
+                Some(include_bytes!("../../src-tauri/icons/128x128.png")),
+            )),
+            icons: HashMap::new(),
+            icon_pending: HashSet::new(),
         }
+    }
+
+    #[allow(dead_code, reason = "wired by the palette rewrite")]
+    pub fn set_theme(&mut self, theme: PaletteTheme, cx: &mut Context<Self>) {
+        let mapped = MixerTheme::from(theme);
+        if mapped != self.theme {
+            self.theme = mapped;
+            cx.notify();
+        }
+    }
+
+    #[allow(dead_code, reason = "wired by the palette rewrite")]
+    pub fn height(&self) -> f32 {
+        content_height(self.sessions.len(), self.loading, self.error.is_some())
     }
 
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -60,13 +261,22 @@ impl Mixer {
         }
         window.focus(&self.focus, cx);
         self.loading = true;
+        self.error = None;
         let (request_tx, request_rx) = mpsc::channel();
-        let (state_tx, state_rx) = async_channel::bounded(2);
-        std::thread::spawn(move || run_worker(request_rx, state_tx));
+        let (event_tx, event_rx) = async_channel::bounded(64);
+        if let Err(error) = std::thread::Builder::new()
+            .name("commandeer-mixer".into())
+            .spawn(move || run_worker(request_rx, event_tx))
+        {
+            self.loading = false;
+            self.error = Some(format!("Could not start the audio worker: {error}"));
+            cx.notify();
+            return;
+        }
         let listener = cx.spawn(async move |this, cx| {
-            while let Ok(snapshot) = state_rx.recv().await {
+            while let Ok(event) = event_rx.recv().await {
                 if this
-                    .update(cx, |this, cx| this.update_sessions(snapshot, cx))
+                    .update(cx, |this, cx| this.handle_event(event, cx))
                     .is_err()
                 {
                     return;
@@ -74,90 +284,696 @@ impl Mixer {
             }
         });
         self.state = Some((request_tx, listener));
+        cx.notify();
     }
 
     pub fn hide(&mut self) {
         self.state = None;
         self.sessions.clear();
-        self.selected = 0;
+        self.selected_id = None;
         self.loading = true;
         self.error = None;
+        self.pending.clear();
+        self.scroll = ScrollHandle::new();
     }
 
-    fn update_sessions(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
-        self.loading = false;
-        match snapshot {
-            Ok(sessions) => {
-                let previous = self
-                    .sessions
-                    .get(self.selected)
-                    .map(|session| session.id.as_str());
-                self.selected = previous
-                    .and_then(|id| sessions.iter().position(|session| session.id == id))
-                    .unwrap_or_else(|| self.selected.min(sessions.len().saturating_sub(1)));
-                self.sessions = sessions;
-                self.error = None;
+    fn selected_index(&self) -> usize {
+        self.selected_id
+            .as_deref()
+            .and_then(|id| self.sessions.iter().position(|session| session.id == id))
+            .unwrap_or(0)
+    }
+
+    fn handle_event(&mut self, event: WorkerEvent, cx: &mut Context<Self>) {
+        match event {
+            WorkerEvent::Snapshot { initial, result } => {
+                match result {
+                    Ok(incoming) => {
+                        let previous: HashMap<String, AudioSession> = self
+                            .sessions
+                            .iter()
+                            .cloned()
+                            .map(|session| (session.id.clone(), session))
+                            .collect();
+                        let next: Vec<AudioSession> = incoming
+                            .into_iter()
+                            .map(|session| {
+                                if self.pending.get(&session.id).copied().unwrap_or_default() > 0
+                                    && let Some(previous) = previous.get(&session.id)
+                                {
+                                    return AudioSession {
+                                        volume: previous.volume,
+                                        muted: previous.muted,
+                                        ..session
+                                    };
+                                }
+                                session
+                            })
+                            .collect();
+                        self.sessions = next;
+                        let selected_present = self
+                            .selected_id
+                            .as_deref()
+                            .is_some_and(|id| self.sessions.iter().any(|session| session.id == id));
+                        if !selected_present {
+                            self.selected_id =
+                                self.sessions.first().map(|session| session.id.clone());
+                        }
+                        self.error = None;
+                        self.ensure_icons(cx);
+                    }
+                    Err(error) => {
+                        self.error = Some(error);
+                    }
+                }
+                if initial {
+                    self.loading = false;
+                }
+                cx.notify();
             }
-            Err(error) => self.error = Some(error),
+            WorkerEvent::WriteDone { id, result } => {
+                if let Some(count) = self.pending.get_mut(&id) {
+                    if *count <= 1 {
+                        self.pending.remove(&id);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+                match result {
+                    Ok(WriteOutcome::Mute(muted)) => {
+                        if let Some(session) =
+                            self.sessions.iter_mut().find(|session| session.id == id)
+                        {
+                            session.muted = muted;
+                        }
+                    }
+                    Ok(WriteOutcome::Volume) => {}
+                    Err(error) => self.error = Some(error),
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn ensure_icons(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<String> = self
+            .sessions
+            .iter()
+            .filter_map(|session| session.exe_path.clone())
+            .collect();
+        for path in paths {
+            let key = path.to_lowercase();
+            if self.icons.contains_key(&key) || !self.icon_pending.insert(key.clone()) {
+                continue;
+            }
+            let service = self.icon_service.clone();
+            let task = cx.background_executor().spawn(async move {
+                service
+                    .path_icon(&path)
+                    .and_then(|url| decode_icon_data_url(&url))
+            });
+            cx.spawn(async move |this, cx| {
+                let icon = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.icon_pending.remove(&key);
+                    this.icons.insert(key, icon);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn move_selection(&mut self, direction: i8, cx: &mut Context<Self>) {
+        let current = self.selected_index();
+        let next = next_mixer_index(current, self.sessions.len(), direction);
+        if let Some(session) = self.sessions.get(next) {
+            self.selected_id = Some(session.id.clone());
+            self.scroll.scroll_to_item(next);
+            cx.notify();
+        }
+    }
+
+    fn adjust(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let index = self.selected_index().min(self.sessions.len() - 1);
+        let id = self.sessions[index].id.clone();
+        let volume = clamp_mixer_volume(self.sessions[index].volume + delta);
+        if volume == self.sessions[index].volume {
+            return;
+        }
+        self.sessions[index].volume = volume;
+        self.queue_write(
+            &id,
+            Request::Volume {
+                id: id.clone(),
+                level: volume,
+            },
+        );
+        cx.notify();
+    }
+
+    fn toggle_selected_mute(&mut self, cx: &mut Context<Self>) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        let index = self.selected_index().min(self.sessions.len() - 1);
+        let id = self.sessions[index].id.clone();
+        self.toggle_mute(&id, cx);
+    }
+
+    fn toggle_mute(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) else {
+            return;
+        };
+        session.muted = !session.muted;
+        self.queue_write(id, Request::Mute { id: id.to_owned() });
+        cx.notify();
+    }
+
+    fn queue_write(&mut self, id: &str, request: Request) {
+        *self.pending.entry(id.to_owned()).or_insert(0) += 1;
+        let sent = self
+            .state
+            .as_ref()
+            .is_some_and(|(sender, _)| sender.send(request).is_ok());
+        if !sent {
+            if let Some(count) = self.pending.get_mut(id) {
+                if *count <= 1 {
+                    self.pending.remove(id);
+                } else {
+                    *count -= 1;
+                }
+            }
+            if self.state.is_some() {
+                self.error = Some("The audio mixer worker stopped unexpectedly".to_owned());
+            }
+        }
+    }
+
+    fn select_session(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.sessions.iter().position(|session| session.id == id) else {
+            return;
+        };
+        let changed = self.selected_id.as_deref() != Some(id);
+        self.selected_id = Some(id.to_owned());
+        window.focus(&self.focus, cx);
+        if changed {
+            self.scroll.scroll_to_item(index);
+            cx.notify();
+        }
+    }
+
+    fn select_and_set_volume(
+        &mut self,
+        id: &str,
+        level: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.sessions.iter().position(|session| session.id == id) else {
+            return;
+        };
+        let volume = clamp_mixer_volume(level);
+        let changed_selection = self.selected_id.as_deref() != Some(id);
+        self.selected_id = Some(id.to_owned());
+        if volume != self.sessions[index].volume {
+            self.sessions[index].volume = volume;
+            self.queue_write(
+                id,
+                Request::Volume {
+                    id: id.to_owned(),
+                    level: volume,
+                },
+            );
+        }
+        window.focus(&self.focus, cx);
+        if changed_selection {
+            self.scroll.scroll_to_item(index);
         }
         cx.notify();
     }
 
-    fn adjust(&mut self, delta: f32) {
-        if let (Some(session), Some((tx, _))) = (self.sessions.get(self.selected), &self.state) {
-            let _ = tx.send(Request::Volume {
-                id: session.id.clone(),
-                delta,
-            });
+    fn select_and_toggle_mute(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.sessions.iter().position(|session| session.id == id) else {
+            return;
+        };
+        let changed_selection = self.selected_id.as_deref() != Some(id);
+        self.selected_id = Some(id.to_owned());
+        self.toggle_mute(id, cx);
+        window.focus(&self.focus, cx);
+        if changed_selection {
+            self.scroll.scroll_to_item(index);
         }
     }
 
-    fn mute(&mut self) {
-        if let (Some(session), Some((tx, _))) = (self.sessions.get(self.selected), &self.state) {
-            let _ = tx.send(Request::Mute {
-                id: session.id.clone(),
-            });
+    fn tooltip(
+        &self,
+        text: impl Into<SharedString>,
+        theme: MixerTheme,
+    ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+        let text = text.into();
+        move |_window, cx| {
+            cx.new(|_| MixerTooltip {
+                text: text.clone(),
+                theme,
+            })
+            .into()
         }
     }
 }
 
-fn run_worker(requests: mpsc::Receiver<Request>, snapshots: async_channel::Sender<Snapshot>) {
-    let mut current = audio::list_audio_sessions();
-    loop {
-        if snapshots.send_blocking(current.clone()).is_err() {
-            return;
+pub fn clamp_mixer_volume(value: f32) -> f32 {
+    value.clamp(0.0, 1.0)
+}
+
+pub fn next_mixer_index(current: usize, count: usize, direction: i8) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let next = current as isize + direction as isize;
+    next.clamp(0, count as isize - 1) as usize
+}
+
+fn content_height(session_count: usize, loading: bool, has_error: bool) -> f32 {
+    let body = if session_count == 0 {
+        if loading {
+            MIXER_BODY_PAD
+        } else {
+            MIXER_BODY_PAD + MIXER_EMPTY_BLOCK_H
         }
-        let request = match requests.recv_timeout(Duration::from_secs(2)) {
-            Ok(request) => request,
+    } else {
+        (MIXER_BODY_PAD + MIXER_ROW_H * session_count as f32).min(MIXER_MAX_BODY_H)
+    };
+    MIXER_HEADER_H + if has_error { MIXER_ERROR_H } else { 0.0 } + body
+}
+
+fn run_worker(requests: mpsc::Receiver<Request>, events: async_channel::Sender<WorkerEvent>) {
+    let initial = audio::list_audio_sessions();
+    if events
+        .send_blocking(WorkerEvent::Snapshot {
+            initial: true,
+            result: initial,
+        })
+        .is_err()
+    {
+        return;
+    }
+    let mut next_poll = Instant::now() + REFRESH_INTERVAL;
+    loop {
+        let timeout = next_poll.saturating_duration_since(Instant::now());
+        match requests.recv_timeout(timeout) {
+            Ok(request) => {
+                let (id, result) = match request {
+                    Request::Volume { id, level } => {
+                        let result =
+                            audio::set_audio_session_volume(&id, clamp_mixer_volume(level))
+                                .map(|()| WriteOutcome::Volume);
+                        (id, result)
+                    }
+                    Request::Mute { id } => {
+                        let result = audio::toggle_audio_session_mute(&id).map(WriteOutcome::Mute);
+                        (id, result)
+                    }
+                };
+                let failed = result.is_err();
+                if events
+                    .send_blocking(WorkerEvent::WriteDone { id, result })
+                    .is_err()
+                {
+                    return;
+                }
+                if failed {
+                    let refreshed = audio::list_audio_sessions();
+                    if events
+                        .send_blocking(WorkerEvent::Snapshot {
+                            initial: false,
+                            result: refreshed,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                current = audio::list_audio_sessions();
-                continue;
+                let snapshot = audio::list_audio_sessions();
+                if events
+                    .send_blocking(WorkerEvent::Snapshot {
+                        initial: false,
+                        result: snapshot,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                next_poll = Instant::now() + REFRESH_INTERVAL;
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn decode_icon_data_url(data_url: &str) -> Option<Icon> {
+    let payload = data_url.strip_prefix("data:image/png;base64,")?;
+    let bytes = STANDARD.decode(payload).ok()?;
+    let mut pixels = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .ok()?
+        .into_rgba8();
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+}
+
+fn render_volume_svg(muted: bool, size: f32, color: Rgba) -> impl IntoElement {
+    svg()
+        .data(if muted { VOLUME_OFF_SVG } else { VOLUME_SVG })
+        .size(px(size))
+        .text_color(color)
+}
+
+fn render_app_icon(
+    icon: Option<&Icon>,
+    muted: bool,
+    selected: bool,
+    theme: MixerTheme,
+) -> impl IntoElement {
+    let color = if selected { SELECTED_FG } else { theme.muted };
+    div()
+        .size(px(30.0))
+        .flex_none()
+        .rounded(px(7.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .bg(if selected { TRANSPARENT } else { theme.bg_tab })
+        .text_color(color)
+        .opacity(if muted { 0.55 } else { 1.0 })
+        .children(icon.cloned().map(|icon| img(icon).size(px(24.0))))
+        .when(icon.is_none(), |well| {
+            well.child(render_volume_svg(muted, 17.0, color))
+        })
+}
+
+impl Mixer {
+    fn render_row(&self, session: &AudioSession, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+        let theme = self.theme;
+        let selected = self.selected_id.as_deref() == Some(session.id.as_str());
+        let percent = (clamp_mixer_volume(session.volume) * 100.0).round() as u32;
+        let fill = if session.muted { 0 } else { percent };
+        let fill_color = if session.muted {
+            if selected {
+                SELECTED_SUBLABEL_FG
+            } else {
+                theme.muted
+            }
+        } else if selected {
+            SELECTED_FG
+        } else {
+            theme.accent
         };
-        let result = match request {
-            Request::Volume { id, delta } => current
-                .as_ref()
-                .ok()
-                .and_then(|sessions| sessions.iter().find(|session| session.id == id))
-                .map_or(Ok(()), |session| {
-                    audio::set_audio_session_volume(&id, (session.volume + delta).clamp(0.0, 1.0))
-                }),
-            Request::Mute { id } => audio::toggle_audio_session_mute(&id).map(|_| ()),
+        let name_color = if selected {
+            SELECTED_FG
+        } else {
+            theme.foreground
         };
-        current = result.and_then(|()| audio::list_audio_sessions());
+        let sublabel_color = if selected {
+            SELECTED_SUBLABEL_FG
+        } else if session.active {
+            ACTIVE_INDICATOR
+        } else {
+            theme.muted
+        };
+        let percent_color = if selected {
+            if session.muted {
+                SELECTED_SUBLABEL_FG
+            } else {
+                SELECTED_FG
+            }
+        } else if session.muted {
+            theme.muted
+        } else {
+            theme.foreground
+        };
+        let track_bg = if selected {
+            SELECTED_SUBLABEL_FG
+        } else {
+            theme.border
+        };
+        let thumb_border = if selected {
+            theme.accent
+        } else {
+            theme.background
+        };
+        let icon: Option<&Icon> = session
+            .exe_path
+            .as_ref()
+            .and_then(|path| self.icons.get(&path.to_lowercase()))
+            .and_then(Option::as_ref);
+        let row_id = session.id.clone();
+        let select_id = session.id.clone();
+        let slider_id = session.id.clone();
+        let mute_id = session.id.clone();
+        let slider_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+        let bounds_for_canvas = slider_bounds.clone();
+        let tooltip = self.tooltip(
+            if session.muted {
+                "Unmute (Space)"
+            } else {
+                "Mute (Space)"
+            },
+            theme,
+        );
+        let tooltip = Rc::new(tooltip);
+        let tooltip_for_button = tooltip.clone();
+        let mute_label = if session.muted {
+            format!("Unmute {}", session.name)
+        } else {
+            format!("Mute {}", session.name)
+        };
+        let slider_label = format!("{} volume", session.name);
+        let active_shadow = (session.active && !selected).then(|| {
+            vec![BoxShadow::new(px(0.0), px(0.0), ACTIVE_INDICATOR.into()).blur_radius(px(4.0))]
+        });
+        div()
+            .id(SharedString::from(format!("mixer-row-{row_id}")))
+            .accessibility_id(SharedString::from(format!("mixer-session-{row_id}")))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .h(px(MIXER_ROW_H))
+            .px(px(9.0))
+            .py(px(7.0))
+            .rounded(px(5.0))
+            .bg(if selected { theme.accent } else { TRANSPARENT })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select_session(&select_id, window, cx);
+            }))
+            .child(render_app_icon(icon, session.muted, selected, theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w(px(105.0))
+                    .flex_grow(0.8)
+                    .flex_shrink(1.0)
+                    .flex_basis(px(0.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
+                            .text_color(name_color)
+                            .child(session.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .mt(px(3.0))
+                            .text_size(px(9.0))
+                            .line_height(px(12.0))
+                            .text_color(sublabel_color)
+                            .child(
+                                div()
+                                    .size(px(5.0))
+                                    .rounded(px(2.5))
+                                    .bg(sublabel_color)
+                                    .when_some(active_shadow, |dot, shadow| dot.shadow(shadow)),
+                            )
+                            .child(if session.active { "Playing" } else { "Ready" }),
+                    ),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("mixer-slider-{slider_id}")))
+                    .role(Role::Slider)
+                    .aria_label(SharedString::from(slider_label))
+                    .aria_min_numeric_value(0.0)
+                    .aria_max_numeric_value(100.0)
+                    .aria_numeric_value(percent as f64)
+                    .relative()
+                    .h(px(20.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .flex_grow(1.4)
+                    .flex_shrink(1.0)
+                    .flex_basis(px(0.0))
+                    .min_w(px(150.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            let Some(bounds) = bounds_for_canvas.get() else {
+                                return;
+                            };
+                            if bounds.size.width <= px(0.0) {
+                                return;
+                            }
+                            let fraction = ((event.position.x.as_f32() - bounds.origin.x.as_f32())
+                                / bounds.size.width.as_f32())
+                            .clamp(0.0, 1.0);
+                            this.select_and_set_volume(&slider_id, fraction, window, cx);
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            move |bounds, _window, _cx| {
+                                slider_bounds.set(Some(bounds));
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .size_full(),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.0))
+                            .rounded(px(999.0))
+                            .bg(track_bg)
+                            .opacity(if selected { 0.55 } else { 1.0 })
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(fill as f32 / 100.0))
+                                    .rounded(px(999.0))
+                                    .bg(fill_color),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(5.0))
+                            .left(relative(fill as f32 / 100.0))
+                            .ml(px(-5.0))
+                            .size(px(10.0))
+                            .rounded(px(5.0))
+                            .border_2()
+                            .border_color(thumb_border)
+                            .bg(fill_color)
+                            .shadow(vec![
+                                BoxShadow::new(px(0.0), px(1.0), rgba(0x0000004d).into())
+                                    .blur_radius(px(4.0)),
+                            ]),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(42.0))
+                    .flex_none()
+                    .text_right()
+                    .font_family("Consolas")
+                    .text_size(px(10.0))
+                    .line_height(px(12.0))
+                    .text_color(percent_color)
+                    .child(format!("{percent}%")),
+            )
+            .child(
+                div().w(px(28.0)).flex_none().flex().items_center().child(
+                    div()
+                        .id(SharedString::from(format!("mixer-mute-{mute_id}")))
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(mute_label))
+                        .aria_description(if session.muted {
+                            "Unmute (Space)"
+                        } else {
+                            "Mute (Space)"
+                        })
+                        .size(px(26.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .bg(if session.muted {
+                            if selected {
+                                alpha(SELECTED_FG, 0.12)
+                            } else {
+                                theme.bg_select
+                            }
+                        } else {
+                            TRANSPARENT
+                        })
+                        .text_color(if session.muted {
+                            if selected { SELECTED_FG } else { MUTE_ACCENT }
+                        } else if selected {
+                            SELECTED_SUBLABEL_FG
+                        } else {
+                            theme.muted
+                        })
+                        .tooltip(move |window, cx| (tooltip_for_button)(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_and_toggle_mute(&mute_id, window, cx);
+                        }))
+                        .child(render_volume_svg(
+                            session.muted,
+                            14.0,
+                            if session.muted {
+                                if selected { SELECTED_FG } else { MUTE_ACCENT }
+                            } else if selected {
+                                SELECTED_SUBLABEL_FG
+                            } else {
+                                theme.muted
+                            },
+                        )),
+                ),
+            )
     }
 }
 
 impl Render for Mixer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = self.error.as_deref().or(if self.loading {
-            Some("Loading audio sessions…")
-        } else if self.sessions.is_empty() {
-            Some("No audio sessions")
+        let theme = self.theme;
+        let loading_label = if self.loading {
+            "Loading…".to_owned()
         } else {
-            None
-        });
+            format!(
+                "{} {}",
+                self.sessions.len(),
+                if self.sessions.len() == 1 {
+                    "app"
+                } else {
+                    "apps"
+                }
+            )
+        };
+        let header_gradient = linear_gradient(
+            180.0,
+            linear_color_stop(theme.bg_tab, 0.0),
+            linear_color_stop(alpha(theme.bg_tab, 0.0), 1.0),
+        );
         div()
             .id("volume-mixer")
             .role(Role::Application)
@@ -165,93 +981,147 @@ impl Render for Mixer {
             .key_context("VolumeMixer")
             .track_focus(&self.focus)
             .size_full()
+            .min_h(px(0.0))
             .flex()
             .flex_col()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgba(0x565f8973))
-            .bg(rgba(0x1a1b26d9))
-            .text_color(rgb(0xc0caf5))
             .font_family("Segoe UI")
+            .text_color(theme.foreground)
             .on_action(cx.listener(|_, _: &Close, _, cx| cx.emit(Closed)))
             .on_action(cx.listener(|this, _: &Previous, _, cx| {
-                this.selected = this.selected.saturating_sub(1);
-                cx.notify();
+                this.move_selection(-1, cx);
             }))
             .on_action(cx.listener(|this, _: &Next, _, cx| {
-                this.selected = (this.selected + 1).min(this.sessions.len().saturating_sub(1));
-                cx.notify();
+                this.move_selection(1, cx);
             }))
-            .on_action(cx.listener(|this, _: &Quieter, _, _| this.adjust(-0.01)))
-            .on_action(cx.listener(|this, _: &Louder, _, _| this.adjust(0.01)))
-            .on_action(cx.listener(|this, _: &QuieterByTen, _, _| this.adjust(-0.10)))
-            .on_action(cx.listener(|this, _: &LouderByTen, _, _| this.adjust(0.10)))
-            .on_action(cx.listener(|this, _: &Mute, _, _| this.mute()))
+            .on_action(cx.listener(|this, _: &Quieter, _, cx| {
+                this.adjust(-0.02, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Louder, _, cx| {
+                this.adjust(0.02, cx);
+            }))
+            .on_action(cx.listener(|this, _: &QuieterByTen, _, cx| {
+                this.adjust(-0.10, cx);
+            }))
+            .on_action(cx.listener(|this, _: &LouderByTen, _, cx| {
+                this.adjust(0.10, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Mute, _, cx| {
+                this.toggle_selected_mute(cx);
+            }))
             .child(
                 div()
-                    .px(px(14.))
-                    .py(px(8.))
-                    .text_size(px(15.))
-                    .child("Volume Mixer"),
-            )
-            .child(
-                div()
-                    .id("sessions")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .px(px(6.))
-                    .children(status.map(|status| div().px(px(10.)).child(status.to_owned())))
-                    .children(self.sessions.iter().enumerate().map(|(row, session)| {
-                        let id = session.id.clone();
-                        let selected = row == self.selected;
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(12.0))
+                    .pb(px(10.0))
+                    .px(px(14.0))
+                    .border_b_1()
+                    .border_color(theme.divider)
+                    .bg(header_gradient)
+                    .child(
                         div()
-                            .id(gpui::SharedString::from(id.clone()))
-                            .role(Role::ListBoxOption)
-                            .aria_label(gpui::SharedString::from(session.name.clone()))
-                            .aria_selected(selected)
                             .flex()
                             .items_center()
-                            .gap(px(12.))
-                            .px(px(10.))
-                            .h(px(30.))
-                            .text_size(px(13.))
-                            .rounded(px(5.))
-                            .when(selected, |row| row.bg(rgba(0x7aa2f740)))
-                            .child(div().w(px(172.)).truncate().child(session.name.clone()))
+                            .gap(px(10.0))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .h(px(4.))
-                                    .rounded(px(2.))
-                                    .bg(rgba(0xffffff20))
+                                    .size(px(32.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(9.0))
+                                    .bg(theme.bg_select)
+                                    .text_color(theme.accent)
+                                    .child(render_volume_svg(false, 18.0, theme.accent)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
                                     .child(
                                         div()
-                                            .h_full()
-                                            .w(relative(session.volume))
-                                            .bg(rgb(0x7aa2f7)),
+                                            .text_size(px(15.0))
+                                            .line_height(px(19.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child("Volume Mixer"),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(2.0))
+                                            .text_size(px(10.0))
+                                            .line_height(px(13.0))
+                                            .text_color(theme.muted)
+                                            .child("↑↓ select · ←→ adjust · Shift for 10% · Space mute"),
                                     ),
-                            )
-                            .child(div().w(px(60.)).text_right().child(if session.muted {
-                                "Muted".into()
-                            } else {
-                                format!("{:.0}%", session.volume * 100.)
-                            }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(index) =
-                                    this.sessions.iter().position(|session| session.id == id)
-                                {
-                                    this.selected = index;
-                                    cx.notify();
-                                }
-                            }))
-                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(theme.divider)
+                            .bg(theme.bg_tab)
+                            .text_size(px(10.0))
+                            .line_height(px(13.0))
+                            .text_color(theme.muted)
+                            .child(loading_label),
+                    ),
             )
+            .children(self.error.as_ref().map(|error| {
+                div()
+                    .id("mixer-error")
+                    .role(Role::Alert)
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .text_color(MUTE_ACCENT)
+                    .child(error.clone())
+            }))
             .child(
                 div()
-                    .px(px(10.))
-                    .py(px(4.))
-                    .text_size(px(11.))
-                    .child("← → Adjust    Shift ±10%    Enter Mute    Esc Back"),
+                    .id("mixer-sessions")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(MIXER_MAX_BODY_H))
+                    .overflow_y_scroll()
+                    .px(px(8.0))
+                    .py(px(7.0))
+                    .track_scroll(&self.scroll)
+                    .when(!self.loading && self.sessions.is_empty(), |body| {
+                        body.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .pt(px(28.0))
+                                .pb(px(32.0))
+                                .px(px(18.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .line_height(px(17.0))
+                                        .text_color(theme.foreground)
+                                        .child("No application audio sessions"),
+                                )
+                                .child(
+                                    div()
+                                        .mt(px(5.0))
+                                        .text_size(px(11.0))
+                                        .line_height(px(15.0))
+                                        .text_color(theme.muted)
+                                        .child(
+                                            "Start playback in an app and it will appear here automatically.",
+                                        ),
+                                ),
+                        )
+                    })
+                    .children(self.sessions.iter().map(|session| self.render_row(session, cx))),
             )
     }
 }
@@ -268,4 +1138,57 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Mute, Some("VolumeMixer")),
         KeyBinding::new("space", Mute, Some("VolumeMixer")),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamps_session_volume_to_the_core_audio_range() {
+        assert_eq!(clamp_mixer_volume(-0.2), 0.0);
+        assert_eq!(clamp_mixer_volume(0.42), 0.42);
+        assert_eq!(clamp_mixer_volume(1.2), 1.0);
+    }
+
+    #[test]
+    fn moves_selection_without_escaping_the_visible_session_list() {
+        assert_eq!(next_mixer_index(1, 3, 1), 2);
+        assert_eq!(next_mixer_index(2, 3, 1), 2);
+        assert_eq!(next_mixer_index(0, 3, -1), 0);
+        assert_eq!(next_mixer_index(1, 3, -1), 0);
+        assert_eq!(next_mixer_index(0, 0, 1), 0);
+    }
+
+    #[test]
+    fn default_theme_matches_tokyo_night_variables() {
+        let theme = MixerTheme::default();
+        assert_eq!(
+            theme.bg_tab,
+            Rgba {
+                r: 36.0 / 255.0,
+                g: 40.0 / 255.0,
+                b: 59.0 / 255.0,
+                a: 0.9,
+            }
+        );
+        assert_eq!(
+            theme.bg_select,
+            Rgba {
+                a: 0.14,
+                ..rgb(0x7aa2f7)
+            }
+        );
+        assert_eq!(theme.accent, rgb(0x7aa2f7));
+    }
+
+    #[test]
+    fn content_height_matches_reference_headers_rows_and_caps() {
+        assert_eq!(content_height(0, true, false), 71.0);
+        assert_eq!(content_height(0, false, false), 168.0);
+        assert_eq!(content_height(1, false, false), 57.0 + 14.0 + 52.0);
+        assert_eq!(content_height(6, false, false), 57.0 + 14.0 + 6.0 * 52.0);
+        assert_eq!(content_height(7, false, false), 57.0 + 350.0);
+        assert_eq!(content_height(7, false, true), 57.0 + 27.0 + 350.0);
+    }
 }
