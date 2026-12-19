@@ -170,6 +170,12 @@ pub fn enable() -> Result<(), String> {
     if session.is_some() {
         return Ok(());
     }
+    // A previous session's hook thread may still be exiting after the bounded
+    // disable wait; never let its stale active flag block the new session.
+    ACTIVE.store(false, Ordering::Relaxed);
+    if let Ok(mut st) = state().try_lock() {
+        st.active = false;
+    }
     let stop = Arc::new(AtomicBool::new(false));
     // The mover thread does all SetWindowPos work, decoupled from the hook.
     let mover = std::thread::Builder::new()
@@ -227,10 +233,14 @@ unsafe fn hook_loop(mover: Thread, ready: Sender<Result<u32, String>>) {
         }
     };
     let _ = ready.send(Ok(GetCurrentThreadId()));
+    // Start every session from an inactive state.
+    if let Ok(mut st) = state().lock() {
+        st.active = false;
+    }
 
     // The hover indicator lives on this thread so its timer + paint
     // messages ride the same pump the hook needs.
-    hover::create_indicator(HINSTANCE(hmod.0));
+    let indicator = hover::create_indicator(HINSTANCE(hmod.0));
 
     // Message pump: LL hooks are delivered to the thread that installed
     // them, so this thread must run one; the indicator window's
@@ -240,26 +250,36 @@ unsafe fn hook_loop(mover: Thread, ready: Sender<Result<u32, String>>) {
         DispatchMessageW(&msg);
     }
 
-    hover::destroy_indicator();
+    hover::destroy_indicator(indicator);
     let _ = UnhookWindowsHookEx(hook);
-}
-
-pub fn disable() -> Result<(), String> {
-    let mut slot = SESSION.lock().map_err(|e| e.to_string())?;
     if let Ok(mut st) = state().lock() {
         st.active = false;
     }
+}
+
+pub fn disable() -> Result<(), String> {
     ACTIVE.store(false, Ordering::Relaxed);
+    let mut slot = SESSION.lock().map_err(|e| e.to_string())?;
     let Some(session) = slot.take() else {
+        if let Ok(mut st) = state().try_lock() {
+            st.active = false;
+        }
         return Ok(());
     };
     session.stop.store(true, Ordering::Relaxed);
     // The mover may be waiting on the window being dragged, so it is told to
     // stop but not waited for. The hook thread never blocks on other apps.
     session.mover.thread().unpark();
+    // Post WM_QUIT before touching DragState: the hook thread can hold that
+    // state lock while WindowFromPoint waits for this calling thread.
     unsafe {
         PostThreadMessageW(session.hook_thread_id, WM_QUIT, WPARAM(0), LPARAM(0))
             .map_err(|e| e.to_string())?;
+    }
+    // Clear the flag without blocking; the hook thread also clears it when
+    // its pump ends, so a later enable starts inactive.
+    if let Ok(mut st) = state().try_lock() {
+        st.active = false;
     }
     // Normally instant. Bounded, because a grab of our own window at this exact
     // moment makes the hook thread wait for the caller's thread.
