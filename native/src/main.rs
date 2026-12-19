@@ -12,6 +12,9 @@ mod file_actions;
 #[cfg(target_os = "windows")]
 mod files;
 #[cfg(target_os = "windows")]
+#[allow(dead_code, reason = "wired by the palette rewrite")]
+mod hotkeys;
+#[cfg(target_os = "windows")]
 mod icons;
 #[cfg(target_os = "windows")]
 mod input;
