@@ -2,6 +2,7 @@
 //! `@calc` / `@time` live-preview API.
 
 use crate::calculator::{CurrencyRatesState, evaluate_calc_query, evaluate_calc_query_pure};
+use crate::format::js_trim;
 use crate::math::CurrencyRates;
 use crate::model::{
     LivePreview, ProviderSpec, StepCommit, ToastLevel, ToolCommandSpec, ToolEffect, ToolSource,
@@ -86,7 +87,7 @@ pub fn calculator_step_live_preview(
     rates_state: &mut CurrencyRatesState,
     start_fetch: impl FnOnce(),
 ) -> Option<LivePreview> {
-    let trimmed = query.trim();
+    let trimmed = js_trim(query);
     if trimmed.is_empty() {
         return None;
     }
@@ -99,7 +100,7 @@ pub fn calculator_step_live_preview(
 
 /// Time Zone Converter input step `livePreview(query)`.
 pub fn timezones_step_live_preview(query: &str, ctx: &ToolsContext) -> Option<LivePreview> {
-    let trimmed = query.trim();
+    let trimmed = js_trim(query);
     if trimmed.is_empty() {
         return None;
     }
@@ -119,7 +120,7 @@ pub fn calculator_step_commit(
     rates_state: &mut CurrencyRatesState,
     start_fetch: impl FnOnce(),
 ) -> Result<StepCommit, String> {
-    let trimmed = query.trim();
+    let trimmed = js_trim(query);
     if trimmed.is_empty() {
         return Ok(StepCommit {
             result: ToolStepResult::Pop,
@@ -143,7 +144,7 @@ pub fn calculator_step_commit(
 
 /// Time Zone Converter input step `onCommitQuery(query)`.
 pub fn timezones_step_commit(query: &str, ctx: &ToolsContext) -> Result<StepCommit, String> {
-    let trimmed = query.trim();
+    let trimmed = js_trim(query);
     if trimmed.is_empty() {
         return Ok(StepCommit {
             result: ToolStepResult::Pop,
@@ -185,7 +186,7 @@ pub fn calc_preview(
 
 /// Direct `@time` live preview: converts a trimmed time-zone expression.
 pub fn time_preview(query: &str, ctx: &ToolsContext) -> Option<LivePreview> {
-    let trimmed = query.trim();
+    let trimmed = js_trim(query);
     if trimmed.is_empty() {
         return None;
     }
@@ -227,7 +228,7 @@ pub fn preview_at_query(
     let at_raw = query.strip_prefix('@')?;
     let space = at_raw.find(' ')?;
     let token = at_raw[..space].to_ascii_lowercase();
-    let rest = at_raw[space + 1..].trim();
+    let rest = js_trim(&at_raw[space + 1..]);
     if rest.is_empty() {
         return None;
     }
@@ -376,5 +377,24 @@ mod tests {
             })
         );
         assert!(preview_at_query("@find test", &ctx, None).is_none());
+    }
+
+    #[test]
+    fn live_preview_uses_javascript_trim_semantics() {
+        let ctx = ctx();
+        assert_eq!(
+            preview_at_query("@calc \u{feff}6*7\u{00a0}", &ctx, None),
+            Some(LivePreview {
+                label: "42".to_owned(),
+                sublabel: None,
+                copy: "42".to_owned(),
+            })
+        );
+        assert_eq!(
+            time_preview("\u{feff}4pm bst to est\u{00a0}", &ctx).map(|p| p.label),
+            Some("11:00 AM EST".to_owned())
+        );
+        // U+0085 is not whitespace in JavaScript.
+        assert!(calc_preview("\u{0085}6*7", &ctx, None).is_none());
     }
 }

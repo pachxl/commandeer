@@ -5,6 +5,34 @@
 //! search URLs with `encodeURIComponent`. These helpers reproduce the
 //! observable output without embedding a JavaScript runtime.
 
+/// ECMAScript `WhiteSpace` and `LineTerminator` code points used by
+/// `String.prototype.trim()`, `/\s/` and `/\s+/`. U+FEFF is whitespace in
+/// JavaScript while U+0085 is not.
+pub(crate) fn is_js_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    ) || ('\u{2000}'..='\u{200A}').contains(&c)
+}
+
+/// ECMAScript `String.prototype.trim()`.
+pub(crate) fn js_trim(text: &str) -> &str {
+    text.trim_matches(is_js_whitespace)
+}
+
 /// `Math.round` (ties toward +infinity, preserving negative zero).
 pub fn js_round(value: f64) -> f64 {
     if !value.is_finite() || value == 0.0 {
@@ -34,8 +62,84 @@ pub fn js_round(value: f64) -> f64 {
 }
 
 /// Shortest round-trip decimal digits of a positive finite non-zero `f64`, plus
-/// the base-10 exponent of the first digit.
+/// the base-10 exponent of the first digit. Mirrors ECMAScript
+/// `Number::toString`: choose the fewest significant digits that parse back to
+/// the same double, and on an exact decimal tie choose the even last digit.
 fn shortest_digits(value: f64) -> (String, i32) {
+    // The exact decimal expansion of an f64 terminates within 1074 fractional
+    // digits (the smallest subnormal); 1100 is enough for every finite value.
+    let exact = format!("{:.1100}", value);
+    let (int_part, frac_part) = exact
+        .split_once('.')
+        .expect("fixed formatting always includes a decimal point");
+    let mut digits: Vec<u8> = int_part.bytes().chain(frac_part.bytes()).collect();
+    let mut point_pos = int_part.len() as i32;
+    while digits.last() == Some(&b'0') {
+        digits.pop();
+    }
+    let leading = digits.iter().take_while(|&&digit| digit == b'0').count();
+    if leading > 0 {
+        digits.drain(..leading);
+        point_pos -= leading as i32;
+    }
+    // `n` is the position of the decimal point relative to the first digit:
+    // 10^(n-1) <= value < 10^n.
+    let n = point_pos;
+
+    for k in 1..=digits.len() {
+        let mut rounded = digits[..k].to_vec();
+        let round_up = if k < digits.len() {
+            let next = digits[k];
+            if next > b'5' {
+                true
+            } else if next < b'5' {
+                false
+            } else if digits[k + 1..].iter().any(|&digit| digit != b'0') {
+                true
+            } else {
+                rounded[k - 1] % 2 == 1
+            }
+        } else {
+            false
+        };
+        let mut overflow = false;
+        if round_up {
+            let mut carry = true;
+            for digit in rounded.iter_mut().rev() {
+                if !carry {
+                    break;
+                }
+                if *digit == b'9' {
+                    *digit = b'0';
+                } else {
+                    *digit += 1;
+                    carry = false;
+                }
+            }
+            overflow = carry;
+        }
+        let candidate_n = if overflow {
+            rounded = vec![b'0'; k];
+            rounded[0] = b'1';
+            n + 1
+        } else {
+            n
+        };
+        let digit_string = String::from_utf8(rounded).expect("ASCII digits");
+        let candidate = format!("{digit_string}e{}", candidate_n - k as i32);
+        if let Ok(parsed) = candidate.parse::<f64>()
+            && parsed.to_bits() == value.to_bits()
+        {
+            let trimmed = digit_string.trim_end_matches('0');
+            let digits = if trimmed.is_empty() {
+                digit_string
+            } else {
+                trimmed.to_owned()
+            };
+            return (digits, candidate_n - 1);
+        }
+    }
+    // Every finite f64 round-trips within 17 significant digits.
     let scientific = format!("{value:e}");
     let (mantissa, exponent) = scientific
         .split_once('e')
@@ -289,6 +393,29 @@ mod tests {
             "12%20usd%20to%20eur%20%26%20more%3F%20caf%C3%A9%2F%E6%9D%B1%E4%BA%AC"
         );
         assert_eq!(encode_uri_component("a-b_c.d!~*'()"), "a-b_c.d!~*'()");
+    }
+
+    #[test]
+    fn shortest_digits_uses_even_tie_break_for_large_values() {
+        // Exact halfway decimal ties: ...916.25 and ...720.125. ECMAScript
+        // chooses the even last digit; clippy's suggested literal rewrites
+        // would parse to the neighboring double, so build them from bits.
+        let negative_tie = f64::from_bits(0xc301_4d57_14ef_c062);
+        let positive_tie = f64::from_bits(0x42e1_997b_9a80_e604);
+        assert_eq!(js_number_to_string(negative_tie), "-608763876603916.2");
+        assert_eq!(js_number_to_string(positive_tie), "154807211132720.12");
+        assert_eq!(
+            format_fixed_en_us(negative_tie, 2),
+            "-608,763,876,603,916.20"
+        );
+    }
+
+    #[test]
+    fn js_whitespace_matches_trim_semantics() {
+        assert_eq!(js_trim("\u{FEFF} 42 \u{00A0}"), "42");
+        assert_eq!(js_trim("\u{0085}42\u{0085}"), "\u{0085}42\u{0085}");
+        assert!(is_js_whitespace('\u{202F}'));
+        assert!(!is_js_whitespace('\u{0085}'));
     }
 
     #[test]
