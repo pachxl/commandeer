@@ -1,3 +1,4 @@
+import { commandsFromRecords } from './snapshot'
 import type { Command, CommandProvider, PaletteItem, Step, StepResult } from '../types'
 import { appEvents } from '../lib/appEvents'
 import { openUrl, readQuicklinks, writeQuicklinks, type Quicklink } from '../lib/tauri'
@@ -76,7 +77,7 @@ function addQuicklinkStep(): Step {
               icon: null,
             }
             await writeQuicklinks([...all, next])
-            appEvents.refreshCommands?.()
+            appEvents.refreshCommands?.('quicklinks')
             appEvents.toast?.('Quick link saved', 'success')
             return { type: 'pop' }
           },
@@ -116,15 +117,14 @@ function removeQuicklinkStep(): Step {
       })
       if (!confirmed) return { type: 'stay' }
       await writeQuicklinks(all.filter(q => q.id !== quicklinkId))
-      appEvents.refreshCommands?.()
+      appEvents.refreshCommands?.('quicklinks')
       appEvents.toast?.('Quick link deleted', 'success')
       return { type: 'replace', step: removeQuicklinkStep() }
     },
   }
 }
 
-export async function loadQuicklinkCommands(): Promise<Command[]> {
-  const quicklinks = await readQuicklinks()
+const fromRecords = commandsFromRecords<Quicklink>(quicklinks => {
   return [
     {
       id: 'quicklink:add',
@@ -152,11 +152,16 @@ export async function loadQuicklinkCommands(): Promise<Command[]> {
       : []),
     ...quicklinks.map(quicklinkCommand),
   ]
+})
+
+export async function loadQuicklinkCommands(): Promise<Command[]> {
+  return fromRecords(await readQuicklinks())
 }
 
 export const quicklinksProvider: CommandProvider = {
   id: 'quicklinks',
   name: 'Quick Links',
   priority: 12,
+  refreshable: true,
   getCommands: loadQuicklinkCommands,
 }

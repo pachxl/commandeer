@@ -1,6 +1,7 @@
 // Monitor input switching (Windows, DDC/CI VCP 0x60 — the channel ASUS
 // DisplayWidget Center uses). Hardware-gated: commands only exist when a
 // connected monitor advertises input select, so most users never see them.
+import { commandsFromRecords } from './snapshot'
 import type { Command, CommandProvider, PaletteItem, Step, StepResult } from '../types'
 import {
   cachedMonitorInputs,
@@ -104,12 +105,14 @@ export function monitorInputCommands(monitors: MonitorInputs[]): Command[] {
   return [browse, ...direct]
 }
 
+const fromRecords = commandsFromRecords(monitorInputCommands)
 export const monitorInputProvider: CommandProvider = {
   id: 'monitor-input',
   name: 'Monitor Input',
   priority: 40,
+  refreshable: true,
   getCommands: async (): Promise<Command[]> => {
-    if (!IS_WINDOWS) return []
-    return monitorInputCommands(await cachedMonitorInputs())
+    if (!IS_WINDOWS) return fromRecords([])
+    return fromRecords(await cachedMonitorInputs())
   },
 }

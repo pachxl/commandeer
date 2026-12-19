@@ -212,7 +212,7 @@ export function buildItemActions(item: PaletteItem, ctx: ActionContext): ActionI
           if (!ok) return
           const all = await readQuicklinks()
           await writeQuicklinks(all.filter(x => x.id !== q.id))
-          appEvents.refreshCommands?.()
+          appEvents.refreshCommands?.('quicklinks')
           reloadStepRef.current()
           toast('Quick link deleted', 'success')
         },
@@ -238,7 +238,7 @@ export function buildItemActions(item: PaletteItem, ctx: ActionContext): ActionI
           if (!ok) return
           const all = await readNotes()
           await writeNotes(all.filter(x => x.id !== n.id))
-          appEvents.refreshCommands?.()
+          appEvents.refreshCommands?.('notes')
           reloadStepRef.current()
           toast('Note deleted', 'success')
         },

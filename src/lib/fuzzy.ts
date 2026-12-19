@@ -1,4 +1,4 @@
-import { Fzf } from 'fzf'
+import { Fzf, basicMatch } from 'fzf'
 
 export interface FuzzyMatch {
   score: number
@@ -43,9 +43,8 @@ function scoreSingleChar(text: string, q: string): number {
 // Score a whole list against a set of weighted fields in one pass, returning a
 // map of item → best weighted field score. Builds a single Fzf index per field
 // across all items (not one per item), so ranking N items over F fields costs F
-// index builds instead of N×F. This is the hot path on every keystroke, so the
-// batched form matters — the per-item variant below is a thin wrapper for
-// callers that only have one item.
+// index builds instead of N×F. Root search also retains those indexes between
+// queries. One-off sources can use this stateless path.
 export function fuzzyScoreFieldsBatch<T>(items: T[], query: string, fields: FuzzyField<T>[]): Map<T, number> {
   const best = new Map<T, number>()
 
@@ -69,21 +68,43 @@ export function fuzzyScoreFieldsBatch<T>(items: T[], query: string, fields: Fuzz
     return best
   }
 
-  for (const field of fields) {
-    const fieldItems = items
-      .map(item => ({ item, text: field.text(item) }))
-      .filter((x): x is { item: T; text: string } => !!x.text)
-    if (fieldItems.length === 0) continue
-    const fzf = new Fzf(fieldItems, { selector: x => x.text, casing: 'case-insensitive' })
-    for (const r of fzf.find(query)) {
-      const weighted = r.score * field.weight
-      const existing = best.get(r.item.item)
-      if (existing === undefined || weighted > existing) {
-        best.set(r.item.item, weighted)
+  return prepareFieldSearch(items, fields)(query)
+}
+
+// Rank once after combining the fields. Asking Fzf to sort each field
+// first wastes work and creates intermediate arrays on broad queries.
+export function prepareFieldSearch<T>(items: T[], fields: FuzzyField<T>[]) {
+  const indexes = fields.map(({ text, weight }) => {
+    const candidates = items
+      .map(item => ({ item, text: text(item) }))
+      .filter((entry): entry is { item: T; text: string } => !!entry.text)
+    const fzf = new Fzf(candidates, {
+      selector: entry => entry.text,
+      casing: 'case-insensitive',
+      sort: false,
+      // Fzf's match extension point lets us use its normal Unicode handling
+      // and scoring without backtracking to build highlight positions for
+      // every candidate. Visible labels compute their own highlights.
+      match(query) {
+        const scoreOnly: typeof this = Object.create(this)
+        scoreOnly.algoFn = (sensitive, normalize, forward, input, pattern, _positions, slab) =>
+          this.algoFn(sensitive, normalize, forward, input, pattern, false, slab)
+        return (basicMatch<(typeof candidates)[number]>).call(scoreOnly, query)
+      },
+    })
+    return { fzf, weight }
+  })
+  return (query: string) => {
+    const best = new Map<T, number>()
+    for (const { fzf, weight } of indexes) {
+      for (const r of fzf.find(query)) {
+        const weighted = r.score * weight
+        const existing = best.get(r.item.item)
+        if (existing === undefined || weighted > existing) best.set(r.item.item, weighted)
       }
     }
+    return best
   }
-  return best
 }
 
 // Like fuzzyFilterScored but supports a list of weighted fields.

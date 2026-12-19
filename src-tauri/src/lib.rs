@@ -422,6 +422,8 @@ pub fn run() {
                 });
             }
 
+            app.manage(commands::command_sources::SourceWatcher::default());
+
             // Self-hosted file index (SQLite + FTS5) backing the find: search.
             let file_index = commands::file_index::FileIndex::new(app.app_handle())?;
             let file_index_clone = file_index.clone();
@@ -670,6 +672,7 @@ pub fn run() {
             commands::launcher::running_app_paths,
             commands::launcher::run_app,
             commands::bookmarks::list_bookmarks,
+            commands::command_sources::watch_command_sources,
             commands::search::search_files,
             commands::search::file_info,
             commands::search::path_icon,

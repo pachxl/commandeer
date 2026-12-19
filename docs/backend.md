@@ -4,6 +4,18 @@ The Rust side is a collection of focused command modules composed by
 `src-tauri/src/lib.rs`. The module boundary is both an ownership boundary and a
 platform-gating boundary.
 
+## Command-source notifications
+
+`watch_command_sources` installs a nonrecursive watcher from persisted paths.
+It covers the store, the scripts directory and its immediate children, plus
+the same browser profiles used for bookmark discovery. Directory watches
+handle atomic renames. `command-source-changed` carries only the source ID,
+or `all` for a rescan. The frontend groups bursts for 200 ms while focused and
+retains dirty IDs while hidden. Focus after 60 seconds triggers a full
+reconciliation, including new profiles. Changing script directories replaces
+the watches. If registration is incomplete, every focus reconciles.
+The file-search index has its own independent watcher.
+
 ## Registration is the API
 
 `lib.rs` registers every callable function in `tauri::generate_handler!`. A

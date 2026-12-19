@@ -51,7 +51,9 @@ dismissal. A `Command` either runs an action or creates a `Step`; a `Step` loads
 The normal interaction is:
 
 1. Show the hidden palette and capture the previously focused window/folder.
-2. Refresh cached and dynamic command sources.
+2. Reuse the latest command snapshot. On focus, check app and monitor caches,
+   apply pending file notifications and reconcile stale sources. A failed
+   watcher registration falls back to reconciling on each focus.
 3. Rank the root list or enter a step with `Right`/`Enter`.
 4. Load step items, preserving only the newest request for the current step.
 5. Run the selected action or push/replace/pop a step.

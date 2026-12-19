@@ -8,6 +8,8 @@
     "build": "tsc && vite build",
     "test": "vitest run && node --test tauri-version-tests.cjs .github/scripts/atomic-release.node-test.mjs",
     "test:release": "node --test .github/scripts/atomic-release.node-test.mjs",
+    "bench:compare": "node bench/compare.mjs",
+    "bench:palette": "vitest run bench/palette.test.ts --mode benchmark",
     "preview": "vite preview",
     "tauri": "node tauri.cjs",
     "release": "node release.cjs",

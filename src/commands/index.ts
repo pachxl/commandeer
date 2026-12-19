@@ -1,5 +1,5 @@
-import type { AppConfig, Command, Step, PaletteItem } from '../types'
-import { listScripts, openUrl, runScript, type ScriptInfo } from '../lib/tauri'
+import type { Command, Step, PaletteItem } from '../types'
+import { openUrl, runScript, type ScriptInfo } from '../lib/tauri'
 import { hasIcon } from '../components/Icon'
 
 // Togglable in Settings (App reads the visibility flag when building the list)
@@ -22,11 +22,6 @@ export const webSearchCommand: Command = {
       return { type: 'done' }
     },
   }),
-}
-
-export async function loadScriptCommands(config: AppConfig): Promise<{ commands: Command[]; scripts: ScriptInfo[] }> {
-  const scripts = await listScripts(config.scripts_dir)
-  return { commands: scriptsToCommands(scripts), scripts }
 }
 
 // Resolve a script's display icon: a metadata-declared named icon wins if the

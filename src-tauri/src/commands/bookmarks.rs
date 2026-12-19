@@ -227,35 +227,41 @@ fn firefox_parent_dir(home: &Path) -> Option<PathBuf> {
     }
 }
 
+// Readers and change notifications must cover exactly the same profiles.
+pub(super) fn chromium_profiles(home: &Path) -> Vec<(String, PathBuf)> {
+    let mut profiles = Vec::new();
+    for (name, root) in chromium_browser_paths(home) {
+        let default = root.join("Default");
+        if default.is_dir() {
+            profiles.push((name.clone(), default));
+        }
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with("Profile ")
+                    && entry.path().is_dir()
+                {
+                    profiles.push((name.clone(), entry.path()));
+                }
+            }
+        }
+    }
+    profiles
+}
+
+pub(super) fn firefox_profile(home: &Path) -> Option<PathBuf> {
+    firefox_profile_dir(&firefox_parent_dir(home)?)
+}
+
 #[tauri::command]
 pub async fn list_bookmarks(app: tauri::AppHandle) -> Result<Vec<Bookmark>, String> {
     tokio::task::spawn_blocking(move || {
         let home = app.path().home_dir().map_err(|e| e.to_string())?;
-
-        let mut out: Vec<Bookmark> = Vec::new();
-
-        for (name, root) in chromium_browser_paths(&home) {
-            // Some Chromium variants keep profiles under "Default", others use
-            // "Profile 1", etc. Read Default if present; also read Profile N.
-            let default_profile = root.join("Default");
-            if default_profile.exists() {
-                read_chromium_profile(&default_profile, &name, &mut out);
-            }
-            if let Ok(entries) = std::fs::read_dir(&root) {
-                for entry in entries.flatten() {
-                    let file_name = entry.file_name();
-                    let fname = file_name.to_string_lossy();
-                    if fname.starts_with("Profile ") {
-                        read_chromium_profile(&entry.path(), &name, &mut out);
-                    }
-                }
-            }
+        let mut out = Vec::new();
+        for (name, profile) in chromium_profiles(&home) {
+            read_chromium_profile(&profile, &name, &mut out);
         }
-
-        if let Some(parent) = firefox_parent_dir(&home) {
-            if let Some(profile) = firefox_profile_dir(&parent) {
-                read_firefox_bookmarks(&profile, &mut out);
-            }
+        if let Some(profile) = firefox_profile(&home) {
+            read_firefox_bookmarks(&profile, &mut out);
         }
 
         // Dedupe by URL, keeping the first (usually Chrome before Edge, etc.).

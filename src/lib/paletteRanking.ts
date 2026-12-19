@@ -3,7 +3,7 @@
 // Pure, JSX-free helpers extracted from Palette.tsx: user overrides (aliases &
 // pins) and the weighted fuzzy ranking that orders root query results.
 
-import { fuzzyScoreFieldsBatch } from './fuzzy'
+import { fuzzyScoreFieldsBatch, prepareFieldSearch } from './fuzzy'
 import { frecencyBonus } from './frecency'
 import type { CommandOverride } from './tauri'
 import type { PaletteItem } from '../types'
@@ -38,13 +38,57 @@ const RANK_FIELDS = [
   { text: (item: PaletteItem) => item.searchText, weight: 0.35 },
 ]
 
+// The flat array is immutable and replaced when commands or overrides change.
+// A fresh array from a provider must never invalidate this much larger index.
+function snapshot(raw: PaletteItem[]) {
+  const ids = new Set<string>()
+  const items = raw.filter(item => {
+    if (ids.has(item.id)) return false
+    ids.add(item.id)
+    return true
+  })
+  let search: ReturnType<typeof prepareFieldSearch<PaletteItem>> | undefined
+  return {
+    items,
+    ids,
+    score(query: string) {
+      if (query.length < 2) return fuzzyScoreFieldsBatch(items, query, RANK_FIELDS)
+      search ??= prepareFieldSearch(items, RANK_FIELDS)
+      return search(query)
+    },
+  }
+}
+const snapshots = new WeakMap<PaletteItem[], ReturnType<typeof snapshot>>()
+
 // Root query results: scripts and provider results ranked together by weighted
 // fuzzy score, hard bonuses for exact/prefix label matches, alias matches,
 // pins, and frecency. Alias-prefix matches are hoisted above everything.
 // Array.sort is stable, so ties preserve input order (no row flicker).
-export function buildQueryResults(items: PaletteItem[], query: string, overrides: Overrides): PaletteItem[] {
+export function buildQueryResults(
+  raw: PaletteItem[],
+  query: string,
+  overrides: Overrides,
+  dynamic: PaletteItem[] = [],
+): PaletteItem[] {
   const q = query.trim().toLowerCase()
-  const baseScores = fuzzyScoreFieldsBatch(items, query, RANK_FIELDS)
+  let base = snapshots.get(raw)
+  if (!base) {
+    base = snapshot(raw)
+    snapshots.set(raw, base)
+  }
+  const baseScores = base.score(query)
+  let items = base.items
+  if (dynamic.length) {
+    const ids = base.ids
+    const seen = new Set<string>()
+    const extra = dynamic.filter(i => {
+      if (ids.has(i.id) || seen.has(i.id)) return false
+      seen.add(i.id)
+      return true
+    })
+    for (const [item, score] of fuzzyScoreFieldsBatch(extra, query, RANK_FIELDS)) baseScores.set(item, score)
+    items = items.concat(extra)
+  }
 
   // Use for-loop instead of map+filter to avoid intermediate array allocations
   const ranked: Array<{

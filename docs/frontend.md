@@ -40,6 +40,24 @@ provider id and priority, and decide whether its children belong in a virtual
 folder or should be directly searchable. Keep command ids stable: frecency,
 overrides, pinned state, and per-command hotkeys use them as durable keys.
 
+### Refresh and search
+
+The provider loader preserves priority and stores each provider's last good
+command array. Mark dynamic providers `refreshable` and request their ID through
+`appEvents.refreshCommands` after an edit. Use the same array when the inputs
+are unchanged. Compare input records before creating closures. Serial refreshes
+carry pending source IDs forward and discard superseded assemblies.
+
+The flat list changes only with commands and overrides. Treat its rows as
+immutable. A weakly keyed snapshot deduplicates IDs once, then prepares Fzf
+indexes on the first multi-character search. Single characters retain their
+special scoring. Fzf computes scores without per-row highlight positions or
+intermediate field sorts. The palette highlights rendered labels separately.
+Dynamic calculator and process results are scored independently, with root
+IDs winning ties. Pins, aliases and usage bonuses are applied on each query.
+Bookmark names and URLs already occur in the flat rows, so typing never
+requests another browser scan.
+
 ## Palette state and async safety
 
 `Palette.tsx` and `paletteReducer.ts` manage the step stack, query, item cache,

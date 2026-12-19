@@ -40,6 +40,7 @@ changes.
 | File                                       | Responsibility                                         | Detailed page                |
 | ------------------------------------------ | ------------------------------------------------------ | ---------------------------- |
 | `src/providers/index.ts`                   | Provider registry, priority ordering, isolation        | [`frontend.md`](frontend.md) |
+| `src/providers/snapshot.ts`                | Record-based provider snapshots                        | [Frontend](frontend.md)      |
 | `src/providers/appLauncher.ts`             | Installed app cache, running badges, launch commands   | [`features.md`](features.md) |
 | `src/providers/bookmarks.ts`               | Browser bookmark loading/search commands               | [`commands.md`](commands.md) |
 | `src/providers/calculator.ts`              | Calculator query results and currency warmup           | [`commands.md`](commands.md) |
@@ -105,6 +106,7 @@ changes.
 | `src/lib/paletteItems.ts`          | Command-to-item and visible-item helpers         | [`frontend.md`](frontend.md)                             |
 | `src/lib/paletteRanking.ts`        | Fuzzy/relevance/frecency ranking                 | [`frontend.md`](frontend.md)                             |
 | `src/lib/fuzzy.ts`                 | Fzf matching and highlight helpers               | [`frontend.md`](frontend.md)                             |
+| `src/lib/performance.ts`           | Opt-in User Timing measurements                  | [Testing](testing.md)                                    |
 | `src/lib/fuzzy.test.ts`            | Weighted and single-character fuzzy regressions  | [`testing.md`](testing.md)                               |
 | `src/lib/configPaths.ts`           | Cross-platform configured-path validation        | [`configuration.md`](configuration.md)                   |
 | `src/lib/configPaths.test.ts`      | Configured-path parsing regressions              | [`testing.md`](testing.md)                               |
@@ -140,6 +142,7 @@ changes.
 | `src-tauri/src/commands/file_index.rs`       | SQLite/FTS5 index and notify watcher                   | [`features.md`](features.md), [`storage.md`](storage.md)                                 |
 | `src-tauri/src/commands/explorer.rs`         | Active Explorer/Finder folder and recursive listing    | [`features.md`](features.md), [`platforms.md`](platforms.md)                             |
 | `src-tauri/src/commands/bookmarks.rs`        | Browser bookmark discovery                             | [`commands.md`](commands.md)                                                             |
+| `src-tauri/src/commands/command_sources.rs`  | Scoped command-source change notifications             | [Backend](backend.md)                                                                    |
 | `src-tauri/src/commands/store.rs`            | Notes, Quick Links, themes, overrides files            | [`storage.md`](storage.md)                                                               |
 | `src-tauri/src/commands/persistence.rs`      | Atomic replacement for app-owned persistent files      | [`storage.md`](storage.md)                                                               |
 | `src-tauri/src/commands/clipboard.rs`        | Clipboard monitor and text IPC                         | [`features.md`](features.md)                                                             |

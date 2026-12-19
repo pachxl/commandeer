@@ -35,6 +35,31 @@ manifest and rejection of a missing updater payload. The live workflow adds the
 GitHub-side invariant: packages stay on one draft until every expected asset and
 the uploaded `latest.json` have been validated, then the draft is published once.
 
+## Palette performance
+
+Use `npm run bench:compare` for the paired baseline test. Run `npm run bench:palette` on an idle machine for single-revision results. For comparison with an older
+checkout, copy `bench/palette.test.ts` and `bench/fixture.ts` into that checkout and run
+`npx --no-install vitest run bench/palette.test.ts --mode benchmark`.
+Normal tests run the same fixture with deterministic call-count assertions.
+
+The harness counts mocked source calls across ten immediate focus events
+and twenty settled provider searches. It times `computeMatchedItems` for
+100 warm searches at each list size. It prints the order digest for the
+first twenty queries. Compare digests as well as milliseconds. This synthetic
+test excludes native IO, the first index build, rendering and display latency.
+See [the Windows measurements](palette-performance.md).
+
+For timing in the actual palette, set `localStorage.setItem('commandeer:perf','true')`
+in the palette webview console, then reload. Record the Performance panel
+while opening and typing. User Timing measures named `commandeer:refresh`,
+`commandeer:providers`, `commandeer:root-match` and `commandeer:input-commit`
+cover refresh, provider execution, matching and input to React layout commit.
+The last measure ends before paint. Each name resets after 200 entries. No
+query text or paths are recorded. Remove the key and reload to disable.
+For real interaction tests use a release build and check a warm reopen,
+typed aliases, last-used scripts, a bookmark edit while hidden, external
+script edits, note and link deletion, app dots, and Enter after a refresh.
+
 ## Frontend tests
 
 Current regression coverage includes Palette reducer transitions, fuzzy

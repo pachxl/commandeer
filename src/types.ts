@@ -207,6 +207,8 @@ export interface Command {
 // A source of commands: static entries for the root list (getCommands) and/or
 // dynamic per-query results surfaced inline at root (search)
 export interface CommandProvider {
+  // Refresh on reconciliation. Omit only for providers with static commands.
+  refreshable?: boolean
   id: string
   name: string
   priority: number

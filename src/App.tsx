@@ -1,13 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { loadScriptCommands, scriptsToCommands, webSearchCommand } from './commands'
+import { scriptsToCommands, webSearchCommand } from './commands'
 import { settingsCommand } from './commands/settings'
-import { loadProviderCommands } from './providers'
+import { startTiming, finishTiming } from './lib/performance'
+import { createProviderLoader } from './providers'
 import { killProcessCommand } from './providers/processes'
-import { appEvents } from './lib/appEvents'
+import { appEvents, type RefreshSource } from './lib/appEvents'
 import { applyThemeByName } from './lib/themes'
 import { applyStyle } from './lib/styles'
 import {
+  listScripts,
+  watchCommandSources,
+  onCommandSourcesChanged,
   onCommandDeepLink,
   onCommandHotkey,
   readConfig,
@@ -71,66 +75,96 @@ export default function App() {
   // untrusted external URI navigation.
   const commandHotkeyRef = useRef<((commandId: string) => void) | null>(null)
   const commandDeepLinkRef = useRef<((commandId: string) => void) | null>(null)
-  const refreshGenerationRef = useRef(0)
-  const refreshPromiseRef = useRef<Promise<void> | null>(null)
+  const [loadProviders] = useState(() => createProviderLoader())
+  const pending = useRef(new Set<RefreshSource>())
+  const inFlight = useRef<Promise<void> | null>(null)
+  const published = useRef<{
+    scripts: Command[]
+    serialized: string
+    providers: Command[]
+    web: boolean
+  }>()
+  const lastReconcile = useRef(0)
+  const watching = useRef(false)
 
-  function refresh(): Promise<void> {
-    refreshGenerationRef.current += 1
-    if (refreshPromiseRef.current) return refreshPromiseRef.current
+  // Keep requests serialized. A late event invalidates the in-flight snapshot;
+  // carry its requested sources forward so an unrelated update never gets lost.
+  function refresh(...sources: RefreshSource[]): Promise<void> {
+    for (const source of sources) pending.current.add(source)
+    if (inFlight.current) return inFlight.current
 
-    const run = async () => {
+    const drain = async () => {
+      const started = startTiming()
       try {
-        while (true) {
-          const generation = refreshGenerationRef.current
-          const configSnapshot: AppConfig = {
-            ...configRef.current,
-            search_paths: configRef.current.search_paths ? [...configRef.current.search_paths] : undefined,
-          }
-          const webSearchVisible = isWebSearchVisible()
-
+        while (pending.current.size) {
+          const requested = pending.current
+          pending.current = new Set()
+          const previous = published.current
+          const full = !previous || requested.has('all')
+          const config = { ...configRef.current, search_paths: configRef.current.search_paths?.slice() }
+          const web = isWebSearchVisible()
           try {
-            const { commands: cmds, scripts } = await loadScriptCommands(configSnapshot)
-            if (generation !== refreshGenerationRef.current) continue
+            if (full || requested.has('scripts')) {
+              watching.current = await watchCommandSources().catch(() => false)
+            }
+            const [records, providers] = await Promise.all([
+              full || requested.has('scripts')
+                ? listScripts(config.scripts_dir).catch(err => {
+                    // Wait for providers even on failure: never overlap loader runs.
+                    watching.current = false
+                    console.error(err)
+                    return undefined
+                  })
+                : undefined,
+              loadProviders(config, requested),
+            ])
+            if (pending.current.size) {
+              for (const id of requested) pending.current.add(id)
+              continue
+            }
 
-            const providerCmds = await loadProviderCommands(configSnapshot).catch(err => {
-              console.error(err)
-              return [] as Command[]
-            })
-
-            // A newer request arrived while loading. Discard the whole snapshot,
-            // including its cache and inline-script state, and load that request
-            // next instead of briefly rendering mixed generations.
-            if (generation !== refreshGenerationRef.current) continue
-
-            localStorage.setItem(SCRIPTS_CACHE_KEY, JSON.stringify(scripts))
-            const inline = scripts
-              .filter(s => !s.is_folder && s.metadata?.mode === 'inline' && s.metadata.refresh_seconds != null)
-              .map(s => ({ path: s.path, refreshSeconds: s.metadata!.refresh_seconds! }))
-            setInlineScripts(inline)
-
-            // Commands tagged with a folderName (Apps, System, Tools, Quick
-            // Links, Notes, Bookmarks) are hidden from the root browse but stay
-            // in the flat search. There are no browse folders for them.
-            const webSearchCmds = webSearchVisible ? [webSearchCommand] : []
-            setCommands([...cmds, ...webSearchCmds, ...providerCmds, settingsCommand(configRef.current)])
+            if (!records && !previous) continue
+            if (full) lastReconcile.current = Date.now()
+            let scripts = previous?.scripts ?? []
+            let serialized = previous?.serialized ?? ''
+            if (records) {
+              const next = JSON.stringify(records)
+              if (next !== serialized) {
+                serialized = next
+                scripts = scriptsToCommands(records)
+                try {
+                  localStorage.setItem(SCRIPTS_CACHE_KEY, serialized)
+                } catch (err) {
+                  console.error(err)
+                }
+                setInlineScripts(
+                  records
+                    .filter(s => !s.is_folder && s.metadata?.mode === 'inline' && s.metadata.refresh_seconds != null)
+                    .map(s => ({ path: s.path, refreshSeconds: s.metadata!.refresh_seconds! })),
+                )
+              }
+            }
+            if (previous && previous.scripts === scripts && previous.providers === providers && previous.web === web)
+              continue
+            published.current = { scripts, serialized, providers, web }
+            setCommands([
+              ...scripts,
+              ...(web ? [webSearchCommand] : []),
+              ...providers,
+              settingsCommand(configRef.current),
+            ])
           } catch (err) {
+            watching.current = false
             console.error(err)
           }
-
-          if (generation === refreshGenerationRef.current) return
         }
       } finally {
-        // Clear before this async function settles so a just-arrived request
-        // cannot observe a completed promise and get dropped.
-        refreshPromiseRef.current = null
+        inFlight.current = null
+        finishTiming('refresh', started)
       }
     }
-
-    // Defer the drain until the in-flight ref is assigned. This also keeps a
-    // future synchronous loader failure from leaving a settled promise behind.
-    const running = Promise.resolve().then(run)
-    refreshPromiseRef.current = running
-    return running
+    inFlight.current = Promise.resolve().then(drain)
+    return inFlight.current
   }
 
   useEffect(() => {
@@ -138,15 +172,27 @@ export default function App() {
     let unlisten: (() => void) | undefined
     let unlistenHotkey: (() => void) | undefined
     let unlistenDeepLink: (() => void) | undefined
+    let unlistenSources: (() => void) | undefined
+    const dirty = new Set<RefreshSource>()
+    let focused = false
+    let focusChanged = false
+    let timer: number | undefined
+    const flush = (...extra: RefreshSource[]) => {
+      window.clearTimeout(timer)
+      const sources = [...dirty, ...extra]
+      dirty.clear()
+      void refresh(...sources)
+    }
     let removeDismissListeners: (() => void) | undefined
 
     ;(async () => {
       try {
         const cfg = await readConfig()
+        if (disposed) return
         // Merge into the shared mutable object so settings steps and the
         // Palette always see the same, current config.
         Object.assign(configRef.current, cfg)
-        if (!disposed) setConfig(configRef.current)
+        setConfig(configRef.current)
         // Apply theme first, then the UI style so structural/material variables
         // win. Onix owns its neutral glass palette but keeps the theme accent.
         applyThemeByName(cfg.theme)
@@ -162,12 +208,39 @@ export default function App() {
         console.error(err)
       }
 
-      await refresh()
+      if (disposed) return
+      try {
+        unlistenSources = await onCommandSourcesChanged(source => {
+          if (disposed) return
+          dirty.add(source)
+          if (focused) {
+            window.clearTimeout(timer)
+            timer = window.setTimeout(flush, 200)
+          }
+        })
+      } catch (err) {
+        console.error(err)
+      }
+      if (disposed) {
+        unlistenSources?.()
+        return
+      }
+
+      await refresh('all')
+      if (disposed) return
       setGameMode(gameModeEnabled).catch(console.error)
 
       unlistenHotkey = await onCommandHotkey(id => commandHotkeyRef.current?.(id))
+      if (disposed) {
+        unlistenHotkey()
+        return
+      }
       unlistenDeepLink = await onCommandDeepLink(id => commandDeepLinkRef.current?.(id))
 
+      if (disposed) {
+        unlistenDeepLink()
+        return
+      }
       const win = getCurrentWindow()
       // Palette owns Escape while one of its navigation/confirmation states is
       // active. This window-level bubble listener is only a fallback for an
@@ -188,9 +261,14 @@ export default function App() {
         window.removeEventListener('blur', dismiss)
       }
 
-      unlisten = await win.onFocusChanged(({ payload: focused }) => {
+      unlisten = await win.onFocusChanged(({ payload }) => {
+        focusChanged = true
+        focused = payload
         if (focused) {
-          refresh()
+          // Monitor capabilities and app running flags have their own caches.
+          // Reconcile occasionally for missed events and newly created profiles.
+          if (!unlistenSources || !watching.current || Date.now() - lastReconcile.current >= 60_000) flush('all')
+          else flush('apps', 'monitor-input')
           // Re-assert the saved transparency every time the launcher is shown.
           // The window is reused across hide/show, but layered-window alpha can
           // be dropped by the OS (and a value set while hidden at startup never
@@ -200,19 +278,22 @@ export default function App() {
             setWindowTransparency(transparency).catch(console.error)
           }
         } else {
+          window.clearTimeout(timer)
           dismiss()
         }
       })
-      if (disposed) {
-        unlisten?.()
-        unlistenHotkey?.()
-        unlistenDeepLink?.()
-        removeDismissListeners?.()
+      if (disposed) unlisten()
+      else if ((await win.isFocused().catch(() => false)) && !disposed && !focusChanged) {
+        // A shortcut may have opened the window during the initial scan.
+        focused = true
+        if (dirty.size) flush()
       }
     })()
 
     return () => {
       disposed = true
+      window.clearTimeout(timer)
+      unlistenSources?.()
       unlisten?.()
       unlistenHotkey?.()
       unlistenDeepLink?.()
@@ -247,7 +328,7 @@ export default function App() {
 
   function toggleWebSearch() {
     localStorage.setItem(WEB_SEARCH_KEY, String(!isWebSearchVisible()))
-    void refresh()
+    void refresh('web')
   }
 
   function toggleSystemStats() {
@@ -273,8 +354,8 @@ export default function App() {
   appEvents.isSystemStatsVisible = () => systemStatsVisible
   appEvents.getScale = () => paletteScale
   appEvents.setScale = setPaletteScale
-  appEvents.refreshCommands = () => {
-    void refresh()
+  appEvents.refreshCommands = (source = 'all') => {
+    void refresh(source)
   }
 
   return (

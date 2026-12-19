@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { openPath as tauriOpenPath, openUrl as tauriOpenUrl } from '@tauri-apps/plugin-opener'
+import type { FileSource } from './appEvents'
 import type { AppConfig } from '../types'
 
 export interface ScriptArgument {
@@ -168,6 +169,11 @@ export interface Bookmark {
   url: string
   browser: string
 }
+
+export const onCommandSourcesChanged = (callback: (source: FileSource | 'all') => void) =>
+  listen<FileSource | 'all'>('command-source-changed', event => callback(event.payload))
+
+export const watchCommandSources = () => invoke<boolean>('watch_command_sources')
 
 export const listBookmarks = () => invoke<Bookmark[]>('list_bookmarks')
 

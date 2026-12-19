@@ -462,7 +462,7 @@ function scriptsDirectoryForm(config: AppConfig): Step {
         const next: AppConfig = { ...config, scripts_dir: path }
         await writeConfig(next)
         Object.assign(config, next)
-        appEvents.refreshCommands?.()
+        appEvents.refreshCommands?.('scripts')
         appEvents.toast?.('Scripts directory saved and commands reloaded', 'success')
         return { type: 'done' }
       } catch (error) {

@@ -1,6 +1,8 @@
 // Bridge between App-level state (game mode, usage panels, command
 // list) and commands defined outside the component tree. App registers its
 // toggles and getters here; commands and settings steps read/call them.
+export type FileSource = 'scripts' | 'notes' | 'quicklinks' | 'bookmarks'
+export type RefreshSource = FileSource | 'apps' | 'monitor-input' | 'web' | 'all'
 export const appEvents: {
   toggleGameMode?: () => void
   toggleClaudeUsage?: () => void
@@ -19,7 +21,7 @@ export const appEvents: {
   getScale?: () => number
   setScale?: (scale: number) => void
   // Rebuild the root command list (e.g. after a note or quick link changes)
-  refreshCommands?: () => void
+  refreshCommands?: (source?: RefreshSource) => void
   // Show a transient toast above the results list (registered by Palette)
   toast?: (message: string, kind?: 'success' | 'error' | 'info') => void
   // Show a HUD confirmation pill and then dismiss the launcher (registered by

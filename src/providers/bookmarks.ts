@@ -1,3 +1,4 @@
+import { commandsFromRecords } from './snapshot'
 import type { Command, CommandProvider } from '../types'
 import { listBookmarks, openUrl, type Bookmark } from '../lib/tauri'
 
@@ -18,25 +19,20 @@ function bookmarkCommand(bookmark: Bookmark): Command {
   }
 }
 
-// Bookmarks live as a sub-folder inside Tools; the folder's children are these
-// item commands (App.tsx wires the folder). Each item also stays in the flat
-// search via its folderName tag.
-export async function loadBookmarkCommands(): Promise<Command[]> {
-  const bookmarks = await listBookmarks()
+// The flat snapshot already contains name, URL and browser. Never ask
+// the browser for a second copy when the user pauses between keys.
+const fromRecords = commandsFromRecords<Bookmark>(bookmarks => {
   return bookmarks.map(bookmarkCommand)
+})
+
+export async function loadBookmarkCommands(): Promise<Command[]> {
+  return fromRecords(await listBookmarks())
 }
 
 export const bookmarksProvider: CommandProvider = {
   id: 'bookmarks',
   name: 'Bookmarks',
   priority: 10,
+  refreshable: true,
   getCommands: loadBookmarkCommands,
-  search: async (query: string): Promise<Command[]> => {
-    const trimmed = query.trim().toLowerCase()
-    if (!trimmed || trimmed.length < 2) return []
-    const bookmarks = await listBookmarks()
-    return bookmarks
-      .filter(b => b.name.toLowerCase().includes(trimmed) || b.url.toLowerCase().includes(trimmed))
-      .map(bookmarkCommand)
-  },
 }

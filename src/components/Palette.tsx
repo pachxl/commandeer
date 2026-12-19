@@ -1,4 +1,4 @@
-import { useReducer, useEffect, useRef, useState, useCallback, useMemo, MutableRefObject } from 'react'
+import { useLayoutEffect, useReducer, useEffect, useRef, useState, useCallback, useMemo, MutableRefObject } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { recordUse } from '../lib/frecency'
 import { getOverrides } from '../lib/overrides'
@@ -7,6 +7,7 @@ import { SETTINGS_COMMAND_ID } from '../commands/settings'
 import { VOLUME_MIXER_COMMAND_ID } from '../providers/volume'
 import { loadActiveFolderItems, openFileItem } from '../commands/fileSearch'
 import { loadGlobalFileResults } from '../commands/globalFileSearch'
+import { startTiming, finishTiming } from '../lib/performance'
 import { searchAllProviders } from '../providers'
 import { IS_LINUX, IS_MAC, openUrl, setPaletteSurface } from '../lib/tauri'
 import type { ActionItem, AppConfig, Command, PaletteItem } from '../types'
@@ -286,11 +287,11 @@ export default function Palette({
     }
   }, [commandDeepLinkRef, handleCommandDeepLink])
 
-  // Reinitialise root items when the commands list or overrides change. The
-  // Settings command is kept out of both lists — it's appended as the
-  // always-last row below.
-  useEffect(() => {
-    const lastId = localStorage.getItem(LAST_CMD_KEY)
+  const [lastId, setLastId] = useState(() => localStorage.getItem(LAST_CMD_KEY))
+
+  // Derive rows in the render that publishes their actions. A background
+  // refresh must not reset the loading state of a step or an @find request.
+  const rootItems = useMemo(() => {
     const withOverrides = (items: PaletteItem[]) => items.map(i => applyOverride(i, overrides[i.id]))
 
     // Hierarchical view: everything from the user's commands folder first
@@ -307,26 +308,17 @@ export default function Palette({
     const sortedScripts = lastId
       ? [...scriptLoose].sort((a, b) => (a.id === lastId ? -1 : b.id === lastId ? 1 : 0))
       : scriptLoose
-    dispatch({
-      type: 'SET_ITEMS',
-      stepId: '__root__',
-      items: withOverrides(commandsToItems([...scriptFolders, ...sortedScripts, ...builtinFolders, ...builtinLoose])),
-      preserveSelection: true,
-    })
+    return withOverrides(commandsToItems([...scriptFolders, ...sortedScripts, ...builtinFolders, ...builtinLoose]))
+  }, [commands, overrides, lastId])
 
-    // Flat view: all scripts (no folder nav items) for cross-folder search
-    const allScripts = commands.filter(c => !c.isFolder && c.id !== SETTINGS_COMMAND_ID)
-    dispatch({
-      type: 'SET_ITEMS',
-      stepId: '__root_flat__',
-      items: withOverrides(commandsToFlatItems(allScripts)),
-      preserveSelection: true,
-    })
+  // Changing the last-used script only affects browse order, never the index.
+  const flatItems = useMemo(() => {
+    const searchable = commands.filter(c => !c.isFolder && c.id !== SETTINGS_COMMAND_ID)
+    return commandsToFlatItems(searchable).map(i => applyOverride(i, overrides[i.id]))
   }, [commands, overrides])
 
   // Current step key
   const currentStep = state.stepStack[state.stepStack.length - 1] ?? null
-  const cacheKey = currentStep?.id ?? '__root__'
 
   // Root @-mode parsing (@find/@search/@web/@calc/@time) — see paletteModes.
   const at = useMemo(() => parseAtQuery(state.query, !!currentStep), [state.query, currentStep])
@@ -416,13 +408,14 @@ export default function Palette({
     const requestId = ++providerRequestRef.current
     if (providerTimeoutRef.current) window.clearTimeout(providerTimeoutRef.current)
     if (currentStep || atRaw !== null || !state.query.trim()) {
-      setProviderCommands([])
+      setProviderCommands(prev => (prev.length ? [] : prev))
       return
     }
     providerTimeoutRef.current = window.setTimeout(async () => {
       try {
         const cmds = await searchAllProviders(state.query, configRef.current)
-        if (requestId === providerRequestRef.current) setProviderCommands(cmds)
+        if (requestId === providerRequestRef.current)
+          setProviderCommands(prev => (!prev.length && !cmds.length ? prev : cmds))
       } catch (err) {
         console.error(err)
       }
@@ -513,15 +506,15 @@ export default function Palette({
   const rawItems = useMemo(
     () =>
       currentStep
-        ? (state.itemCache[cacheKey] ?? [])
+        ? (state.itemCache[currentStep.id] ?? [])
         : folderMode
           ? (state.itemCache['__folder__'] ?? [])
           : findMode
             ? (state.itemCache['__global__'] ?? [])
             : state.query
-              ? (state.itemCache['__root_flat__'] ?? [])
-              : (state.itemCache['__root__'] ?? []),
-    [cacheKey, currentStep, findMode, folderMode, state.itemCache, state.query],
+              ? flatItems
+              : rootItems,
+    [rootItems, flatItems, currentStep, findMode, folderMode, state.itemCache, state.query],
   )
   const isInputStep = currentStep?.isInputStep ?? false
   const isSliderStep = currentStep?.isSliderStep ?? false
@@ -539,6 +532,12 @@ export default function Palette({
     timeMode,
     timeQuery,
   })
+
+  const inputStarted = useRef<number | undefined>(undefined)
+  useLayoutEffect(() => {
+    finishTiming('input-commit', inputStarted.current)
+    inputStarted.current = undefined
+  }, [state.query])
 
   const matchedItems = useMemo(
     () =>
@@ -1131,6 +1130,7 @@ export default function Palette({
             recordUse(cmd.id)
             if (cmd.noClose) return
             localStorage.setItem(LAST_CMD_KEY, cmd.id)
+            setLastId(cmd.id)
             dispatch({ type: 'RESET' })
             await getCurrentWindow().hide()
           } catch (err) {
@@ -1280,6 +1280,7 @@ export default function Palette({
             placeholder={placeholder}
             loading={state.loading}
             onChange={q => {
+              inputStarted.current = startTiming()
               if (isOnix && q.length > 0) dispatchOnixSession({ type: 'expand' })
               dispatch({ type: 'SET_QUERY', query: q })
             }}

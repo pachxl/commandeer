@@ -39,8 +39,10 @@ function refreshRunning(): Promise<void> {
       // Re-render only when the running set actually changed (symmetric diff),
       // so this can't loop against refresh().
       const changed = next.size !== running.size || [...next].some(p => !running.has(p))
-      running = next
-      if (changed) appEvents.refreshCommands?.()
+      if (changed) {
+        running = next
+        appEvents.refreshCommands?.('apps')
+      }
     })
     .catch(err => {
       console.error('running_app_paths failed:', err)
@@ -52,17 +54,17 @@ function refreshRunning(): Promise<void> {
   return runningInflight
 }
 
-function refreshApps(): Promise<void> {
+function refreshApps(background: boolean): Promise<void> {
   inflight ??= listApps()
     .then(next => {
       fetchedAt = Date.now()
       const serialized = JSON.stringify(next)
       const changed = serialized !== JSON.stringify(apps)
-      apps = next
       if (changed) {
+        apps = next
         localStorage.setItem(APPS_CACHE_KEY, serialized)
-        // Re-render only when the list actually changed, so this can't loop
-        appEvents.refreshCommands?.()
+        // Cold callers already await this result in the initial load.
+        if (background) appEvents.refreshCommands?.('apps')
       }
     })
     .catch(err => {
@@ -92,20 +94,26 @@ function appToCommand(app: AppInfo): Command {
   }
 }
 
+let snapshot: { apps: AppInfo[]; running: Set<string>; commands: Command[] } | undefined
+
 export const appLauncherProvider: CommandProvider = {
   id: 'apps',
   name: 'Applications',
   priority: 60,
+  refreshable: true,
   getCommands: async (): Promise<Command[]> => {
     if (Date.now() - fetchedAt > TTL_MS) {
       // Only the very first load (no cache yet) blocks on the fetch; after
       // that the cached list is served and refreshed in the background
-      if (apps.length === 0) await refreshApps()
-      else void refreshApps()
+      if (apps.length === 0) await refreshApps(false)
+      else void refreshApps(true)
     }
     // Running state is always refreshed in the background (never blocks); the
     // dots appear on the next re-render once the set is back.
     if (Date.now() - runningFetchedAt > RUNNING_TTL_MS) void refreshRunning()
-    return apps.map(appToCommand)
+    if (!snapshot || snapshot.apps !== apps || snapshot.running !== running) {
+      snapshot = { apps, running, commands: apps.map(appToCommand) }
+    }
+    return snapshot.commands
   },
 }

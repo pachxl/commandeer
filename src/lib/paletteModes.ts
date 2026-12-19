@@ -4,6 +4,7 @@
 // query into a mode, turning the current mode + items into the ranked result
 // rows, and computing the calculator/time live preview.
 
+import { startTiming, finishTiming } from './performance'
 import { fuzzyFilter } from './fuzzy'
 import { commandToItem, buildFallbackItems } from './paletteItems'
 import { applyOverride, buildQueryResults, type Overrides } from './paletteRanking'
@@ -164,16 +165,16 @@ export function computeMatchedItems(params: MatchedItemsParams): PaletteItem[] {
   if (query) {
     // Root query: scripts and provider search results (which can share ids —
     // keep the first occurrence) ranked together by fuzzy score + frecency
-    const merged = [...rawItems, ...providerCommands.map(c => applyOverride(commandToItem(c), overrides[c.id]))]
-    const seen = new Set<string>()
-    const deduped = merged.filter(i => (seen.has(i.id) ? false : (seen.add(i.id), true)))
-    const results = buildQueryResults(deduped, query, overrides)
+    const started = startTiming()
+    const dynamic = providerCommands.map(c => applyOverride(commandToItem(c), overrides[c.id]))
+    const results = buildQueryResults(rawItems, query, overrides, dynamic)
+    finishTiming('root-match', started)
     // Nothing matched: surface actionable fallback rows so the palette is
     // never a dead end (web / files / GitHub).
     return results.length === 0 ? buildFallbackItems(query) : results
   }
   // Root browse: folders first, then scripts with last-used floating up —
-  // exactly as assembled in the __root__ cache
+  // exactly as assembled by the palette
   return rawItems
 }
 

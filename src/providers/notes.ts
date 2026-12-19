@@ -1,3 +1,4 @@
+import { commandsFromRecords } from './snapshot'
 import type { Command, CommandProvider, PaletteItem, Step, StepResult } from '../types'
 import { appEvents } from '../lib/appEvents'
 import { readNotes, writeClipboardText, writeNotes, type Note } from '../lib/tauri'
@@ -52,7 +53,7 @@ function addNoteStep(): Step {
               content,
             }
             await writeNotes([next, ...all])
-            appEvents.refreshCommands?.()
+            appEvents.refreshCommands?.('notes')
             appEvents.toast?.('Note saved', 'success')
             return { type: 'pop' }
           },
@@ -92,15 +93,14 @@ function removeNoteStep(): Step {
       })
       if (!confirmed) return { type: 'stay' }
       await writeNotes(all.filter(n => n.id !== noteId))
-      appEvents.refreshCommands?.()
+      appEvents.refreshCommands?.('notes')
       appEvents.toast?.('Note deleted', 'success')
       return { type: 'replace', step: removeNoteStep() }
     },
   }
 }
 
-export async function loadNoteCommands(): Promise<Command[]> {
-  const notes = await readNotes()
+const fromRecords = commandsFromRecords<Note>(notes => {
   return [
     {
       id: 'note:add',
@@ -128,11 +128,16 @@ export async function loadNoteCommands(): Promise<Command[]> {
       : []),
     ...notes.map(noteCommand),
   ]
+})
+
+export async function loadNoteCommands(): Promise<Command[]> {
+  return fromRecords(await readNotes())
 }
 
 export const notesProvider: CommandProvider = {
   id: 'notes',
   name: 'Notes',
   priority: 11,
+  refreshable: true,
   getCommands: loadNoteCommands,
 }

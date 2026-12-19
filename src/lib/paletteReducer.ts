@@ -14,7 +14,7 @@ export function initialState(_config: AppConfig): PaletteState {
     query: '',
     stepStack: [],
     selectionStack: [],
-    itemCache: { __root__: [] },
+    itemCache: {},
     selectedIndex: 0,
     loading: false,
     error: null,
