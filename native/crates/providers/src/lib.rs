@@ -2,7 +2,7 @@
 //!
 //! This crate is independent of GPUI, Tauri and the parent workspace manifest.
 //! It ports the legacy provider/command conversion for the Windows migration
-//! families that `native/src/palette.rs` did not yet expose:
+//! families:
 //! - scripts (discovery metadata, argument requirements, confirmation, inline
 //!   live output) and the feature-gated web search command;
 //! - Quick Links (templates, input steps, add/remove flows and URL encoding);
@@ -10,7 +10,10 @@
 //! - Windows System commands (power/session confirmations and appearance);
 //! - Settings discovery, sub-steps, forms, path validation, hotkeys, themes,
 //!   sliders and feature gates;
-//! - provider registry metadata/order and root catalog assembly.
+//! - Apps, Screenshot, Volume, Monitor Input, Clipboard, Processes, Tools,
+//!   Calculator and Bookmarks;
+//! - Ctrl+K item actions (`actions`), provider search and root catalog
+//!   assembly.
 //!
 //! All side effects are typed [`host::HostRequest`]s. Nothing in this crate
 //! opens a URL/path, runs a script, writes configuration, confirms a dialog,
@@ -19,23 +22,53 @@
 //! `commandeer-services`, `commandeer-windows`, `commandeer-files` and
 //! `commandeer-tools` APIs as documented in `README.md`.
 
+pub mod actions;
+pub mod apps;
+pub mod bookmarks;
+pub mod calculator;
+pub mod clipboard;
 pub mod host;
 pub mod model;
+pub mod monitor_input;
 pub mod notes;
+pub mod processes;
 pub mod quicklinks;
 pub mod registry;
+pub mod screenshot;
 pub mod scripts;
 pub mod settings;
 pub mod system;
+pub mod tools;
 mod util;
+pub mod volume;
 
+pub use actions::{
+    ActionContext, ActionFlow, ItemAction, ItemActionKind, build_item_actions, execute_item_action,
+    find_action,
+};
+pub use apps::{AppInfo, app_command, app_commands, load_app_commands};
+pub use bookmarks::{bookmark_command, bookmark_commands, bookmark_search, load_bookmark_commands};
+pub use calculator::{calculator_search_commands, calculator_search_commands_with_context};
+pub use clipboard::{
+    ClipboardItem, clear_clipboard_confirm_options, clipboard_commands, clipboard_copied_label,
+    clipboard_item_from_item, clipboard_item_to_palette, clipboard_metadata, clipboard_type,
+};
 pub use host::{HostRequest, HostResponse, MemoryHost, ProviderHost};
 pub use model::{
     ActivationOutcome, CommandAction, CommandData, FeatureFlags, FeatureToggle, FormValues,
     HotkeyKind, ProviderCommand, ProviderStep, ProviderStepResult, RootActivation, RootStepFactory,
     StepBehavior, SystemActionId, ToastTone, execute_action,
 };
+pub use monitor_input::{
+    MONITOR_INPUT_COMMAND_ID, MonitorInput, MonitorInputs, load_monitor_input_commands,
+    monitor_input_commands, monitor_names,
+};
 pub use notes::{note_commands, note_preview};
+pub use processes::{
+    ProcessGroup, ProcessInfo, format_memory, group_sublabel, kill_all, kill_process_command,
+    load_process_groups, load_process_groups_from, parse_kill_query, process_commands,
+    process_group_from_item, process_group_to_item, process_search,
+};
 pub use quicklinks::{
     QUICKLINK_QUERY_PLACEHOLDER, expand_quicklink_template, quicklink_commands,
     quicklink_has_template,
@@ -44,8 +77,10 @@ pub use registry::{
     ALL_PROVIDERS, APPS_PROVIDER, BOOKMARKS_PROVIDER, CALCULATOR_PROVIDER, CLIPBOARD_PROVIDER,
     MONITOR_INPUT_PROVIDER, NOTES_PROVIDER, PROCESSES_PROVIDER, ProviderBucket, ProviderSpec,
     QUICKLINKS_PROVIDER, SCREENSHOT_PROVIDER, SYSTEM_PROVIDER, TOOLS_PROVIDER, VOLUME_PROVIDER,
-    build_root_catalog, load_root_catalog, ordered_providers, validate_provider_order,
+    build_root_catalog, load_root_catalog, ordered_providers, search_providers,
+    validate_provider_order,
 };
+pub use screenshot::{screenshot_command, screenshot_commands};
 pub use scripts::{
     InlineScript, ScriptArgumentRequirement, ScriptDiscovery, argument_kind_is_known,
     discover_script_commands, inline_refresh_key, inline_scripts, is_builtin_icon,
@@ -65,3 +100,9 @@ pub use settings::{
     transparency_slider_percent, transparency_to_percent,
 };
 pub use system::{SYSTEM_ACTION_SPECS, SystemActionSpec, system_action_spec, system_commands};
+pub use tools::{
+    calculator_live_preview, commit_calculator_query, commit_calculator_query_with_context,
+    commit_timezones_query, commit_timezones_query_with_context, timezones_live_preview,
+    tools_commands,
+};
+pub use volume::{AudioDevice, VOLUME_MIXER_COMMAND_ID, volume_commands};

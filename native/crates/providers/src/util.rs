@@ -22,7 +22,7 @@ pub(crate) fn item_text_data(item: &PaletteItem) -> Option<&str> {
         ItemPayload::AtPrefix(value) => Some(value.as_str()),
         ItemPayload::WebQuery(value) => Some(value.as_str()),
         ItemPayload::Fallback { query, .. } => Some(query.as_str()),
-        ItemPayload::None => None,
+        _ => None,
     }
 }
 

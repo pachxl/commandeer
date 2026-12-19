@@ -15,10 +15,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use commandeer_core::palette::ConfirmOptions;
-use commandeer_services::{AppConfig, Note, Quicklink, default_quicklinks};
+use commandeer_files::Bookmark;
+use commandeer_services::{AppConfig, CommandOverride, Note, Quicklink, default_quicklinks};
+use commandeer_tools::CurrencyRates;
 
+use crate::apps::AppInfo;
+use crate::clipboard::ClipboardItem;
 use crate::model::{FeatureFlags, FeatureToggle, SystemActionId, ToastTone};
+use crate::monitor_input::MonitorInputs;
+use crate::processes::ProcessInfo;
 use crate::settings::{CONFIG_WRITE_DEBOUNCE_MS, theme_catalog_names};
+use crate::volume::AudioDevice;
 
 /// Every side effect or read a provider command/step may request.
 ///
@@ -105,6 +112,57 @@ pub enum HostRequest {
         tone: ToastTone,
     },
     RefreshCommands,
+    ListApps,
+    RunningAppPaths,
+    RunApp {
+        path: String,
+    },
+    ListBookmarks,
+    ReadClipboardHistory,
+    ClearClipboardHistory,
+    PasteToPrevious {
+        text: String,
+    },
+    RevealPath {
+        path: String,
+    },
+    ListProcesses,
+    KillProcess {
+        pid: u32,
+    },
+    ListAudioDevices,
+    GetVolume {
+        device: Option<String>,
+    },
+    SetVolume {
+        level: f64,
+        device: Option<String>,
+    },
+    ToggleMute {
+        device: Option<String>,
+    },
+    CachedMonitorInputs,
+    ListMonitorInputs,
+    SetMonitorInput {
+        monitor_id: String,
+        value: u8,
+    },
+    StartScreenshot {
+        delay_ms: Option<u64>,
+    },
+    HidePalette,
+    ShowHud {
+        message: String,
+        icon: Option<String>,
+    },
+    ReadOverrides,
+    WriteOverrides(HashMap<String, CommandOverride>),
+    SetCommandHotkey {
+        command_id: String,
+        hotkey: Option<String>,
+    },
+    GetRates,
+    ReloadCurrentStep,
 }
 
 impl HostRequest {
@@ -146,6 +204,31 @@ impl HostRequest {
             Self::DataDir => "data_dir",
             Self::Toast { .. } => "toast",
             Self::RefreshCommands => "refresh_commands",
+            Self::ListApps => "list_apps",
+            Self::RunningAppPaths => "running_app_paths",
+            Self::RunApp { .. } => "run_app",
+            Self::ListBookmarks => "list_bookmarks",
+            Self::ReadClipboardHistory => "read_clipboard_history",
+            Self::ClearClipboardHistory => "clear_clipboard_history",
+            Self::PasteToPrevious { .. } => "paste_to_previous",
+            Self::RevealPath { .. } => "reveal_path",
+            Self::ListProcesses => "list_processes",
+            Self::KillProcess { .. } => "kill_process",
+            Self::ListAudioDevices => "list_audio_devices",
+            Self::GetVolume { .. } => "get_volume",
+            Self::SetVolume { .. } => "set_volume",
+            Self::ToggleMute { .. } => "toggle_mute",
+            Self::CachedMonitorInputs => "cached_monitor_inputs",
+            Self::ListMonitorInputs => "list_monitor_inputs",
+            Self::SetMonitorInput { .. } => "set_monitor_input",
+            Self::StartScreenshot { .. } => "start_screenshot",
+            Self::HidePalette => "hide_palette",
+            Self::ShowHud { .. } => "show_hud",
+            Self::ReadOverrides => "read_overrides",
+            Self::WriteOverrides(_) => "write_overrides",
+            Self::SetCommandHotkey { .. } => "set_command_hotkey",
+            Self::GetRates => "get_rates",
+            Self::ReloadCurrentStep => "reload_current_step",
         })
     }
 }
@@ -162,6 +245,16 @@ pub enum HostResponse {
     Features(FeatureFlags),
     Themes(Vec<String>),
     Confirmed(bool),
+    Apps(Vec<AppInfo>),
+    Paths(Vec<String>),
+    Bookmarks(Vec<Bookmark>),
+    ClipboardHistory(Vec<ClipboardItem>),
+    Processes(Vec<ProcessInfo>),
+    AudioDevices(Vec<AudioDevice>),
+    Number(f64),
+    Monitors(Vec<MonitorInputs>),
+    Overrides(HashMap<String, CommandOverride>),
+    Rates(Box<CurrencyRates>),
 }
 
 /// Injected side-effect boundary used by every provider step/action.
@@ -339,6 +432,131 @@ pub trait ProviderHost {
     fn refresh_commands(&mut self) {
         let _ = self.handle(HostRequest::RefreshCommands);
     }
+
+    fn list_apps(&mut self) -> Result<Vec<AppInfo>, String> {
+        expect_apps(self.handle(HostRequest::ListApps)?)
+    }
+
+    fn running_app_paths(&mut self) -> Result<Vec<String>, String> {
+        expect_paths(self.handle(HostRequest::RunningAppPaths)?)
+    }
+
+    fn run_app(&mut self, path: &str) -> Result<(), String> {
+        expect_unit(self.handle(HostRequest::RunApp {
+            path: path.to_owned(),
+        })?)
+    }
+
+    fn list_bookmarks(&mut self) -> Result<Vec<Bookmark>, String> {
+        expect_bookmarks(self.handle(HostRequest::ListBookmarks)?)
+    }
+
+    fn read_clipboard_history(&mut self) -> Result<Vec<ClipboardItem>, String> {
+        expect_clipboard_history(self.handle(HostRequest::ReadClipboardHistory)?)
+    }
+
+    fn clear_clipboard_history(&mut self) -> Result<(), String> {
+        expect_unit(self.handle(HostRequest::ClearClipboardHistory)?)
+    }
+
+    fn paste_to_previous(&mut self, text: &str) -> Result<bool, String> {
+        expect_bool(self.handle(HostRequest::PasteToPrevious {
+            text: text.to_owned(),
+        })?)
+    }
+
+    fn reveal_path(&mut self, path: &str) -> Result<(), String> {
+        expect_unit(self.handle(HostRequest::RevealPath {
+            path: path.to_owned(),
+        })?)
+    }
+
+    fn list_processes(&mut self) -> Result<Vec<ProcessInfo>, String> {
+        expect_processes(self.handle(HostRequest::ListProcesses)?)
+    }
+
+    fn kill_process(&mut self, pid: u32) -> Result<(), String> {
+        expect_unit(self.handle(HostRequest::KillProcess { pid })?)
+    }
+
+    fn list_audio_devices(&mut self) -> Result<Vec<AudioDevice>, String> {
+        expect_audio_devices(self.handle(HostRequest::ListAudioDevices)?)
+    }
+
+    fn get_volume(&mut self, device: Option<&str>) -> Result<f64, String> {
+        expect_number(self.handle(HostRequest::GetVolume {
+            device: device.map(str::to_owned),
+        })?)
+    }
+
+    fn set_volume(&mut self, level: f64, device: Option<&str>) -> Result<(), String> {
+        expect_unit(self.handle(HostRequest::SetVolume {
+            level,
+            device: device.map(str::to_owned),
+        })?)
+    }
+
+    fn toggle_mute(&mut self, device: Option<&str>) -> Result<bool, String> {
+        expect_bool(self.handle(HostRequest::ToggleMute {
+            device: device.map(str::to_owned),
+        })?)
+    }
+
+    fn cached_monitor_inputs(&mut self) -> Result<Vec<MonitorInputs>, String> {
+        expect_monitors(self.handle(HostRequest::CachedMonitorInputs)?)
+    }
+
+    fn list_monitor_inputs(&mut self) -> Result<Vec<MonitorInputs>, String> {
+        expect_monitors(self.handle(HostRequest::ListMonitorInputs)?)
+    }
+
+    fn set_monitor_input(&mut self, monitor_id: &str, value: u8) -> Result<(), String> {
+        expect_unit(self.handle(HostRequest::SetMonitorInput {
+            monitor_id: monitor_id.to_owned(),
+            value,
+        })?)
+    }
+
+    fn start_screenshot(&mut self, delay_ms: Option<u64>) -> Result<(), String> {
+        expect_unit(self.handle(HostRequest::StartScreenshot { delay_ms })?)
+    }
+
+    fn hide_palette(&mut self) -> Result<(), String> {
+        expect_unit(self.handle(HostRequest::HidePalette)?)
+    }
+
+    fn show_hud(&mut self, message: &str, icon: Option<&str>) {
+        let _ = self.handle(HostRequest::ShowHud {
+            message: message.to_owned(),
+            icon: icon.map(str::to_owned),
+        });
+    }
+
+    fn read_overrides(&mut self) -> Result<HashMap<String, CommandOverride>, String> {
+        expect_overrides(self.handle(HostRequest::ReadOverrides)?)
+    }
+
+    fn write_overrides(
+        &mut self,
+        overrides: HashMap<String, CommandOverride>,
+    ) -> Result<(), String> {
+        expect_unit(self.handle(HostRequest::WriteOverrides(overrides))?)
+    }
+
+    fn set_command_hotkey(&mut self, command_id: &str, hotkey: Option<&str>) -> Result<(), String> {
+        expect_unit(self.handle(HostRequest::SetCommandHotkey {
+            command_id: command_id.to_owned(),
+            hotkey: hotkey.map(str::to_owned),
+        })?)
+    }
+
+    fn get_rates(&mut self) -> Result<CurrencyRates, String> {
+        expect_rates(self.handle(HostRequest::GetRates)?)
+    }
+
+    fn reload_current_step(&mut self) -> Result<(), String> {
+        expect_unit(self.handle(HostRequest::ReloadCurrentStep)?)
+    }
 }
 
 fn unexpected(expected: &str, response: HostResponse) -> String {
@@ -415,6 +633,76 @@ fn expect_confirmed(response: HostResponse) -> Result<bool, String> {
     }
 }
 
+fn expect_apps(response: HostResponse) -> Result<Vec<AppInfo>, String> {
+    match response {
+        HostResponse::Apps(value) => Ok(value),
+        other => Err(unexpected("apps", other)),
+    }
+}
+
+fn expect_paths(response: HostResponse) -> Result<Vec<String>, String> {
+    match response {
+        HostResponse::Paths(value) => Ok(value),
+        other => Err(unexpected("paths", other)),
+    }
+}
+
+fn expect_bookmarks(response: HostResponse) -> Result<Vec<Bookmark>, String> {
+    match response {
+        HostResponse::Bookmarks(value) => Ok(value),
+        other => Err(unexpected("bookmarks", other)),
+    }
+}
+
+fn expect_clipboard_history(response: HostResponse) -> Result<Vec<ClipboardItem>, String> {
+    match response {
+        HostResponse::ClipboardHistory(value) => Ok(value),
+        other => Err(unexpected("clipboard history", other)),
+    }
+}
+
+fn expect_processes(response: HostResponse) -> Result<Vec<ProcessInfo>, String> {
+    match response {
+        HostResponse::Processes(value) => Ok(value),
+        other => Err(unexpected("processes", other)),
+    }
+}
+
+fn expect_audio_devices(response: HostResponse) -> Result<Vec<AudioDevice>, String> {
+    match response {
+        HostResponse::AudioDevices(value) => Ok(value),
+        other => Err(unexpected("audio devices", other)),
+    }
+}
+
+fn expect_number(response: HostResponse) -> Result<f64, String> {
+    match response {
+        HostResponse::Number(value) => Ok(value),
+        other => Err(unexpected("number", other)),
+    }
+}
+
+fn expect_monitors(response: HostResponse) -> Result<Vec<MonitorInputs>, String> {
+    match response {
+        HostResponse::Monitors(value) => Ok(value),
+        other => Err(unexpected("monitors", other)),
+    }
+}
+
+fn expect_overrides(response: HostResponse) -> Result<HashMap<String, CommandOverride>, String> {
+    match response {
+        HostResponse::Overrides(value) => Ok(value),
+        other => Err(unexpected("overrides", other)),
+    }
+}
+
+fn expect_rates(response: HostResponse) -> Result<CurrencyRates, String> {
+    match response {
+        HostResponse::Rates(value) => Ok(*value),
+        other => Err(unexpected("rates", other)),
+    }
+}
+
 /// Synthetic, side-effect-free host used by tests and fixtures.
 ///
 /// All data lives in memory. Windows actions, URLs, file paths, clipboard
@@ -437,6 +725,21 @@ pub struct MemoryHost {
     /// Errors keyed by [`HostRequest::error_key`]. When a matching request is
     /// handled it is still recorded, then returns the configured error string.
     pub errors: HashMap<&'static str, String>,
+    pub apps: Vec<AppInfo>,
+    pub running_app_paths: Vec<String>,
+    pub bookmarks: Vec<Bookmark>,
+    pub clipboard_history: Vec<ClipboardItem>,
+    pub processes: Vec<ProcessInfo>,
+    /// Per-pid synthetic termination failures for `kill_all` tests.
+    pub kill_errors: HashMap<u32, String>,
+    pub audio_devices: Vec<AudioDevice>,
+    /// Device volume keyed by endpoint id; `None` is the default output.
+    pub volumes: HashMap<Option<String>, f64>,
+    pub muted: HashMap<Option<String>, bool>,
+    pub monitor_inputs: Vec<MonitorInputs>,
+    pub rates: Option<CurrencyRates>,
+    pub overrides: HashMap<String, CommandOverride>,
+    pub paste_succeeds: bool,
 }
 
 impl MemoryHost {
@@ -458,6 +761,19 @@ impl MemoryHost {
             suppressed_confirms: HashSet::new(),
             next_id_counter: 0,
             errors: HashMap::new(),
+            apps: Vec::new(),
+            running_app_paths: Vec::new(),
+            bookmarks: Vec::new(),
+            clipboard_history: Vec::new(),
+            processes: Vec::new(),
+            kill_errors: HashMap::new(),
+            audio_devices: Vec::new(),
+            volumes: HashMap::new(),
+            muted: HashMap::new(),
+            monitor_inputs: Vec::new(),
+            rates: None,
+            overrides: HashMap::new(),
+            paste_succeeds: true,
         }
     }
 
@@ -548,6 +864,8 @@ impl ProviderHost for MemoryHost {
             | HostRequest::OpenUrl { .. }
             | HostRequest::OpenPath { .. }
             | HostRequest::RunScript { .. }
+            | HostRequest::RunApp { .. }
+            | HostRequest::RevealPath { .. }
             | HostRequest::CopyText { .. }
             | HostRequest::SystemAction(_)
             | HostRequest::SetDarkMode { .. }
@@ -559,7 +877,77 @@ impl ProviderHost for MemoryHost {
             | HostRequest::ApplyThemeByName { .. }
             | HostRequest::ApplyStyle { .. }
             | HostRequest::Toast { .. }
-            | HostRequest::RefreshCommands => Ok(HostResponse::Unit),
+            | HostRequest::RefreshCommands
+            | HostRequest::StartScreenshot { .. }
+            | HostRequest::HidePalette
+            | HostRequest::ShowHud { .. }
+            | HostRequest::ReloadCurrentStep => Ok(HostResponse::Unit),
+            HostRequest::SetMonitorInput { monitor_id, value } => {
+                for monitor in &mut self.monitor_inputs {
+                    if monitor.id == monitor_id {
+                        monitor.current = Some(value);
+                    }
+                }
+                Ok(HostResponse::Unit)
+            }
+            HostRequest::ListApps => Ok(HostResponse::Apps(self.apps.clone())),
+            HostRequest::RunningAppPaths => Ok(HostResponse::Paths(self.running_app_paths.clone())),
+            HostRequest::ListBookmarks => Ok(HostResponse::Bookmarks(self.bookmarks.clone())),
+            HostRequest::ReadClipboardHistory => Ok(HostResponse::ClipboardHistory(
+                self.clipboard_history.clone(),
+            )),
+            HostRequest::ClearClipboardHistory => {
+                self.clipboard_history.clear();
+                Ok(HostResponse::Unit)
+            }
+            HostRequest::PasteToPrevious { .. } => Ok(HostResponse::Bool(self.paste_succeeds)),
+            HostRequest::ListProcesses => Ok(HostResponse::Processes(self.processes.clone())),
+            HostRequest::KillProcess { pid } => {
+                if let Some(error) = self.kill_errors.get(&pid) {
+                    return Err(error.clone());
+                }
+                Ok(HostResponse::Unit)
+            }
+            HostRequest::ListAudioDevices => {
+                Ok(HostResponse::AudioDevices(self.audio_devices.clone()))
+            }
+            HostRequest::GetVolume { device } => Ok(HostResponse::Number(
+                self.volumes.get(&device).copied().unwrap_or(0.5),
+            )),
+            HostRequest::SetVolume { level, device } => {
+                self.volumes.insert(device, level.clamp(0.0, 1.0));
+                Ok(HostResponse::Unit)
+            }
+            HostRequest::ToggleMute { device } => {
+                let next = !self.muted.get(&device).copied().unwrap_or(false);
+                self.muted.insert(device, next);
+                Ok(HostResponse::Bool(next))
+            }
+            HostRequest::CachedMonitorInputs | HostRequest::ListMonitorInputs => {
+                Ok(HostResponse::Monitors(self.monitor_inputs.clone()))
+            }
+            HostRequest::ReadOverrides => Ok(HostResponse::Overrides(self.overrides.clone())),
+            HostRequest::WriteOverrides(overrides) => {
+                self.overrides = overrides;
+                Ok(HostResponse::Unit)
+            }
+            HostRequest::SetCommandHotkey { command_id, hotkey } => {
+                let hotkey = hotkey
+                    .map(|binding| binding.trim().to_string())
+                    .filter(|binding| !binding.is_empty());
+                let mut ov = self.overrides.get(&command_id).cloned().unwrap_or_default();
+                ov.hotkey = hotkey;
+                if ov.alias.is_none() && ov.pinned.is_none() && ov.hotkey.is_none() {
+                    self.overrides.remove(&command_id);
+                } else {
+                    self.overrides.insert(command_id, ov);
+                }
+                Ok(HostResponse::Unit)
+            }
+            HostRequest::GetRates => match &self.rates {
+                Some(rates) => Ok(HostResponse::Rates(Box::new(rates.clone()))),
+                None => Err("synthetic rates unavailable".to_string()),
+            },
             HostRequest::SetGlobalHotkey {
                 hotkey,
                 game_hotkey,

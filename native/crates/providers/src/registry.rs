@@ -131,52 +131,33 @@ fn provider_rank(id: &str) -> Option<usize> {
         .position(|provider| provider.id == id)
 }
 
-/// Assemble the complete root command list for our implemented families and
-/// caller-supplied provider buckets in legacy order. Duplicate or unknown
-/// provider buckets are rejected rather than silently duplicating commands.
-pub fn build_root_catalog(
+fn check_external_metadata(bucket: &ProviderBucket) -> Result<(), String> {
+    let expected = ALL_PROVIDERS
+        .iter()
+        .find(|provider| provider.id == bucket.provider.id)
+        .ok_or_else(|| format!("unknown provider id: {}", bucket.provider.id))?;
+    if expected != &bucket.provider {
+        return Err(format!(
+            "provider metadata mismatch for {}",
+            bucket.provider.id
+        ));
+    }
+    Ok(())
+}
+
+/// Providers whose commands need host data and are accepted as external
+/// buckets by the host-independent [`build_root_catalog`].
+const HOST_LOADED_PROVIDERS: [&str; 3] = ["apps", "monitor-input", "bookmarks"];
+
+/// Assemble the root catalog from already-built provider buckets in legacy
+/// `App.tsx` order: scripts, optional `builtin:search`, provider commands in
+/// descending priority with stable ties, then `builtin:settings` last.
+fn assemble_catalog(
     scripts: &[ScriptInfo],
-    quicklinks: &[Quicklink],
-    notes: &[Note],
     features: &FeatureFlags,
-    external: &[ProviderBucket],
-) -> Result<Vec<ProviderCommand>, String> {
-    validate_provider_order(external)?;
-    let mut buckets: Vec<ProviderBucket> = external.to_vec();
-
-    for bucket in &buckets {
-        let expected = ALL_PROVIDERS
-            .iter()
-            .find(|provider| provider.id == bucket.provider.id)
-            .ok_or_else(|| format!("unknown provider id: {}", bucket.provider.id))?;
-        if expected != &bucket.provider {
-            return Err(format!(
-                "provider metadata mismatch for {}",
-                bucket.provider.id
-            ));
-        }
-    }
-
-    let implemented = [
-        (SYSTEM_PROVIDER, system_commands()),
-        (QUICKLINKS_PROVIDER, quicklink_commands(quicklinks)),
-        (NOTES_PROVIDER, note_commands(notes)),
-    ];
-    for (provider, commands) in implemented {
-        if buckets
-            .iter()
-            .any(|bucket| bucket.provider.id == provider.id)
-        {
-            return Err(format!(
-                "provider {} is already implemented by this crate",
-                provider.id
-            ));
-        }
-        buckets.push(ProviderBucket::new(provider, commands));
-    }
-
+    mut buckets: Vec<ProviderBucket>,
+) -> Vec<ProviderCommand> {
     buckets.sort_by_key(|bucket| provider_rank(bucket.provider.id).unwrap_or(usize::MAX));
-
     let mut commands = scripts_to_commands(scripts);
     if features.web_search {
         commands.push(crate::scripts::web_search_command());
@@ -185,39 +166,131 @@ pub fn build_root_catalog(
         commands.extend(bucket.commands);
     }
     commands.push(settings_command());
-    Ok(commands)
+    commands
 }
 
-/// Read quicklinks, notes and feature gates through the injected host and build
-/// the root catalog. All reads are host requests; no profile file is touched.
-pub fn load_root_catalog(
+/// Assemble the root command list from scripts, quicklinks/notes/features and
+/// caller-supplied `apps` / `monitor-input` / `bookmarks` buckets. Every other
+/// provider is built here; duplicate or unknown buckets are rejected.
+pub fn build_root_catalog(
     scripts: &[ScriptInfo],
-    host: &mut dyn ProviderHost,
+    quicklinks: &[Quicklink],
+    notes: &[Note],
+    features: &FeatureFlags,
     external: &[ProviderBucket],
 ) -> Result<Vec<ProviderCommand>, String> {
-    let quicklinks = host.read_quicklinks()?;
-    let notes = host.read_notes()?;
-    let features = host.read_features()?;
-    build_root_catalog(scripts, &quicklinks, &notes, &features, external)
-}
-
-/// Export a flat `ProviderBucket` list ordering helper for tests and callers
-/// that want to validate their supplied buckets before assembly.
-pub fn validate_provider_order(external: &[ProviderBucket]) -> Result<(), String> {
+    let mut buckets: Vec<ProviderBucket> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for bucket in external {
-        if provider_rank(bucket.provider.id).is_none() {
-            return Err(format!("unknown provider id: {}", bucket.provider.id));
-        }
+        check_external_metadata(bucket)?;
         if !seen.insert(bucket.provider.id) {
             return Err(format!("duplicate provider id: {}", bucket.provider.id));
         }
-        if matches!(bucket.provider.id, "system" | "quicklinks" | "notes") {
+        if !HOST_LOADED_PROVIDERS.contains(&bucket.provider.id) {
             return Err(format!(
                 "provider {} is already implemented by this crate",
                 bucket.provider.id
             ));
         }
+        buckets.push(bucket.clone());
+    }
+
+    let implemented = [
+        (
+            SCREENSHOT_PROVIDER,
+            crate::screenshot::screenshot_commands(),
+        ),
+        (SYSTEM_PROVIDER, system_commands()),
+        (VOLUME_PROVIDER, crate::volume::volume_commands()),
+        (CLIPBOARD_PROVIDER, crate::clipboard::clipboard_commands()),
+        (PROCESSES_PROVIDER, crate::processes::process_commands()),
+        (TOOLS_PROVIDER, crate::tools::tools_commands()),
+        (QUICKLINKS_PROVIDER, quicklink_commands(quicklinks)),
+        (NOTES_PROVIDER, note_commands(notes)),
+        (
+            CALCULATOR_PROVIDER,
+            crate::calculator::calculator_commands(),
+        ),
+    ];
+    for (provider, commands) in implemented {
+        buckets.push(ProviderBucket::new(provider, commands));
+    }
+    Ok(assemble_catalog(scripts, features, buckets))
+}
+
+/// Read provider data through the injected host and build the complete root
+/// catalog. Mirrors `App.tsx` `refresh()`: scripts, optional web search,
+/// provider commands sorted by descending priority (with the process kill
+/// command inside the `processes` bucket), and settings last. Each provider is
+/// isolated so one failure never removes the others.
+pub fn load_root_catalog(
+    scripts: &[ScriptInfo],
+    host: &mut dyn ProviderHost,
+    external: &[ProviderBucket],
+) -> Result<Vec<ProviderCommand>, String> {
+    validate_provider_order(external)?;
+    let features = host.read_features()?;
+    let mut buckets: Vec<ProviderBucket> = Vec::new();
+    for provider in ordered_providers() {
+        let result: Result<Vec<ProviderCommand>, String> = match provider.id {
+            "apps" => crate::apps::load_app_commands(host),
+            "screenshot" => Ok(crate::screenshot::screenshot_commands()),
+            "system" => Ok(system_commands()),
+            "volume" => Ok(crate::volume::volume_commands()),
+            "monitor-input" => crate::monitor_input::load_monitor_input_commands(host),
+            "clipboard" => Ok(crate::clipboard::clipboard_commands()),
+            "processes" => Ok(crate::processes::process_commands()),
+            "tools" => Ok(crate::tools::tools_commands()),
+            "quicklinks" => host
+                .read_quicklinks()
+                .map(|quicklinks| quicklink_commands(&quicklinks)),
+            "notes" => host.read_notes().map(|notes| note_commands(&notes)),
+            "calculator" => Ok(crate::calculator::calculator_commands()),
+            "bookmarks" => crate::bookmarks::load_bookmark_commands(host),
+            _ => Ok(Vec::new()),
+        };
+        if let Ok(commands) = result {
+            buckets.push(ProviderBucket::new(provider, commands));
+        }
+    }
+    Ok(assemble_catalog(scripts, &features, buckets))
+}
+
+/// Port of `searchAllProviders(query, config)`: descending provider priority
+/// with stable ties, concatenating each provider's results. A provider error
+/// is swallowed so it can never hide the other providers' rows.
+pub fn search_providers(query: &str, host: &mut dyn ProviderHost) -> Vec<ProviderCommand> {
+    let mut commands = Vec::new();
+    for provider in ordered_providers() {
+        let result: Result<Vec<ProviderCommand>, String> = match provider.id {
+            "processes" => crate::processes::process_search(query, host),
+            "calculator" => crate::calculator::calculator_search_commands(query, host),
+            "bookmarks" => crate::bookmarks::bookmark_search(query, host),
+            _ => Ok(Vec::new()),
+        };
+        if let Ok(mut rows) = result {
+            commands.append(&mut rows);
+        }
+    }
+    commands
+}
+
+/// All remaining providers are implemented by this crate, so callers no longer
+/// supply external buckets; validation rejects unknown, duplicate, mismatched
+/// or already-implemented buckets.
+pub fn validate_provider_order(external: &[ProviderBucket]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for bucket in external {
+        check_external_metadata(bucket)?;
+        if !seen.insert(bucket.provider.id) {
+            return Err(format!("duplicate provider id: {}", bucket.provider.id));
+        }
+    }
+    if let Some(bucket) = external.first() {
+        return Err(format!(
+            "provider {} is already implemented by this crate",
+            bucket.provider.id
+        ));
     }
     Ok(())
 }
@@ -318,25 +391,9 @@ mod tests {
         let mut features = FeatureFlags::default();
         let external = vec![
             ProviderBucket::new(
-                SCREENSHOT_PROVIDER,
-                vec![crate::model::ProviderCommand::new(
-                    "builtin:screenshot",
-                    "Take Screenshot",
-                    "camera",
-                )],
-            ),
-            ProviderBucket::new(
                 APPS_PROVIDER,
                 vec![crate::model::ProviderCommand::new(
                     "app:demo", "Demo App", "app",
-                )],
-            ),
-            ProviderBucket::new(
-                CALCULATOR_PROVIDER,
-                vec![crate::model::ProviderCommand::new(
-                    "calculator:result",
-                    "42",
-                    "calculator",
                 )],
             ),
             ProviderBucket::new(
@@ -352,35 +409,39 @@ mod tests {
         let commands =
             build_root_catalog(&scripts, &quicklinks, &notes, &features, &external).unwrap();
         let ids: Vec<&str> = commands.iter().map(|command| command.id.as_str()).collect();
-        let prefix = &ids[..prefix_len(&commands)];
-        assert_eq!(
-            prefix,
-            &[
-                "folder:Tools",
-                "script:C:/scripts/Tools/demo.ps1",
-                "builtin:search",
-                "app:demo",
-                "builtin:screenshot",
-                "system:lock",
-                "system:sleep",
-                "system:hibernate",
-                "system:restart",
-                "system:shutdown",
-                "system:logout",
-                "system:empty-trash",
-                "system:dark-mode-on",
-                "system:dark-mode-off",
-                "quicklink:add",
-                "quicklink:remove",
-                "quicklink:q1",
-                "note:add",
-                "note:remove",
-                "note:n1",
-                "calculator:result",
-                "bookmark:https://example.test/",
-            ]
-        );
-        assert_eq!(ids.last().copied(), Some("builtin:settings"));
+        let expected: Vec<&str> = vec![
+            "folder:Tools",
+            "script:C:/scripts/Tools/demo.ps1",
+            "builtin:search",
+            "app:demo",
+            "builtin:screenshot",
+            "system:lock",
+            "system:sleep",
+            "system:hibernate",
+            "system:restart",
+            "system:shutdown",
+            "system:logout",
+            "system:empty-trash",
+            "system:dark-mode-on",
+            "system:dark-mode-off",
+            "volume:mixer",
+            "volume:set",
+            "volume:mute-toggle",
+            "clipboard:history",
+            "clipboard:clear",
+            "builtin:kill-process",
+            "builtin:calculator",
+            "builtin:timezones",
+            "quicklink:add",
+            "quicklink:remove",
+            "quicklink:q1",
+            "note:add",
+            "note:remove",
+            "note:n1",
+            "bookmark:https://example.test/",
+            "builtin:settings",
+        ];
+        assert_eq!(ids, expected);
         assert_eq!(
             commands.last().unwrap().root_step,
             Some(crate::model::RootStepFactory::Settings)
@@ -404,13 +465,6 @@ mod tests {
         assert!(minimal_ids.contains(&"note:add"));
         assert!(!minimal_ids.contains(&"note:remove"));
         assert_eq!(minimal_ids.last().copied(), Some("builtin:settings"));
-    }
-
-    fn prefix_len(commands: &[ProviderCommand]) -> usize {
-        commands
-            .iter()
-            .position(|command| command.id == "builtin:settings")
-            .unwrap()
     }
 
     #[test]
@@ -438,6 +492,12 @@ mod tests {
             commands: Vec::new(),
         };
         assert!(build_root_catalog(&scripts, &[], &[], &features, &[unknown]).is_err());
+        let duplicate_screenshot = vec![ProviderBucket::new(SCREENSHOT_PROVIDER, Vec::new())];
+        assert!(
+            build_root_catalog(&scripts, &[], &[], &features, &duplicate_screenshot)
+                .unwrap_err()
+                .contains("already implemented")
+        );
     }
 
     #[test]
@@ -455,6 +515,12 @@ mod tests {
             title: "N".to_string(),
             content: "Body".to_string(),
         }];
+        host.apps = vec![crate::apps::AppInfo::new("Demo", "C:/Demo.lnk")];
+        host.bookmarks = vec![commandeer_files::Bookmark {
+            name: "Example".to_string(),
+            url: "https://example.test/".to_string(),
+            browser: "Chrome".to_string(),
+        }];
         host.features.web_search = false;
         let commands = load_root_catalog(&scripts, &mut host, &[]).unwrap();
         assert!(
@@ -464,14 +530,123 @@ mod tests {
         );
         assert!(commands.iter().any(|command| command.id == "quicklink:q1"));
         assert!(commands.iter().any(|command| command.id == "note:n1"));
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.id == "app:C:/Demo.lnk")
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.id == "bookmark:https://example.test/")
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| command.id == "builtin:kill-process")
+        );
+        assert_eq!(
+            commands.last().unwrap().id,
+            crate::settings::SETTINGS_COMMAND_ID
+        );
         assert_eq!(
             host.requests,
             vec![
+                crate::host::HostRequest::ReadFeatures,
+                crate::host::HostRequest::ListApps,
+                crate::host::HostRequest::RunningAppPaths,
+                crate::host::HostRequest::CachedMonitorInputs,
                 crate::host::HostRequest::ReadQuicklinks,
                 crate::host::HostRequest::ReadNotes,
-                crate::host::HostRequest::ReadFeatures,
+                crate::host::HostRequest::ListBookmarks,
             ]
         );
+    }
+
+    #[test]
+    fn load_root_catalog_tolerates_individual_provider_failures() {
+        let mut host = crate::host::MemoryHost::new();
+        host.fail(&crate::host::HostRequest::ListApps, "apps failed");
+        host.fail(
+            &crate::host::HostRequest::CachedMonitorInputs,
+            "monitor failed",
+        );
+        host.fail(
+            &crate::host::HostRequest::ReadQuicklinks,
+            "quicklinks failed",
+        );
+        host.fail(&crate::host::HostRequest::ListBookmarks, "bookmarks failed");
+        host.features.web_search = false;
+        let commands = load_root_catalog(&[], &mut host, &[]).unwrap();
+        let ids: Vec<&str> = commands.iter().map(|command| command.id.as_str()).collect();
+        // Apps, monitor-input, quicklinks and bookmarks are omitted; the other
+        // providers remain in priority order with settings last.
+        assert!(!ids.iter().any(|id| id.starts_with("app:")));
+        assert!(!ids.contains(&"monitor-input:switch"));
+        assert!(!ids.contains(&"quicklink:add"));
+        assert!(!ids.iter().any(|id| id.starts_with("bookmark:")));
+        assert!(ids.contains(&"builtin:screenshot"));
+        assert!(ids.contains(&"volume:mixer"));
+        assert!(ids.contains(&"clipboard:history"));
+        assert!(ids.contains(&"builtin:kill-process"));
+        assert!(ids.contains(&"builtin:calculator"));
+        assert!(ids.contains(&"note:add"));
+        assert_eq!(ids.last().copied(), Some("builtin:settings"));
+        assert!(
+            ids.iter().position(|id| *id == "volume:mixer").unwrap()
+                < ids
+                    .iter()
+                    .position(|id| *id == "clipboard:history")
+                    .unwrap()
+        );
+        assert!(
+            ids.iter()
+                .position(|id| *id == "clipboard:history")
+                .unwrap()
+                < ids
+                    .iter()
+                    .position(|id| *id == "builtin:kill-process")
+                    .unwrap()
+        );
+    }
+
+    #[test]
+    fn search_providers_orders_by_priority_and_isolates_failures() {
+        let mut host = crate::host::MemoryHost::new();
+        host.processes = vec![crate::processes::ProcessInfo {
+            pid: 1,
+            name: "demo".to_string(),
+            memory_bytes: 1024 * 1024,
+            exe_path: None,
+        }];
+        host.bookmarks = vec![commandeer_files::Bookmark {
+            name: "Kill Demo".to_string(),
+            url: "https://demo.test/".to_string(),
+            browser: "Chrome".to_string(),
+        }];
+        let rows = search_providers("kill demo", &mut host);
+        // No calculator result for "kill demo"; the bookmark includes the full
+        // query and comes after processes.
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "process:kill:demo");
+        assert_eq!(rows[1].id, "bookmark:https://demo.test/");
+
+        let mut failing = crate::host::MemoryHost::new();
+        failing.fail(&crate::host::HostRequest::ListProcesses, "process failure");
+        failing.bookmarks = vec![commandeer_files::Bookmark {
+            name: "Kill Demo".to_string(),
+            url: "https://demo.test/".to_string(),
+            browser: "Chrome".to_string(),
+        }];
+        let rows = search_providers("kill demo", &mut failing);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "bookmark:https://demo.test/");
+
+        let mut calc = crate::host::MemoryHost::new();
+        let rows = search_providers(" 6*7 ", &mut calc);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "calculator:result");
+        assert_eq!(rows[1].id, "calculator:google");
     }
 
     #[test]
