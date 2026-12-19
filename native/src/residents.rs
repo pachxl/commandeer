@@ -2,10 +2,8 @@
 //! clipboard history, Alt-drag/Alt+Tab hooks, DDC warm-up and the signed
 //! auto-updater loop.
 //!
-//! `migrate` must run before config, databases or encryption keys are opened;
-//! expose it for the host to call early in startup (and `Residents::start`
-//! also invokes it first, where it is a marker-guarded no-op after the host's
-//! early call).
+//! `migrate` runs once during profile loading before config, databases or
+//! encryption keys are opened. [`Residents::start`] does not repeat it.
 //!
 //! Tests and benchmarks run beside the installed application, so non-production
 //! identities do not start the clipboard monitor, OS hooks, protocol
@@ -30,6 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use commandeer_engine::ClipboardHandle;
 use commandeer_runtime::identity::ProfileIdentity;
 use commandeer_services::{
     AppPaths, ClipboardDb, ClipboardMonitor, ConfigService, MigrationReport,
@@ -81,52 +80,6 @@ pub fn migrate(paths: &AppPaths) -> Result<MigrationReport, String> {
     report
 }
 
-/// Shared handle to the asynchronously opened clipboard database.
-#[derive(Clone, Default)]
-pub struct ClipboardHandle {
-    inner: Arc<(Mutex<Option<ClipboardDb>>, Condvar)>,
-}
-
-impl ClipboardHandle {
-    /// Return the database if the clipboard worker has finished opening it.
-    pub fn get(&self) -> Option<ClipboardDb> {
-        self.inner
-            .0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-    }
-
-    /// Wait up to `timeout` for the clipboard worker to publish its database.
-    pub fn wait(&self, timeout: Duration) -> Option<ClipboardDb> {
-        let (lock, ready) = &*self.inner;
-        let deadline = Instant::now() + timeout;
-        let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
-        loop {
-            if let Some(db) = guard.as_ref() {
-                return Some(db.clone());
-            }
-            let remaining = deadline.checked_duration_since(Instant::now())?;
-            if remaining.is_zero() {
-                return None;
-            }
-            let (next, _) = ready
-                .wait_timeout(guard, remaining)
-                .unwrap_or_else(|error| error.into_inner());
-            guard = next;
-        }
-    }
-
-    fn set(&self, db: ClipboardDb) {
-        let (lock, ready) = &*self.inner;
-        let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
-        if guard.is_none() {
-            *guard = Some(db);
-            ready.notify_all();
-        }
-    }
-}
-
 struct StopSignal {
     stopped: Mutex<bool>,
     wake: Condvar,
@@ -171,16 +124,15 @@ pub struct Residents {
     clipboard: ClipboardHandle,
     stop: Arc<StopSignal>,
     update_handler: Arc<Mutex<Option<UpdateInstalledHandler>>>,
+    #[cfg_attr(not(test), allow(dead_code))]
     monitor_started: Arc<AtomicBool>,
     workers: Vec<(&'static str, JoinHandle<()>)>,
 }
 
 impl Residents {
-    /// Start resident services. Migration runs first on the calling thread;
-    /// every background service then runs on a named worker thread.
-    ///
-    /// The host should call [`migrate`] before constructing config and then
-    /// call this early; this call's migration is then a fast no-op.
+    /// Start resident services. Every background service runs on a named
+    /// worker thread. Legacy migration is owned by profile loading and is not
+    /// repeated here.
     pub fn start(
         paths: AppPaths,
         identity: ProfileIdentity,
@@ -202,9 +154,6 @@ impl Residents {
         env_override: bool,
         debug_build: bool,
     ) -> Residents {
-        if let Err(error) = migrate(&paths) {
-            eprintln!("legacy identifier migration failed: {error}");
-        }
         let privileged = residents_enabled(&identity, env_override);
         let stop = Arc::new(StopSignal::new());
         let clipboard = ClipboardHandle::default();
@@ -264,6 +213,7 @@ impl Residents {
     }
 
     /// The clipboard database if its worker has already opened it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn clipboard_db(&self) -> Option<ClipboardDb> {
         self.clipboard.get()
     }

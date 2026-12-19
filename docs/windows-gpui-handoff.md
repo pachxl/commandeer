@@ -25,49 +25,25 @@ without the earlier conversation. Evidence for each feature is in the
 
 ## Done
 
-Core search and commands, data migration, Windows services, hotkeys, tray,
-residents, updater, single instance, installer with rollback, every Default
-view, volume mixer, usage panels, the palette engine (`native/crates/engine`),
-the screenshot overlay and the visual parity harness are merged.
+Every part of the port is merged: core search and commands, data migration,
+Windows services, hotkeys, tray, residents, updater, single instance, installer
+with rollback, every Default view, volume mixer, usage panels, the palette and
+its engine, the screenshot overlay and the visual parity harness.
 
-Independent reviews have covered everything except the palette, the engine, and
-the preflight files `extractor.rs`, `profile.rs` and `webview2.rs`.
+## In progress
 
-## In progress in worker branches
+- The branch from the task "Fix capture, window drag and installer review
+  findings", based on `df5e689`: eleven fixes from the second review.
+  `git worktree list` shows its worktree. Merge it with `git merge --no-ff`, then
+  apply `window_frame::use_borderless_popup` to every other PopUp window. GPUI
+  creates them with a hidden caption that takes 8 px from the left, right and
+  bottom of the client area.
+- The independent review of the palette, the engine, and the preflight files
+  `extractor.rs`, `profile.rs` and `webview2.rs`.
 
-Worktrees are under `C:/Users/lunat/.t3/worktrees/commandeer/`.
-`git worktree list` shows them.
+## Next
 
-1. `t3/wire-gpui-palette-engine`, based on `80fdf76`: replaces the prototype in
-   `native/src/palette.rs` with the finished views and engine. This is the last
-   large piece of code. It may hold uncommitted work.
-2. The branch from the task "Fix capture, window drag and installer review
-   findings", based on `df5e689`: eleven fixes from the second review.
-
-Merge number 2 first, then number 1, with `git merge --no-ff`.
-
-## To do when merging the palette
-
-- Call `Overlay::start_after(220)` after hiding a visible palette, and
-  `Overlay::start` otherwise.
-- Apply `window_frame::use_borderless_popup` (from branch 2) to every PopUp
-  window. GPUI creates them with a hidden caption that takes 8 px from the left,
-  right and bottom of the client area.
-- Closing the palette with Alt+F4 must hide it. An overlay or window error must
-  be logged and must not end the intent loop: ending it drops the hotkeys and
-  the single-instance pipe while the process stays alive.
-- Scope Ctrl+Q to the palette. It is global now and also quits from the
-  screenshot overlay.
-- Check the hard requirements: type then Enter at once launches the newest
-  query's result, late results never change the Enter target before they are
-  painted, focus returns to the earlier window, and the view model is computed
-  once per keystroke.
-- Remove retired prototype code (`tool_views.rs`) and the unused
-  `commandeer-providers` dependency.
-
-## After the merge
-
-1. Independent review of the palette and engine, then fix what it finds.
+1. Fix what the palette review finds.
 2. First keystrokes: with no delay after the hotkey, 22 of 25 synthetic runs
    kept every key against 25 of 25 in the Tauri app. Fix this or show that the
    final palette no longer has it.
@@ -99,7 +75,7 @@ cargo test --workspace
 powershell -File packaging/validate.ps1
 ```
 
-The last full run, at `7adf6bf`, had 680 passing tests. The C: drive has only
+The last full run, at the palette merge, had 690 passing tests. The C: drive has only
 about 8 GB free, so avoid release builds and extra target directories.
 
 ## Keeping this document current

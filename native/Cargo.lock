@@ -662,6 +662,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "commandeer-core",
+ "commandeer-engine",
  "commandeer-files",
  "commandeer-preferences",
  "commandeer-providers",

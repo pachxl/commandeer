@@ -4,10 +4,12 @@
 use std::sync::Arc;
 
 use commandeer_core::palette::{PaletteItem, PaletteMetadata};
-use gpui::{AnyElement, FontWeight, RenderImage, div, img, prelude::*, px, relative, rgba};
+use gpui::{AnyElement, FontWeight, RenderImage, div, img, prelude::*, relative, rgba};
 
+use crate::theme::font_family_mono;
+use crate::views::layout::scaled_px as px;
 use crate::{
-    theme::{FONT_FAMILY, FONT_FAMILY_MONO, PaletteTheme, parse_color},
+    theme::{FONT_FAMILY, PaletteTheme, parse_color},
     views::{
         layout::{
             DETAIL_PADDING_X, DETAIL_PADDING_Y, DETAIL_RADIUS, DETAIL_WIDTH_FRACTION,
@@ -65,10 +67,6 @@ impl DetailContent {
     }
 }
 
-pub fn has_detail_content(content: &DetailContent) -> bool {
-    content.has_content()
-}
-
 pub fn is_image_path(path: &str) -> bool {
     let Some(ext) = path.rsplit('.').next().filter(|_| path.contains('.')) else {
         return false;
@@ -117,7 +115,7 @@ pub fn format_bytes(bytes: u64) -> String {
 
 fn section_label(theme: &PaletteTheme, text: &str) -> AnyElement {
     div()
-        .font_family(FONT_FAMILY_MONO)
+        .font_family(font_family_mono())
         .text_size(px(10.))
         .line_height(px(mono_normal_line(10.)))
         .text_color(theme.muted)
@@ -147,7 +145,7 @@ fn metadata_row(theme: &PaletteTheme, label: &str, value: &str) -> AnyElement {
             div()
                 .w_full()
                 .overflow_hidden()
-                .font_family(FONT_FAMILY_MONO)
+                .font_family(font_family_mono())
                 .text_size(px(12.))
                 .line_height(px(mono_normal_line(12.)))
                 .text_color(theme.foreground)
@@ -200,7 +198,7 @@ pub fn detail_pane(theme: &PaletteTheme, content: &DetailContent) -> AnyElement 
         .py(px(DETAIL_PADDING_Y))
         .gap(px(10.))
         .overflow_y_scroll()
-        .font_family(FONT_FAMILY_MONO);
+        .font_family(font_family_mono());
 
     if let Some(image) = &content.image {
         let (width, height) = image_display_size(image, inner_width);
@@ -241,7 +239,7 @@ pub fn detail_pane(theme: &PaletteTheme, content: &DetailContent) -> AnyElement 
                         )
                         .child(
                             div()
-                                .font_family(FONT_FAMILY_MONO)
+                                .font_family(font_family_mono())
                                 .text_size(px(12.))
                                 .line_height(px(ui_normal_line(12.)))
                                 .text_color(theme.foreground)
@@ -269,7 +267,7 @@ pub fn detail_pane(theme: &PaletteTheme, content: &DetailContent) -> AnyElement 
                 )
                 .child(
                     div()
-                        .font_family(FONT_FAMILY_MONO)
+                        .font_family(font_family_mono())
                         .text_size(px(11.))
                         .line_height(px(mono_normal_line(11.)))
                         .text_color(theme.muted)
@@ -311,7 +309,7 @@ pub fn detail_pane(theme: &PaletteTheme, content: &DetailContent) -> AnyElement 
                             .bg(rgba(0xffffff0a))
                             .border_1()
                             .border_color(theme.divider)
-                            .font_family(FONT_FAMILY_MONO)
+                            .font_family(font_family_mono())
                             .text_size(px(11.))
                             .line_height(px(mono_normal_line(11.)))
                             .text_color(theme.foreground)
@@ -324,7 +322,7 @@ pub fn detail_pane(theme: &PaletteTheme, content: &DetailContent) -> AnyElement 
     if content.preview_error {
         pane = pane.child(
             div()
-                .font_family(FONT_FAMILY_MONO)
+                .font_family(font_family_mono())
                 .text_size(px(11.))
                 .line_height(px(mono_normal_line(11.)))
                 .text_color(theme.muted)

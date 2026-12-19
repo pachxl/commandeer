@@ -2,9 +2,10 @@
 
 use std::{borrow::Cow, time::Duration};
 
+use crate::views::layout::scaled_px as px;
 use gpui::{
     AnyElement, AssetSource, Result, Rgba, SharedString, TimedTransformation, Transformation, div,
-    prelude::*, px, svg,
+    prelude::*, svg,
 };
 
 const VIEW_BOX: &str = "0 0 24 24";
@@ -161,6 +162,7 @@ pub fn has_icon(name: &str) -> bool {
     ICONS.iter().any(|(key, _)| *key == name)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn icon_names() -> impl Iterator<Item = &'static str> {
     ICONS.iter().map(|(name, _)| *name)
 }
@@ -243,6 +245,7 @@ pub fn search_spinner(size: f32, color: Rgba) -> AnyElement {
 /// Embedded vector assets for the view library. `icon()` renders embedded SVG
 /// bytes directly, while this source also exposes the same documents to
 /// `svg().path("icons/<name>.svg")` callers and the bundled brand mark.
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct Assets;
 
 impl AssetSource for Assets {

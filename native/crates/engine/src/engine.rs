@@ -1,7 +1,7 @@
 //! Palette orchestration engine connecting the pure reducer to typed providers
 //! and injected services. GPUI-free.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use commandeer_core::palette::{
-    CacheKey, Command, Effect, FIND_DEBOUNCE_MS, ItemId, Key, KeyEvent, LivePreview,
-    OperationOutcome, PROVIDER_DEBOUNCE_MS, PaletteAction, PaletteItem, PaletteState, PaletteView,
-    RequestId, RequestLane, SessionId, Step, StepId, StepInstanceId, StepResult,
+    ActivationSnapshot, CacheKey, Command, Effect, FIND_DEBOUNCE_MS, FormValue, ItemId, Key,
+    KeyEvent, LivePreview, OperationOutcome, PROVIDER_DEBOUNCE_MS, PaletteAction, PaletteItem,
+    PaletteState, PaletteView, PendingOperation, RequestId, RequestLane, SessionId, Step, StepId,
+    StepInstanceId, StepResult,
 };
 use commandeer_providers::actions::ActionFlow;
 use commandeer_providers::host::ProviderHost;
@@ -433,11 +434,11 @@ struct EngineShared {
     host: NativeHost,
     events: Sender<EngineEvent>,
     catalog: RwLock<Arc<Catalog>>,
-    overrides: RwLock<HashMap<String, StoreCommandOverride>>,
-    frecency: RwLock<commandeer_core::ranking::FrecencyStore>,
+    overrides: RwLock<Arc<HashMap<String, StoreCommandOverride>>>,
+    frecency: RwLock<Arc<commandeer_core::ranking::FrecencyStore>>,
     last_command: RwLock<Option<String>>,
     features: RwLock<FeatureFlags>,
-    inline_outputs: RwLock<HashMap<String, String>>,
+    inline_outputs: RwLock<Arc<HashMap<String, String>>>,
     inline_in_flight: Mutex<HashSet<String>>,
     inline_scripts: RwLock<Vec<InlineScript>>,
     inline_poller: InlinePoller,
@@ -451,12 +452,14 @@ struct EngineShared {
     rates: RwLock<Option<commandeer_tools::CurrencyRates>>,
     rates_refresh: Mutex<RatesRefreshState>,
     highlight_tracker: Mutex<HighlightTracker>,
+    pref_writes: Mutex<Vec<JoinHandle<()>>>,
     revision: AtomicU64,
 }
 
 impl Drop for EngineShared {
     fn drop(&mut self) {
         self.stop_lanes();
+        self.join_preference_writes();
     }
 }
 
@@ -465,10 +468,41 @@ impl EngineShared {
         self.inline_poller.stop();
         self.interaction.stop();
     }
+
+    fn join_preference_writes(&self) {
+        let handles =
+            std::mem::take(&mut *self.pref_writes.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    fn spawn_preference_write(
+        self: &Arc<Self>,
+        name: &'static str,
+        task: impl FnOnce(Arc<dyn crate::services::PreferenceBackend>) + Send + 'static,
+    ) {
+        let preferences = Arc::clone(&self.services.preferences);
+        let handle = thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || task(preferences))
+            .ok();
+        if let Some(handle) = handle {
+            let mut writes = self.pref_writes.lock().unwrap_or_else(|e| e.into_inner());
+            writes.retain(|handle| !handle.is_finished());
+            writes.push(handle);
+        }
+    }
 }
 
 fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
     crate::panic_text(payload)
+}
+
+/// Result of dispatching one keyboard event through the reducer.
+pub struct KeyResult {
+    pub handled: bool,
+    pub view_model: ViewModel,
 }
 
 /// Public palette orchestration handle.
@@ -488,8 +522,7 @@ impl Engine {
     pub fn new(services: HostServices) -> (Self, Receiver<EngineEvent>) {
         let (ui_tx, ui_rx) = async_channel::unbounded::<UiRequest>();
         let (events_tx, events_rx) = async_channel::unbounded::<EngineEvent>();
-        let host = NativeHost::new(services.clone(), ui_tx);
-        host.mark_engine_attached();
+        let host = NativeHost::new(services.clone(), ui_tx, events_tx.clone());
 
         let suppressed = services
             .preferences
@@ -506,11 +539,11 @@ impl Engine {
             host: host.clone(),
             events: events_tx,
             catalog: RwLock::new(Arc::new(Catalog::empty(0))),
-            overrides: RwLock::new(overrides),
-            frecency: RwLock::new(frecency),
+            overrides: RwLock::new(Arc::new(overrides)),
+            frecency: RwLock::new(Arc::new(frecency)),
             last_command: RwLock::new(last_command),
             features: RwLock::new(features),
-            inline_outputs: RwLock::new(HashMap::new()),
+            inline_outputs: RwLock::new(Arc::new(HashMap::new())),
             inline_in_flight: Mutex::new(HashSet::new()),
             inline_scripts: RwLock::new(Vec::new()),
             inline_poller: InlinePoller::new(),
@@ -524,6 +557,7 @@ impl Engine {
             rates: RwLock::new(None),
             rates_refresh: Mutex::new(RatesRefreshState::default()),
             highlight_tracker: Mutex::new(HighlightTracker::default()),
+            pref_writes: Mutex::new(Vec::new()),
             revision: AtomicU64::new(0),
         });
 
@@ -557,6 +591,7 @@ impl Engine {
             .overrides
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
             .clone()
     }
 
@@ -610,36 +645,46 @@ impl Engine {
         self.shared.inline_poller.set_visible(false);
     }
 
-    pub fn apply_action(&self, state: &mut PaletteState, action: PaletteAction) {
+    pub fn apply_action(&self, state: &mut PaletteState, action: PaletteAction) -> ViewModel {
         let effects = state.apply(action);
-        self.shared.dispatch_effects(effects, state);
+        self.shared.dispatch_effects(effects, state)
     }
 
-    pub fn dispatch(&self, effects: Vec<Effect>, state: &PaletteState) {
-        self.shared.dispatch_effects(effects, state);
+    pub fn dispatch(&self, effects: Vec<Effect>, state: &PaletteState) -> ViewModel {
+        self.shared.dispatch_effects(effects, state)
     }
 
-    pub fn observe(&self, state: &PaletteState) {
-        self.shared.dispatch_effects(Vec::new(), state);
+    pub fn observe(&self, state: &PaletteState) -> ViewModel {
+        self.shared.dispatch_effects(Vec::new(), state)
     }
 
-    /// Complete key dispatch: projects the view model, runs the pure reducer
-    /// keyboard state machine, and dispatches the resulting effects.
-    pub fn handle_key(&self, state: &mut PaletteState, event: KeyEvent) -> bool {
+    /// Complete key dispatch: uses the view model the UI is currently showing,
+    /// runs the pure reducer keyboard state machine, and dispatches the
+    /// resulting effects. The freshly computed view model is returned so the
+    /// UI never has to project state a second time.
+    pub fn handle_key(
+        &self,
+        state: &mut PaletteState,
+        event: KeyEvent,
+        shown: &ViewModel,
+    ) -> KeyResult {
         if event.ctrl
             && let Key::Character(character) = event.key
             && character.eq_ignore_ascii_case(&'r')
         {
             self.refresh_now();
-            return true;
+            return KeyResult {
+                handled: true,
+                view_model: shown.clone(),
+            };
         }
-        let vm = self.shared.view_model(state);
-        let visible_items: Vec<PaletteItem> = vm.rows.iter().map(|row| row.item.clone()).collect();
+        let visible_items: Vec<PaletteItem> =
+            shown.rows.iter().map(|row| row.item.clone()).collect();
         let mut action_items = Vec::new();
         if event.ctrl
             && let Key::Character(character) = event.key
             && character.eq_ignore_ascii_case(&'k')
-            && let Some(selected) = vm.selected_item.as_ref()
+            && let Some(selected) = shown.selected_item.as_ref()
         {
             action_items = self
                 .shared
@@ -651,12 +696,101 @@ impl Engine {
         let catalog = self.catalog();
         let commands = catalog.core_commands();
         let mut view = PaletteView::new(&visible_items, &action_items, commands);
-        if let Some(preview) = vm.live_preview.as_ref() {
+        if let Some(preview) = shown.live_preview.as_ref() {
             view = view.with_live_preview(preview);
         }
         let outcome = state.handle_key(event, &view);
-        self.shared.dispatch_effects(outcome.effects, state);
-        outcome.handled
+        let view_model = self.shared.dispatch_effects(outcome.effects, state);
+        KeyResult {
+            handled: outcome.handled,
+            view_model,
+        }
+    }
+
+    /// Submit a mounted form step with its collected field values. The
+    /// provider runs on a worker thread and completes through the reducer's
+    /// pending step operation.
+    pub fn submit_form(
+        &self,
+        state: &mut PaletteState,
+        values: BTreeMap<String, FormValue>,
+    ) -> ViewModel {
+        let shared = Arc::clone(&self.shared);
+        let Some(step) = state.current_step().cloned() else {
+            return shared.observe_state(state);
+        };
+        if !step.is_form_step() || state.pending_operation.is_some() {
+            return shared.observe_state(state);
+        }
+        let Some(instance) = state.current_step_instance() else {
+            return shared.observe_state(state);
+        };
+        let request = RequestId::new(state.requests.next_id + 1);
+        state.requests.next_id += 1;
+        let snapshot = ActivationSnapshot {
+            session: state.session_id,
+            step_instance: Some(instance),
+            query: state.query.clone(),
+            selected_index: state.selected_index,
+            item_id: None,
+            view_generation: state.view_generation,
+        };
+        state.pending_operation = Some(PendingOperation::CommitQuery {
+            request,
+            session: state.session_id,
+            snapshot,
+            step_id: step.id.clone(),
+            step_instance: instance,
+            query: state.query.clone(),
+        });
+        let Some(provider_step) = shared.register_step(&step.id, instance) else {
+            state.pending_operation = None;
+            return self.apply_action(
+                state,
+                PaletteAction::SetError {
+                    error: Some(format!("Step '{}' is unavailable", step.id)),
+                },
+            );
+        };
+        let worker_shared = Arc::clone(&shared);
+        let _ = thread::Builder::new()
+            .name("commandeer-form-submit".into())
+            .spawn(move || {
+                let shared = worker_shared;
+                let mut host = shared.host.clone();
+                let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    provider_step.on_submit(&values, &mut host)
+                }));
+                let result = match result {
+                    Ok(result) => result,
+                    Err(payload) => Err(format!(
+                        "Provider panicked: {}",
+                        panic_text(payload.as_ref())
+                    )),
+                };
+                let outcome = match result {
+                    Ok(result) => OperationOutcome::StepResult(shared.step_result_to_core(result)),
+                    Err(error) => OperationOutcome::Failed(error),
+                };
+                let _ = shared.emit_action(PaletteAction::CompleteOperation { request, outcome });
+                shared.refresh_overrides_from_host();
+                shared.refresh_features_from_host();
+                shared.finish_request(request, RequestLane::StepOperation);
+            });
+        shared.observe_state(state)
+    }
+
+    /// Flush scheduled configuration writes and pending preference writes.
+    pub fn flush_writes(&self) {
+        let _ = self.shared.host.flush_config_writes();
+        self.shared.join_preference_writes();
+    }
+
+    pub fn refresh_features_async(&self) {
+        let shared = Arc::clone(&self.shared);
+        let _ = thread::Builder::new()
+            .name("commandeer-refresh-features".into())
+            .spawn(move || shared.refresh_features_from_host());
     }
 
     /// Trusted per-command global hotkey: run the command's action or push its
@@ -683,16 +817,6 @@ fn spawn_ui_forwarder(weak: Weak<EngineShared>, ui_rx: Receiver<UiRequest>) {
                     continue;
                 };
                 match &request {
-                    UiRequest::Confirm { options, .. } => {
-                        let action = PaletteAction::RequestConfirm {
-                            options: options.clone(),
-                        };
-                        if let Err(error) = shared.events.try_send(EngineEvent::Action(action)) {
-                            drop(error);
-                            request.fail("UI event receiver is closed");
-                            continue;
-                        }
-                    }
                     UiRequest::RefreshCommands { .. } => {
                         shared.request_catalog_refresh();
                     }
@@ -771,11 +895,11 @@ impl EngineShared {
             ViewModelInput {
                 state,
                 catalog: &catalog,
-                overrides: &overrides,
-                frecency: &frecency,
+                overrides: overrides.as_ref(),
+                frecency: frecency.as_ref(),
                 now_ms: self.services.clock.now_ms() as f64,
                 last_command: last_command.as_deref(),
-                inline_outputs: &inline_outputs,
+                inline_outputs: inline_outputs.as_ref(),
                 features,
                 live_preview: live_preview.as_ref(),
             },
@@ -973,8 +1097,8 @@ impl EngineShared {
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                let root_items = root_cache_items(&catalog, &overrides, last.as_deref());
-                let flat_items = flat_cache_items(&catalog, &overrides);
+                let root_items = root_cache_items(&catalog, overrides.as_ref(), last.as_deref());
+                let flat_items = flat_cache_items(&catalog, overrides.as_ref());
                 let _ = self.emit_action(PaletteAction::SetItems {
                     target: CacheKey::Root,
                     items: root_items,
@@ -1005,12 +1129,13 @@ impl EngineShared {
         let Ok(next) = self.services.store.read_overrides() else {
             return;
         };
+        let next = Arc::new(next);
         let changed = {
             let mut guard = self.overrides.write().unwrap_or_else(|e| e.into_inner());
-            if *guard == next {
+            if guard.as_ref() == next.as_ref() {
                 false
             } else {
-                *guard = next.clone();
+                *guard = Arc::clone(&next);
                 true
             }
         };
@@ -1028,8 +1153,8 @@ impl EngineShared {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let root_items = root_cache_items(&catalog, &next, last.as_deref());
-        let flat_items = flat_cache_items(&catalog, &next);
+        let root_items = root_cache_items(&catalog, next.as_ref(), last.as_deref());
+        let flat_items = flat_cache_items(&catalog, next.as_ref());
         let _ = self.emit_action(PaletteAction::SetItems {
             target: CacheKey::Root,
             items: root_items,
@@ -1060,6 +1185,17 @@ impl EngineShared {
         }
     }
 
+    fn provider_step_for(
+        &self,
+        step_id: &StepId,
+        instance: StepInstanceId,
+    ) -> Option<ProviderStep> {
+        if let Some(step) = self.provider_step(instance) {
+            return Some(step);
+        }
+        self.register_step(step_id, instance)
+    }
+
     fn prepare_step(&self, step: ProviderStep) -> Step {
         let core = step.to_core_step();
         self.pending_steps
@@ -1070,17 +1206,20 @@ impl EngineShared {
     }
 
     fn register_step(&self, step_id: &StepId, instance: StepInstanceId) -> Option<ProviderStep> {
+        let mut steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(step) = steps.get(&instance) {
+            return Some(step.clone());
+        }
         let pending = self
             .pending_steps
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(step_id.as_str());
-        let mut steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(step) = pending {
             steps.insert(instance, step.clone());
             Some(step)
         } else {
-            steps.get(&instance).cloned()
+            None
         }
     }
 
@@ -1114,28 +1253,23 @@ impl EngineShared {
         let now = self.services.clock.now_ms() as f64;
         {
             let mut frecency = self.frecency.write().unwrap_or_else(|e| e.into_inner());
+            let frecency = Arc::make_mut(&mut *frecency);
             frecency.record_use(id, now);
             frecency.prune_to_limit(now);
         }
-        let preferences = Arc::clone(&self.services.preferences);
         let id = id.to_string();
-        let _ = thread::Builder::new()
-            .name("commandeer-pref-record".into())
-            .spawn(move || {
-                let _ = preferences.record_use(&id, false, now);
-            });
+        self.spawn_preference_write("commandeer-pref-record", move |preferences| {
+            let _ = preferences.record_use(&id, false, now);
+        });
         let _ = self.emit(EngineEvent::UsageChanged);
     }
 
     fn record_last_command_direct(self: &Arc<Self>, id: &str) {
         *self.last_command.write().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
-        let preferences = Arc::clone(&self.services.preferences);
         let id = id.to_string();
-        let _ = thread::Builder::new()
-            .name("commandeer-pref-last".into())
-            .spawn(move || {
-                let _ = preferences.record_last_command(&id);
-            });
+        self.spawn_preference_write("commandeer-pref-last", move |preferences| {
+            let _ = preferences.record_last_command(&id);
+        });
         let _ = self.emit(EngineEvent::UsageChanged);
     }
 
@@ -1169,6 +1303,7 @@ impl EngineShared {
                             .inline_outputs
                             .write()
                             .unwrap_or_else(|e| e.into_inner());
+                        let outputs = Arc::make_mut(&mut *outputs);
                         if outputs.get(&path) == Some(output) {
                             false
                         } else {
@@ -1181,6 +1316,7 @@ impl EngineShared {
                             .inline_outputs
                             .write()
                             .unwrap_or_else(|e| e.into_inner());
+                        let outputs = Arc::make_mut(&mut *outputs);
                         if outputs.contains_key(&path) {
                             false
                         } else {
@@ -1228,14 +1364,20 @@ impl EngineShared {
         }
     }
 
-    fn dispatch_effects(self: &Arc<Self>, effects: Vec<Effect>, state: &PaletteState) {
+    fn dispatch_effects(self: &Arc<Self>, effects: Vec<Effect>, state: &PaletteState) -> ViewModel {
+        let vm = self.view_model(state);
         for effect in effects {
-            self.handle_effect(effect, state);
+            self.handle_effect(effect, state, &vm);
         }
-        self.observe_state(state);
+        self.observe_with_vm(state, vm)
     }
 
-    fn observe_state(self: &Arc<Self>, state: &PaletteState) {
+    fn observe_state(self: &Arc<Self>, state: &PaletteState) -> ViewModel {
+        let vm = self.view_model(state);
+        self.observe_with_vm(state, vm)
+    }
+
+    fn observe_with_vm(self: &Arc<Self>, state: &PaletteState, vm: ViewModel) -> ViewModel {
         // Drop provider steps that are no longer on the stack.
         {
             let mut steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
@@ -1247,7 +1389,6 @@ impl EngineShared {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
         }
-        let vm = self.view_model(state);
         if vm.selection_needs_reconcile {
             let _ = self.emit_action(PaletteAction::ReconcileSelection {
                 visible_len: vm.rows.len(),
@@ -1260,7 +1401,7 @@ impl EngineShared {
             let has_highlight = provider_step
                 .as_ref()
                 .is_some_and(|step| step.capabilities().has_on_highlight);
-            let selected = vm.selected_item.filter(|_| has_highlight);
+            let selected = vm.selected_item.as_ref().filter(|_| has_highlight).cloned();
             let mut tracker = self
                 .highlight_tracker
                 .lock()
@@ -1291,9 +1432,10 @@ impl EngineShared {
             tracker.ready = false;
             tracker.last_item = None;
         }
+        vm
     }
 
-    fn handle_effect(self: &Arc<Self>, effect: Effect, state: &PaletteState) {
+    fn handle_effect(self: &Arc<Self>, effect: Effect, state: &PaletteState, vm: &ViewModel) {
         match effect {
             Effect::HidePalette => {
                 self.inline_poller.set_visible(false);
@@ -1448,7 +1590,7 @@ impl EngineShared {
                 step_instance,
                 ..
             } => {
-                let Some(step) = self.provider_step(step_instance) else {
+                let Some(step) = self.provider_step_for(&step_id, step_instance) else {
                     let _ = self.emit_action(PaletteAction::CompleteSliderLoad {
                         request,
                         result: Err(format!("Step '{}' is unavailable", step_id)),
@@ -1501,7 +1643,7 @@ impl EngineShared {
                     .iter()
                     .find(|item| item.id == item_id)
                     .cloned();
-                let Some(step) = self.provider_step(step_instance) else {
+                let Some(step) = self.provider_step_for(&step_id, step_instance) else {
                     let _ = self.emit_action(PaletteAction::CompleteOperation {
                         request,
                         outcome: OperationOutcome::Failed(format!(
@@ -1562,7 +1704,7 @@ impl EngineShared {
                 query,
                 ..
             } => {
-                let Some(step) = self.provider_step(step_instance) else {
+                let Some(step) = self.provider_step_for(&step_id, step_instance) else {
                     let _ = self.emit_action(PaletteAction::CompleteOperation {
                         request,
                         outcome: OperationOutcome::Failed(format!(
@@ -1768,12 +1910,9 @@ impl EngineShared {
             }
             Effect::PersistSuppressedConfirm { key } => {
                 self.host.add_suppressed_confirm(&key);
-                let preferences = Arc::clone(&self.services.preferences);
-                let _ = thread::Builder::new()
-                    .name("commandeer-pref-confirm".into())
-                    .spawn(move || {
-                        let _ = preferences.suppress_confirm(&key);
-                    });
+                self.spawn_preference_write("commandeer-pref-confirm", move |preferences| {
+                    let _ = preferences.suppress_confirm(&key);
+                });
             }
             Effect::InvokeActionHandler {
                 selected_item_id,
@@ -1781,9 +1920,10 @@ impl EngineShared {
                 menu_path,
             } => {
                 let selected = selected_item_id.as_ref().and_then(|id| {
-                    let vm = self.view_model(state);
                     vm.selected_item
+                        .as_ref()
                         .filter(|item| item.id == *id)
+                        .cloned()
                         .or_else(|| {
                             vm.rows
                                 .iter()

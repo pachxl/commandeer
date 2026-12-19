@@ -4,10 +4,11 @@ use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use commandeer_core::palette::PaletteItem;
 use gpui::{
-    AnyElement, RenderImage, Role, ScrollStrategy, UniformListScrollHandle, div, prelude::*, px,
+    AnyElement, RenderImage, Role, ScrollStrategy, UniformListScrollHandle, div, prelude::*,
     uniform_list,
 };
 
+use crate::views::layout::scaled_px as px;
 use crate::{
     theme::PaletteTheme,
     views::{

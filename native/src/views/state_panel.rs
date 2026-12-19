@@ -2,8 +2,9 @@
 
 use std::time::Duration;
 
-use gpui::{AnyElement, FontWeight, Role, div, prelude::*, px};
+use gpui::{AnyElement, FontWeight, Role, div, prelude::*};
 
+use crate::views::layout::scaled_px as px;
 use crate::{
     theme::{FONT_FAMILY, PaletteTheme},
     views::{icons::icon, icons::spinning_icon, layout::STATE_PANEL_HEIGHT},
@@ -82,22 +83,4 @@ pub fn state_panel(
         .child(div().flex().flex_shrink_0().child(icon_element))
         .child(text_column)
         .into_any_element()
-}
-
-/// Wrapper matching Palette.tsx's error `PaletteStatePanel`.
-pub fn error_panel(theme: &PaletteTheme, error: &str) -> AnyElement {
-    state_panel(theme, StateKind::Error, "Something went wrong", Some(error))
-}
-
-pub fn loading_panel(theme: &PaletteTheme, title: &str) -> AnyElement {
-    state_panel(
-        theme,
-        StateKind::Loading,
-        title,
-        Some("This may take a moment on the first load."),
-    )
-}
-
-pub fn empty_panel(theme: &PaletteTheme, title: &str, message: &str) -> AnyElement {
-    state_panel(theme, StateKind::Empty, title, Some(message))
 }

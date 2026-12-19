@@ -10,13 +10,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use async_channel::Sender;
-use commandeer_core::palette::ConfirmOptions;
+use commandeer_core::palette::{ConfirmOptions, PaletteAction};
 use commandeer_providers::host::{HostRequest, HostResponse, ProviderHost};
 use commandeer_providers::settings::theme_catalog_from_store;
-use commandeer_providers::{AppInfo, FeatureToggle, SystemActionId, ToastTone};
-use commandeer_services::{AppConfig, AppPaths};
+use commandeer_providers::{
+    AppInfo, DEFAULT_GAME_HOTKEY, DEFAULT_HOTKEY, DEFAULT_SCREENSHOT_HOTKEY, FeatureToggle,
+    SystemActionId, ToastTone,
+};
+use commandeer_services::{AppConfig, AppPaths, Theme};
 use serde::{Deserialize, Serialize};
 
+use crate::engine::EngineEvent;
 use crate::services::{Clock, HostServices};
 
 pub const APP_LAUNCHER_TTL_MS: u64 = 5 * 60_000;
@@ -27,7 +31,6 @@ pub const CONFIG_WRITE_DEBOUNCE_MS: u32 = 300;
 /// One-shot typed reply for a UI-thread request.
 pub struct UiReply<T> {
     sender: Option<SyncSender<Result<T, String>>>,
-    error_on_drop: bool,
 }
 
 impl<T> fmt::Debug for UiReply<T> {
@@ -40,17 +43,6 @@ impl<T> UiReply<T> {
     pub fn new(sender: SyncSender<Result<T, String>>) -> Self {
         Self {
             sender: Some(sender),
-            error_on_drop: true,
-        }
-    }
-
-    /// Confirmation replies are also resolved by the engine when the reducer
-    /// resolves its pending confirmation; dropping the UI-side copy is not an
-    /// error because the engine still holds a resolver.
-    pub fn new_silent(sender: SyncSender<Result<T, String>>) -> Self {
-        Self {
-            sender: Some(sender),
-            error_on_drop: false,
         }
     }
 
@@ -71,9 +63,7 @@ impl<T> UiReply<T> {
 
 impl<T> Drop for UiReply<T> {
     fn drop(&mut self) {
-        if self.error_on_drop
-            && let Some(sender) = self.sender.take()
-        {
+        if let Some(sender) = self.sender.take() {
             let _ = sender.try_send(Err("UI request was dropped before replying".to_string()));
         }
     }
@@ -82,10 +72,6 @@ impl<T> Drop for UiReply<T> {
 /// Requests that must run on the GPUI/UI thread with a typed one-shot reply.
 #[derive(Debug)]
 pub enum UiRequest {
-    Confirm {
-        options: ConfirmOptions,
-        reply: UiReply<bool>,
-    },
     SetGlobalHotkey {
         hotkey: String,
         game_hotkey: String,
@@ -103,6 +89,12 @@ pub enum UiRequest {
     },
     SetGameMode {
         enabled: bool,
+        reply: UiReply<()>,
+    },
+    /// The user's theme files as just read for the theme picker. Sent before
+    /// any preview, so new and edited themes resolve without a restart.
+    SetUserThemes {
+        themes: Vec<Theme>,
         reply: UiReply<()>,
     },
     PreviewTheme {
@@ -168,13 +160,11 @@ impl UiRequest {
     pub fn fail(self, error: impl Into<String> + Clone) {
         let error = error.into();
         match self {
-            Self::Confirm { reply, .. } => {
-                reply.fail(error);
-            }
             Self::SetGlobalHotkey { reply, .. }
             | Self::SetScreenshotHotkey { reply, .. }
             | Self::SetCommandHotkey { reply, .. }
             | Self::SetGameMode { reply, .. }
+            | Self::SetUserThemes { reply, .. }
             | Self::PreviewTheme { reply, .. }
             | Self::ApplyTheme { reply, .. }
             | Self::ApplyThemeByName { reply, .. }
@@ -320,13 +310,6 @@ impl ConfigQueue {
         self.core.cv.notify_all();
     }
 
-    fn update_scheduled(&self, mutate: impl FnOnce(&mut AppConfig)) {
-        let mut state = self.lock();
-        if let Some((config, _)) = state.scheduled.as_mut() {
-            mutate(config);
-        }
-    }
-
     fn flush(&self) -> Result<(), String> {
         let (tx, rx) = sync_channel(1);
         {
@@ -458,7 +441,7 @@ fn config_writer_loop(core: Arc<ConfigQueueCore>) {
 struct HostInner {
     services: HostServices,
     ui_tx: Sender<UiRequest>,
-    engine_attached: std::sync::atomic::AtomicBool,
+    events: Sender<EngineEvent>,
     suppressed: Mutex<BTreeSet<String>>,
     pending_confirm: Mutex<Option<SyncSender<Result<bool, String>>>>,
     config_latest: Mutex<Option<AppConfig>>,
@@ -473,13 +456,17 @@ pub struct NativeHost {
 }
 
 impl NativeHost {
-    pub fn new(services: HostServices, ui_tx: Sender<UiRequest>) -> Self {
+    pub fn new(
+        services: HostServices,
+        ui_tx: Sender<UiRequest>,
+        events: Sender<EngineEvent>,
+    ) -> Self {
         let config_queue = ConfigQueue::start(Arc::clone(&services.config));
         Self {
             inner: Arc::new(HostInner {
                 services,
                 ui_tx,
-                engine_attached: std::sync::atomic::AtomicBool::new(false),
+                events,
                 suppressed: Mutex::new(BTreeSet::new()),
                 pending_confirm: Mutex::new(None),
                 config_latest: Mutex::new(None),
@@ -493,13 +480,8 @@ impl NativeHost {
         &self.inner.services.paths
     }
 
-    /// Called by the engine so confirmation replies can be settled by the
-    /// reducer's `Effect::ConfirmationResolved` even if the UI event handler
-    /// drops its copy of the request without replying directly.
-    pub fn mark_engine_attached(&self) {
-        self.inner
-            .engine_attached
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+    pub fn flush_config_writes(&self) -> Result<(), String> {
+        self.inner.config_queue.flush()
     }
 
     pub fn clock(&self) -> &Arc<dyn Clock> {
@@ -650,24 +632,20 @@ impl NativeHost {
             .inner
             .pending_confirm
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
-        let reply = if self
+            .unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        let action = PaletteAction::RequestConfirm { options };
+        if self
             .inner
-            .engine_attached
-            .load(std::sync::atomic::Ordering::SeqCst)
+            .events
+            .try_send(EngineEvent::Action(action))
+            .is_err()
         {
-            UiReply::new_silent(tx)
-        } else {
-            UiReply::new(tx)
-        };
-        let request = UiRequest::Confirm { options, reply };
-        if self.inner.ui_tx.try_send(request).is_err() {
             self.inner
                 .pending_confirm
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
-            return Err("UI request receiver is closed".to_string());
+            return Err("UI event receiver is closed".to_string());
         }
         match rx.recv() {
             Ok(Ok(value)) => Ok(value),
@@ -933,7 +911,9 @@ impl NativeHost {
             }
             HostRequest::ReadThemes => {
                 let themes = services.store.read_themes()?;
-                Ok(HostResponse::Themes(theme_catalog_from_store(&themes)))
+                let catalog = theme_catalog_from_store(&themes);
+                let _ = self.ui_send_no_wait(|reply| UiRequest::SetUserThemes { themes, reply });
+                Ok(HostResponse::Themes(catalog))
             }
             HostRequest::GetAutostart => {
                 Ok(HostResponse::Bool(services.autostart.get_autostart()?))
@@ -955,41 +935,75 @@ impl NativeHost {
                 game_hotkey,
                 game_mode,
             } => {
+                let the_hotkey = hotkey.trim().to_string();
+                let the_game_hotkey = game_hotkey.trim().to_string();
+                let previous = self.merged_config(None)?;
+                let mut next = previous.clone();
+                next.global_hotkey = Some(the_hotkey.clone());
+                next.global_hotkey_game = Some(the_game_hotkey.clone());
                 self.ui_call(|reply| UiRequest::SetGlobalHotkey {
-                    hotkey: hotkey.clone(),
-                    game_hotkey: game_hotkey.clone(),
+                    hotkey: the_hotkey.clone(),
+                    game_hotkey: the_game_hotkey.clone(),
                     game_mode,
                     reply,
                 })?;
-                let mut config = self.merged_config(None)?;
-                config.global_hotkey = Some(hotkey.clone());
-                config.global_hotkey_game = Some(game_hotkey.clone());
-                self.inner.config_queue.update_scheduled(|pending| {
-                    pending.global_hotkey = Some(hotkey.clone());
-                    pending.global_hotkey_game = Some(game_hotkey.clone());
-                });
+                if let Err(error) = self.inner.config_queue.write_now(next.clone()) {
+                    let rollback_hotkey = previous
+                        .global_hotkey
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_HOTKEY.to_string());
+                    let rollback_game = previous
+                        .global_hotkey_game
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_GAME_HOTKEY.to_string());
+                    let rollback = self
+                        .ui_call(|reply| UiRequest::SetGlobalHotkey {
+                            hotkey: rollback_hotkey,
+                            game_hotkey: rollback_game,
+                            game_mode,
+                            reply,
+                        })
+                        .err()
+                        .map(|error| format!("; active-hotkey rollback also failed: {error}"))
+                        .unwrap_or_default();
+                    return Err(format!("failed to persist the hotkey: {error}{rollback}"));
+                }
                 *self
                     .inner
                     .config_latest
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(config);
+                    .unwrap_or_else(|e| e.into_inner()) = Some(next);
                 Ok(HostResponse::Unit)
             }
             HostRequest::SetScreenshotHotkey { hotkey } => {
+                let hotkey = hotkey.trim().to_string();
+                let previous = self.merged_config(None)?;
+                let mut next = previous.clone();
+                next.screenshot_hotkey = Some(hotkey.clone());
                 self.ui_call(|reply| UiRequest::SetScreenshotHotkey {
                     hotkey: hotkey.clone(),
                     reply,
                 })?;
-                let mut config = self.merged_config(None)?;
-                config.screenshot_hotkey = Some(hotkey.clone());
-                self.inner.config_queue.update_scheduled(|pending| {
-                    pending.screenshot_hotkey = Some(hotkey.clone());
-                });
+                if let Err(error) = self.inner.config_queue.write_now(next.clone()) {
+                    let rollback_hotkey = previous
+                        .screenshot_hotkey
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_SCREENSHOT_HOTKEY.to_string());
+                    let rollback = self
+                        .ui_call(|reply| UiRequest::SetScreenshotHotkey {
+                            hotkey: rollback_hotkey,
+                            reply,
+                        })
+                        .err()
+                        .map(|error| format!("; active-hotkey rollback also failed: {error}"))
+                        .unwrap_or_default();
+                    return Err(format!("failed to persist the hotkey: {error}{rollback}"));
+                }
                 *self
                     .inner
                     .config_latest
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(config);
+                    .unwrap_or_else(|e| e.into_inner()) = Some(next);
                 Ok(HostResponse::Unit)
             }
             HostRequest::OpenUrl { url } => {
@@ -1150,11 +1164,36 @@ impl NativeHost {
                 Ok(HostResponse::Unit)
             }
             HostRequest::SetCommandHotkey { command_id, hotkey } => {
+                let hotkey = hotkey
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty());
+                let previous = services.store.read_overrides()?;
+                let mut next = previous.clone();
+                let mut row = next.remove(&command_id).unwrap_or_default();
+                let previous_hotkey = row.hotkey.clone();
+                row.hotkey = hotkey.clone();
+                if row != commandeer_services::CommandOverride::default() {
+                    next.insert(command_id.clone(), row);
+                }
                 self.ui_call(|reply| UiRequest::SetCommandHotkey {
-                    command_id,
-                    hotkey,
+                    command_id: command_id.clone(),
+                    hotkey: hotkey.clone(),
                     reply,
                 })?;
+                if let Err(error) = services.store.write_overrides(&next) {
+                    let rollback = self
+                        .ui_call(|reply| UiRequest::SetCommandHotkey {
+                            command_id,
+                            hotkey: previous_hotkey,
+                            reply,
+                        })
+                        .err()
+                        .map(|error| format!("; command-hotkey rollback also failed: {error}"))
+                        .unwrap_or_default();
+                    return Err(format!(
+                        "failed to persist command hotkeys: {error}{rollback}"
+                    ));
+                }
                 Ok(HostResponse::Unit)
             }
             HostRequest::GetRates => Ok(HostResponse::Rates(Box::new(services.rates.get_rates()?))),
@@ -1181,7 +1220,7 @@ mod tests {
     use commandeer_providers::{
         AudioDevice, ClipboardItem, FeatureFlags, MonitorInputs, ProcessInfo,
     };
-    use commandeer_services::{CommandOverride, Note, Quicklink, Theme, default_quicklinks};
+    use commandeer_services::{CommandOverride, Note, Quicklink, default_quicklinks};
     use commandeer_tools::CurrencyRates;
     use std::collections::HashMap;
 
@@ -1494,6 +1533,14 @@ mod tests {
         (services, store, preferences, clipboard)
     }
 
+    fn new_host(
+        services: HostServices,
+        ui_tx: Sender<UiRequest>,
+    ) -> (NativeHost, async_channel::Receiver<EngineEvent>) {
+        let (events_tx, events_rx) = async_channel::unbounded();
+        (NativeHost::new(services, ui_tx, events_tx), events_rx)
+    }
+
     #[test]
     fn app_cache_cold_start_serves_disk_cache_and_refreshes_in_background() {
         let dir = tempfile::tempdir().unwrap();
@@ -1528,7 +1575,7 @@ mod tests {
             processes.clone(),
         );
         let (ui_tx, ui_rx) = async_channel::unbounded::<UiRequest>();
-        let mut host = NativeHost::new(services, ui_tx);
+        let (mut host, _events_rx) = new_host(services, ui_tx);
 
         // Cold start serves cached list at once and spawns a background refresh.
         let first = host.handle(HostRequest::ListApps).unwrap();
@@ -1580,7 +1627,7 @@ mod tests {
         let (services, _store, _prefs, _clip) =
             services(dir.path(), clock.clone(), config, apps.clone(), processes);
         let (ui_tx, _ui_rx) = async_channel::unbounded::<UiRequest>();
-        let mut host = NativeHost::new(services, ui_tx);
+        let (mut host, _events_rx) = new_host(services, ui_tx);
         let first = host.handle(HostRequest::ListApps).unwrap();
         assert_eq!(
             first,
@@ -1631,7 +1678,7 @@ mod tests {
         let (services, _store, _prefs, _clip) =
             services(dir.path(), clock, config, apps, processes);
         let (ui_tx, ui_rx) = async_channel::unbounded::<UiRequest>();
-        let mut host = NativeHost::new(services, ui_tx);
+        let (mut host, _events_rx) = new_host(services, ui_tx);
         // Prime the disk/apps cache (blocks once, no cache yet).
         let _ = host.handle(HostRequest::ListApps).unwrap();
         let immediate = host.handle(HostRequest::RunningAppPaths).unwrap();
@@ -1674,7 +1721,7 @@ mod tests {
         let (services, _store, _prefs, _clip) =
             services(dir.path(), clock, config.clone(), apps, processes);
         let (ui_tx, _ui_rx) = async_channel::unbounded::<UiRequest>();
-        let mut host = NativeHost::new(services, ui_tx);
+        let (mut host, _events_rx) = new_host(services, ui_tx);
         let mut first = config.config.lock().unwrap().clone();
         first.theme = Some("Light".into());
         let mut second = first.clone();
@@ -1716,7 +1763,7 @@ mod tests {
         let (services, _store, _prefs, _clip) =
             services(dir.path(), clock, config.clone(), apps, processes);
         let (ui_tx, _ui_rx) = async_channel::unbounded::<UiRequest>();
-        let mut host = NativeHost::new(services, ui_tx);
+        let (mut host, _events_rx) = new_host(services, ui_tx);
         let mut snapshot = config.config.lock().unwrap().clone();
         snapshot.theme = Some("Dracula".into());
         host.handle(HostRequest::ScheduleConfigWrite {
@@ -1745,15 +1792,8 @@ mod tests {
         let (services, _store, _prefs, _clip) =
             services(dir.path(), clock, config, apps, processes);
         let (ui_tx, ui_rx) = async_channel::unbounded::<UiRequest>();
-        let mut host = NativeHost::new(services, ui_tx);
+        let (mut host, events_rx) = new_host(services, ui_tx);
         drop(ui_rx);
-        let error = host
-            .handle(HostRequest::Confirm(ConfirmOptions {
-                message: "Delete?".into(),
-                ..ConfirmOptions::default()
-            }))
-            .unwrap_err();
-        assert!(!error.is_empty());
         let error = host
             .handle(HostRequest::SetGlobalHotkey {
                 hotkey: "Ctrl+Space".into(),
@@ -1766,6 +1806,14 @@ mod tests {
             .handle(HostRequest::PreviewTheme {
                 name: "Light".into(),
             })
+            .unwrap_err();
+        assert!(!error.is_empty());
+        drop(events_rx);
+        let error = host
+            .handle(HostRequest::Confirm(ConfirmOptions {
+                message: "Delete?".into(),
+                ..ConfirmOptions::default()
+            }))
             .unwrap_err();
         assert!(!error.is_empty());
     }
@@ -1789,7 +1837,7 @@ mod tests {
             error: Some("clipboard db error".into()),
         });
         let (ui_tx, _ui_rx) = async_channel::unbounded::<UiRequest>();
-        let mut host = NativeHost::new(services, ui_tx);
+        let (mut host, _events_rx) = new_host(services, ui_tx);
         assert_eq!(
             host.handle(HostRequest::ListProcesses).unwrap_err(),
             "could not open process 42: denied"

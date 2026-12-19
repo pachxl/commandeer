@@ -1,10 +1,12 @@
 //! Reference `ActionPanel.tsx` Default floating menu.
 
 use commandeer_core::palette::ActionItem;
-use gpui::{AnyElement, CursorStyle, Role, ScrollHandle, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, CursorStyle, Role, ScrollHandle, SharedString, div, prelude::*};
 
+use crate::theme::font_family_mono;
+use crate::views::layout::scaled_px as px;
 use crate::{
-    theme::{FONT_FAMILY, FONT_FAMILY_MONO, PaletteTheme},
+    theme::{FONT_FAMILY, PaletteTheme},
     views::{
         footer::ActionCallback,
         icons::{has_icon, icon},
@@ -42,7 +44,7 @@ pub fn action_panel(
         .pt(px(2.))
         .pb(px(8.))
         .relative()
-        .font_family(FONT_FAMILY_MONO)
+        .font_family(font_family_mono())
         .text_size(px(10.))
         .line_height(px(mono_normal_line(10.)))
         .text_color(theme.muted)

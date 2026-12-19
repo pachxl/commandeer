@@ -13,16 +13,16 @@ mod tests;
 pub mod windows_services;
 
 pub use catalog::{Catalog, SharedCatalog};
-pub use engine::{Engine, EngineEvent};
+pub use engine::{Engine, EngineEvent, KeyResult};
 pub use host::{
     APP_LAUNCHER_TTL_MS, APPS_CACHE_FILE, CONFIG_WRITE_DEBOUNCE_MS, NativeHost,
     RUNNING_APPS_TTL_MS, UiReply, UiRequest, match_running_apps_windows,
 };
 pub use services::{
-    AppsBackend, AudioBackend, AutostartBackend, BookmarkBackend, ClipboardBackend, Clock,
-    ConfigBackend, FileSearchBackend, HostServices, MonitorBackend, PreferenceBackend,
-    ProcessBackend, RatesBackend, ScriptBackend, ShellBackend, StoreBackend, SystemClock,
-    WindowsSettingsBackend,
+    AppsBackend, AudioBackend, AutostartBackend, BookmarkBackend, ClipboardBackend,
+    ClipboardHandle, Clock, ConfigBackend, FileSearchBackend, HostServices, MonitorBackend,
+    PreferenceBackend, ProcessBackend, RatesBackend, ScriptBackend, ShellBackend, StoreBackend,
+    SystemClock, WindowsSettingsBackend,
 };
 pub use view_model::{
     ActionPanelViewModel, BreadcrumbEntry, FooterViewModel, SliderViewModel, StatePanel, ViewModel,

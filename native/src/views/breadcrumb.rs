@@ -1,7 +1,8 @@
 //! Reference `StepBreadcrumb.tsx` Default header strip.
 
-use gpui::{AnyElement, div, prelude::*, px};
+use gpui::{AnyElement, div, prelude::*};
 
+use crate::views::layout::scaled_px as px;
 use crate::{
     theme::{FONT_FAMILY, PaletteTheme},
     views::layout::{BREADCRUMB_HEIGHT, ui_normal_line},

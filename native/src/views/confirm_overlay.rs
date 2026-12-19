@@ -3,10 +3,9 @@
 use std::rc::Rc;
 
 use commandeer_core::palette::{ConfirmFocus, ConfirmOptions};
-use gpui::{
-    AnyElement, BoxShadow, CursorStyle, FontWeight, Role, Toggled, div, prelude::*, px, rgba,
-};
+use gpui::{AnyElement, BoxShadow, CursorStyle, FontWeight, Role, Toggled, div, prelude::*, rgba};
 
+use crate::views::layout::scaled_px as px;
 use crate::{
     theme::{FONT_FAMILY, PaletteTheme},
     views::{footer::ActionCallback, layout::ui_normal_line},

@@ -1,7 +1,8 @@
 //! Reference `HudOverlay.tsx` Default HUD pill.
 
-use gpui::{AnyElement, BoxShadow, div, prelude::*, px, rgba};
+use gpui::{AnyElement, BoxShadow, div, prelude::*, rgba};
 
+use crate::views::layout::scaled_px as px;
 use crate::{
     theme::{FONT_FAMILY, PaletteTheme},
     views::{

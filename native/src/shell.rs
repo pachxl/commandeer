@@ -4,8 +4,12 @@ use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::{COLORREF, HWND, POINT, RECT},
-    Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    Graphics::{
+        Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
+        Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+            MonitorFromWindow,
+        },
     },
     System::Threading::{AttachThreadInput, GetCurrentThreadId},
     UI::{
@@ -140,10 +144,6 @@ fn key(key: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
-pub fn show(window: isize, height: i32) -> anyhow::Result<Option<Foreground>> {
-    show_scaled(window, height, 1.0)
-}
-
 /// Show the palette using a palette-scale-aware width (0.5x–1.5x).
 pub fn show_scaled(window: isize, height: i32, scale: f64) -> anyhow::Result<Option<Foreground>> {
     let previous = Foreground::capture();
@@ -161,10 +161,6 @@ pub fn show_scaled(window: isize, height: i32, scale: f64) -> anyhow::Result<Opt
         }
     }
     Ok(previous)
-}
-
-pub fn prepare(window: isize, height: i32) -> anyhow::Result<()> {
-    prepare_scaled(window, height, 1.0)
 }
 
 /// Position and size the hidden palette using a palette-scale-aware width.
@@ -254,10 +250,6 @@ pub fn is_foreground(window: isize) -> bool {
     unsafe { GetForegroundWindow() == HWND(window as *mut _) }
 }
 
-pub fn resize_height(window: &Window, logical_height: i32) -> anyhow::Result<()> {
-    resize_height_scaled(window, logical_height, 1.0)
-}
-
 /// Resize the palette height while keeping the palette-scale-aware width. A
 /// width change recenters horizontally on the monitor the palette sits on
 /// without moving its top edge; a height-only change keeps the origin.
@@ -316,7 +308,6 @@ pub fn resize_height_scaled(
 /// window (a D3D11 composition-swapchain probe measured exact alpha blending),
 /// so the reference mechanism is visually equivalent and no fallback is
 /// needed.
-#[allow(dead_code, reason = "wired by the palette rewrite")]
 pub fn set_transparency(window: isize, transparency: f64) -> anyhow::Result<()> {
     let handle = HWND(window as *mut _);
     anyhow::ensure!(
@@ -338,6 +329,26 @@ pub fn set_transparency(window: isize, transparency: f64) -> anyhow::Result<()> 
         }
         SetLayeredWindowAttributes(handle, COLORREF(0), alpha, LWA_ALPHA)
             .map_err(|error| anyhow::anyhow!("Failed to set window transparency: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Round the OS window corners like the reference Windows surface
+/// (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`).
+pub fn set_rounded_corners(window: isize) -> anyhow::Result<()> {
+    let handle = HWND(window as *mut _);
+    anyhow::ensure!(
+        unsafe { IsWindow(Some(handle)).as_bool() },
+        "Palette window is unavailable"
+    );
+    let corner = DWMWCP_ROUND;
+    unsafe {
+        DwmSetWindowAttribute(
+            handle,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        )?;
     }
     Ok(())
 }

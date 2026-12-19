@@ -143,61 +143,78 @@ impl FileSearchService {
         }
 
         // 3. Plain filesystem walk fallback.
-        let query_lower = query.to_lowercase();
-        let mut results: Vec<FileResult> = Vec::new();
-        let max_results = 20;
+        Ok(walk_files(query, paths, &self.locations))
+    }
+}
 
-        let search_roots: Vec<PathBuf> = if paths.is_empty() {
-            self.locations.default_roots()
-        } else {
-            paths
-                .iter()
-                .map(|p| self.locations.expand_tilde(p))
-                .collect()
-        };
+/// Everything -> walkdir fallback used when the local index is unavailable
+/// (or returned no matches). Production callers still run this on a worker.
+pub fn fallback_file_search(
+    query: &str,
+    paths: &[String],
+    locations: &SearchLocations,
+) -> Vec<FileResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let scoped = scoped_everything_query(query, paths, locations);
+        if let Some(results) = everything::query(&scoped, 50, Duration::from_millis(600)) {
+            return results;
+        }
+    }
+    walk_files(query, paths, locations)
+}
 
-        for root in search_roots {
-            if !root.exists() {
-                continue;
-            }
-            let walker = walkdir::WalkDir::new(&root)
-                .max_depth(4)
-                .follow_links(false)
-                .into_iter()
-                .filter_map(|e| e.ok());
-
-            for entry in walker {
-                if results.len() >= max_results {
-                    break;
-                }
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                if name.contains(&query_lower) {
-                    results.push(FileResult {
-                        name: path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        path: forward_slash_path(path),
-                        icon: None,
-                    });
-                }
-            }
+fn walk_files(query: &str, paths: &[String], locations: &SearchLocations) -> Vec<FileResult> {
+    let query_lower = query.to_lowercase();
+    let mut results: Vec<FileResult> = Vec::new();
+    let max_results = 20;
+    let search_roots: Vec<PathBuf> = if paths.is_empty() {
+        locations.default_roots()
+    } else {
+        paths.iter().map(|p| locations.expand_tilde(p)).collect()
+    };
+    for root in search_roots {
+        if !root.exists() {
+            continue;
+        }
+        let walker = walkdir::WalkDir::new(&root)
+            .max_depth(4)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok());
+        for entry in walker {
             if results.len() >= max_results {
                 break;
             }
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if name.contains(&query_lower) {
+                results.push(FileResult {
+                    name: path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    path: forward_slash_path(path),
+                    icon: None,
+                });
+            }
         }
-
-        Ok(results)
+        if results.len() >= max_results {
+            break;
+        }
     }
+    results
 }
 
 /// Build the Windows Everything scoped query exactly like the reference:

@@ -25,6 +25,7 @@ async-channel = "2"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 commandeer-core = { path = "crates/core" }
+commandeer-engine = { path = "crates/engine" }
 commandeer-files = { path = "crates/files" }
 commandeer-preferences = { path = "crates/preferences" }
 commandeer-providers = { path = "crates/providers" }
@@ -59,5 +60,5 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
-gpui = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", default-features = false, features = ["test-support"] }
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", default-features = false, features = ["windows-manifest", "test-support"] }
 tempfile = "3"

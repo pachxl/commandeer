@@ -5,8 +5,8 @@
 //! root builds the real adapters in [`crate::windows_services`].
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use commandeer_core::palette::PaletteItem;
 use commandeer_core::ranking::FrecencyStore;
@@ -151,6 +151,55 @@ pub trait PreferenceBackend: Send + Sync {
     }
 }
 
+/// Shared handle to the asynchronously opened clipboard database owned by the
+/// resident clipboard worker. The engine's clipboard backend reuses this
+/// database instead of opening a second connection.
+#[derive(Clone, Default)]
+pub struct ClipboardHandle {
+    inner: Arc<(Mutex<Option<commandeer_services::ClipboardDb>>, Condvar)>,
+}
+
+impl ClipboardHandle {
+    /// Return the database if the clipboard worker has finished opening it.
+    pub fn get(&self) -> Option<commandeer_services::ClipboardDb> {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Wait up to `timeout` for the clipboard worker to publish its database.
+    pub fn wait(&self, timeout: Duration) -> Option<commandeer_services::ClipboardDb> {
+        let (lock, ready) = &*self.inner;
+        let deadline = Instant::now() + timeout;
+        let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            if let Some(db) = guard.as_ref() {
+                return Some(db.clone());
+            }
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if remaining.is_zero() {
+                return None;
+            }
+            let (next, _) = ready
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            guard = next;
+        }
+    }
+
+    /// Publish the database opened by the clipboard worker.
+    pub fn set(&self, db: commandeer_services::ClipboardDb) {
+        let (lock, ready) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+        if guard.is_none() {
+            *guard = Some(db);
+            ready.notify_all();
+        }
+    }
+}
+
 pub trait AutostartBackend: Send + Sync {
     fn get_autostart(&self) -> Result<bool, String>;
     fn set_autostart(&self, enabled: bool) -> Result<(), String>;
@@ -216,6 +265,8 @@ pub trait FileSearchBackend: Send + Sync {
     fn capture_folder(&self, hwnd: Option<isize>);
     /// Enumerate the folder captured for this palette session.
     fn list_folder(&self) -> Result<Vec<PaletteItem>, String>;
+    /// Optional background warm-up started once at launch. Default no-op.
+    fn warm(&self) {}
 }
 
 /// All injected services. No field has a default touching the real profile or

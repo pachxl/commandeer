@@ -12,8 +12,10 @@
 //! never rewrites the user's `commandeer://` association.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::Context as _;
+use commandeer_engine::AutostartBackend;
 use commandeer_runtime::{
     autostart::{
         AutostartRegistryAdapter, AutostartService, RegistryError, RegistryHive, RegistryValue,
@@ -215,7 +217,7 @@ impl AutostartRegistryAdapter for WindowsRegistryAdapter {
 /// write only their distinct value name; they can never toggle the installed
 /// application's `commandeer` value.
 pub struct Autostart {
-    service: AutostartService<WindowsRegistryAdapter>,
+    service: Mutex<AutostartService<WindowsRegistryAdapter>>,
 }
 
 impl Autostart {
@@ -226,25 +228,38 @@ impl Autostart {
             .context("Could not resolve the current executable for autostart")?;
         let service = AutostartService::new(identity, &executable, WindowsRegistryAdapter)
             .map_err(|error| anyhow::anyhow!(error))?;
-        Ok(Self { service })
+        Ok(Self {
+            service: Mutex::new(service),
+        })
     }
 
     /// Query whether this profile's Run value exists and is not disabled by a
     /// Task Manager StartupApproved override. Never writes the registry.
-    pub fn is_enabled(&mut self) -> Result<bool, String> {
-        self.service.is_enabled().map_err(|error| error.to_string())
-    }
-
-    /// Enable or disable this profile's autostart entry.
-    pub fn set(&mut self, enabled: bool) -> Result<(), String> {
+    pub fn is_enabled(&self) -> Result<bool, String> {
         self.service
-            .set_enabled(enabled)
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_enabled()
             .map_err(|error| error.to_string())
     }
 
-    /// HKCU `Run` value name used by this profile (`commandeer` for production).
-    pub fn value_name(&self) -> &str {
-        self.service.value_name()
+    /// Enable or disable this profile's autostart entry.
+    pub fn set(&self, enabled: bool) -> Result<(), String> {
+        self.service
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .set_enabled(enabled)
+            .map_err(|error| error.to_string())
+    }
+}
+
+impl AutostartBackend for Autostart {
+    fn get_autostart(&self) -> Result<bool, String> {
+        self.is_enabled()
+    }
+
+    fn set_autostart(&self, enabled: bool) -> Result<(), String> {
+        self.set(enabled)
     }
 }
 
@@ -398,8 +413,8 @@ mod tests {
         assert_send::<Autostart>();
         assert_send::<WindowsRegistryAdapter>();
         let preview = ProfileIdentity::preview();
-        let autostart = Autostart::new(&preview).expect("preview autostart service");
-        assert_eq!(autostart.value_name(), "commandeer-preview");
+        let _autostart = Autostart::new(&preview).expect("preview autostart service");
+        assert_eq!(preview.autostart_value_name(), "commandeer-preview");
     }
 
     #[test]

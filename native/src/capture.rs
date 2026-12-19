@@ -164,17 +164,12 @@ impl Overlay {
         overlay
     }
 
-    /// Trigger a fresh capture. A re-trigger supersedes any pending save,
-    /// restored failure state, or older frame once the previous capture is no
-    /// longer in flight.
-    pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_after(0, window, cx);
-    }
-
-    /// Like [`Self::start`], but honors an explicit delay (matching the
-    /// reference `start_screenshot(delay_ms)` command). When the overlay itself
-    /// was visible, the hide-then-capture delay is raised to 220 ms so the
-    /// compositor can unmap it before GDI freezes the screen.
+    /// Trigger a fresh capture after `delay_ms`, as the reference
+    /// `start_screenshot(delay_ms)` command does. A re-trigger supersedes any
+    /// pending save, restored failure state, or older frame once the previous
+    /// capture is no longer in flight. When the overlay itself was visible, the
+    /// delay is raised to 220 ms so the compositor can unmap it before GDI
+    /// freezes the screen; the palette does the same for its own window.
     pub fn start_after(&mut self, delay_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.capturing {
             return;

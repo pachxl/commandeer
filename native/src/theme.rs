@@ -1,20 +1,62 @@
 //! Color tokens for the Default palette, retaining the reference theme names.
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use commandeer_services::Theme;
-use gpui::{Rgba, rgb, rgba};
+use gpui::{Rgba, TextSystem, font, px, rgb, rgba};
 
-/// Reference `--font` stack (Default UI style).
-#[allow(dead_code)]
-pub const FONT_UI_STACK: &str = "'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif";
-/// Reference `--font-ui` / `--font-mono` stack (Default UI style).
-#[allow(dead_code)]
-pub const FONT_MONO_STACK: &str = "'JetBrains Mono', 'Fira Code', Consolas, monospace";
 /// First family from `--font` that GPUI resolves on the supported host.
 pub const FONT_FAMILY: &str = "Segoe UI";
-/// First installed family from `--font-ui` / `--font-mono`.
-pub const FONT_FAMILY_MONO: &str = "Consolas";
+
+static FONT_FAMILY_MONO_SELECTED: OnceLock<String> = OnceLock::new();
+
+/// Pick the monospace family once at startup: JetBrains Mono, else Fira Code,
+/// else Consolas.
+pub fn pick_monospace_family<'a>(installed: impl IntoIterator<Item = &'a str>) -> &'static str {
+    let installed: HashSet<String> = installed
+        .into_iter()
+        .map(|name| name.trim().to_lowercase())
+        .collect();
+    if installed.contains("jetbrains mono") {
+        "JetBrains Mono"
+    } else if installed.contains("fira code") {
+        "Fira Code"
+    } else {
+        "Consolas"
+    }
+}
+
+/// The selected monospace family for this process.
+pub fn font_family_mono() -> &'static str {
+    FONT_FAMILY_MONO_SELECTED
+        .get()
+        .map(String::as_str)
+        .unwrap_or("Consolas")
+}
+
+/// Choose the monospace family and its normal line-height ratio from the
+/// platform font list. Called once during startup (never from tests or I/O
+/// workers).
+pub fn configure_monospace_font(text_system: &TextSystem) {
+    let names = text_system.all_font_names();
+    let family = pick_monospace_family(names.iter().map(String::as_str));
+    let ratio = if family == "Consolas" {
+        crate::views::layout::CONSOLAS_MONO_LINE_RATIO
+    } else {
+        let font_id = text_system.resolve_font(&font(family));
+        let ascent = text_system.ascent(font_id, px(100.0)).as_f32();
+        let descent = text_system.descent(font_id, px(100.0)).as_f32();
+        let measured = (ascent + descent) / 100.0;
+        if measured.is_finite() && measured > 0.0 {
+            measured
+        } else {
+            crate::views::layout::CONSOLAS_MONO_LINE_RATIO
+        }
+    };
+    let _ = FONT_FAMILY_MONO_SELECTED.set(family.to_owned());
+    crate::views::layout::set_mono_line_ratio(ratio);
+}
 
 /// Every colour token the Default reference components consume. The first six
 /// fields are the original migration tokens; the remaining fields mirror the
@@ -39,7 +81,6 @@ pub struct PaletteTheme {
     pub row_selected_bg: Rgba,
     pub row_selected_fg: Rgba,
     pub row_selected_sublabel_fg: Rgba,
-    #[allow(dead_code)]
     pub row_hover_bg: Rgba,
     pub row_active_indicator_bg: Rgba,
     pub accessory_bg: Rgba,
@@ -209,7 +250,7 @@ impl PaletteTheme {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const fn opaque_background(&self) -> Rgba {
         Self::opaque(self.background)
     }
@@ -255,6 +296,52 @@ pub fn resolve(name: Option<&str>, themes: &ThemeChoices) -> PaletteTheme {
         .find(|(label, _)| label.to_lowercase() == name)
         .map(|(_, colors)| *colors)
         .unwrap_or_default()
+}
+
+/// Opaque Alt+Tab palette computed the same way as the reference
+/// `nativeTheme()` in `src/lib/themes.ts`.
+pub fn alt_tab_theme(theme: &PaletteTheme) -> commandeer_windows::alt_tab::AltTabTheme {
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let background = [
+        channel(theme.background.r),
+        channel(theme.background.g),
+        channel(theme.background.b),
+    ];
+    let card = [
+        channel(theme.background_tab.r),
+        channel(theme.background_tab.g),
+        channel(theme.background_tab.b),
+    ];
+    let selected = [
+        channel(theme.accent.r),
+        channel(theme.accent.g),
+        channel(theme.accent.b),
+    ];
+    let text = [
+        channel(theme.foreground.r),
+        channel(theme.foreground.g),
+        channel(theme.foreground.b),
+    ];
+    let alpha = theme.divider.a.clamp(0.0, 1.0);
+    let border = [
+        (theme.divider.r.clamp(0.0, 1.0) * 255.0 * alpha + card[0] as f32 * (1.0 - alpha)).round()
+            as u8,
+        (theme.divider.g.clamp(0.0, 1.0) * 255.0 * alpha + card[1] as f32 * (1.0 - alpha)).round()
+            as u8,
+        (theme.divider.b.clamp(0.0, 1.0) * 255.0 * alpha + card[2] as f32 * (1.0 - alpha)).round()
+            as u8,
+    ];
+    let luminance =
+        0.2126 * theme.background.r + 0.7152 * theme.background.g + 0.0722 * theme.background.b;
+    commandeer_windows::alt_tab::AltTabTheme {
+        background,
+        card,
+        selected,
+        border,
+        text,
+        accent: selected,
+        dark: luminance <= 0.6,
+    }
 }
 
 pub fn parse_color(value: &str) -> Option<Rgba> {
@@ -316,6 +403,20 @@ mod tests {
     }
 
     #[test]
+    fn monospace_family_prefers_jetbrains_then_fira_then_consolas() {
+        assert_eq!(
+            pick_monospace_family(["Consolas", "Fira Code", "JetBrains Mono"]),
+            "JetBrains Mono"
+        );
+        assert_eq!(
+            pick_monospace_family(["consolas", "fira code"]),
+            "Fira Code"
+        );
+        assert_eq!(pick_monospace_family(["Segoe UI", "Consolas"]), "Consolas");
+        assert_eq!(pick_monospace_family(["Segoe UI"]), "Consolas");
+    }
+
+    #[test]
     fn theme_variables_feed_structural_tokens_with_reference_fallbacks() {
         let theme = Theme {
             name: "Fixture".into(),
@@ -343,5 +444,22 @@ mod tests {
         // Floating panels stay opaque over the blurred window.
         assert_eq!(colors.opaque_elevated().a, 1.);
         assert_eq!(colors.opaque_background().a, 1.);
+    }
+
+    #[test]
+    fn alt_tab_theme_matches_reference_native_theme_rules() {
+        let tokyo = alt_tab_theme(&PaletteTheme::default());
+        assert_eq!(tokyo.background, [26, 27, 38]);
+        assert_eq!(tokyo.card, [36, 40, 59]);
+        assert_eq!(tokyo.selected, [122, 162, 247]);
+        assert_eq!(tokyo.accent, [122, 162, 247]);
+        assert_eq!(tokyo.text, [192, 202, 245]);
+        assert_eq!(tokyo.border, [49, 54, 79]);
+        assert!(tokyo.dark);
+        let choices = choices(Vec::new());
+        let light = alt_tab_theme(&resolve(Some("Light"), &choices));
+        assert_eq!(light.background, [245, 246, 250]);
+        assert_eq!(light.text, [46, 52, 64]);
+        assert!(!light.dark);
     }
 }

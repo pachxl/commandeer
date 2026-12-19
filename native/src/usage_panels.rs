@@ -16,13 +16,14 @@ use commandeer_usage::{
         group_label, normalized_percent, plan_label, stat_level, window_label,
     },
 };
-use commandeer_windows::stats::{self, SystemStats};
+use commandeer_windows::stats::SystemStats;
 use gpui::{
     AnyView, App, Context, Div, FontWeight, Render, Rgba, Role, SharedString, Stateful, Task,
-    TimedTransformation, Transformation, Window, div, prelude::*, px, relative, svg,
+    TimedTransformation, Transformation, Window, div, prelude::*, relative, svg,
 };
 
-use crate::theme::PaletteTheme;
+use crate::theme::{PaletteTheme, font_family_mono};
+use crate::views::layout::scaled_px as px;
 
 const MONO_11_LINE: f32 = 13.0;
 const MONO_10_LINE: f32 = 12.0;
@@ -480,13 +481,12 @@ pub struct UsagePanels {
 }
 
 impl UsagePanels {
-    pub fn new(paths: &AppPaths, cx: &mut Context<Self>) -> Self {
+    /// Open the persisted usage cache. Performs filesystem I/O and spawns the
+    /// cache writer, so call this on a background worker (never the UI thread).
+    pub fn open_session(paths: &AppPaths) -> UsageSession {
         let context = UsageContext::system_defaults(paths.cache_dir.clone());
         let store = Arc::new(FileStore::open(paths.data_dir.join("usage-cache.json")));
-        let session = UsageSession::new(context, Some(store));
-        let stats_source: Arc<dyn Fn() -> SystemStats + Send + Sync> =
-            Arc::new(stats::system_stats);
-        Self::new_with(cx, session, stats_source)
+        UsageSession::new(context, Some(store))
     }
 
     pub fn new_with(
@@ -1389,7 +1389,7 @@ impl Render for UsagePanels {
             .flex()
             .flex_col()
             .w_full()
-            .font_family("Consolas")
+            .font_family(font_family_mono())
             .text_color(theme.foreground)
             .children(views.claude.as_ref().map(|view| render_claude(view, theme)))
             .children(views.codex.as_ref().map(|view| render_codex(view, theme)))

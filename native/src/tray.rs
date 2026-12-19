@@ -64,21 +64,9 @@ pub struct Tray {
 }
 
 impl Tray {
-    /// Create the production tray (`Commandeer` tooltip) with the menu
-    /// `Show Palette`, checked `Start at Login`, separator, `Quit Commandeer`.
-    ///
-    /// Must run on the GPUI foreground thread after its Win32 message pump is
-    /// active. `on_event` is invoked for each selected menu item and must not
-    /// block.
-    pub fn new(
-        autostart_enabled: bool,
-        on_event: impl Fn(TrayMenuItemId) + Send + Sync + 'static,
-    ) -> anyhow::Result<Self> {
-        Self::new_with_identity(&ProfileIdentity::production(), autostart_enabled, on_event)
-    }
-
-    /// Like [`Self::new`], but uses `identity.display_name()` as the tooltip
-    /// so preview/isolated profiles are distinguishable from production.
+    /// Create the tray using `identity.display_name()` as the tooltip so
+    /// preview/isolated profiles are distinguishable from production. Must run
+    /// on the GPUI foreground thread after its Win32 message pump is active.
     pub fn new_with_identity(
         identity: &ProfileIdentity,
         autostart_enabled: bool,

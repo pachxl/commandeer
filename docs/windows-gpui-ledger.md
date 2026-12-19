@@ -159,7 +159,7 @@ or an internal UI event.
 |  16 | `commands::store::read_overrides`                 | `StoreService::read_overrides`                | Isolated store fixtures                       | Service extracted |
 |  17 | `commands::store::write_overrides`                | `StoreService::write_overrides`               | Isolated store fixtures                       | Service extracted |
 |  18 | `commands::store::read_themes`                    | `StoreService::read_themes`                   | Isolated store fixtures                       | Service extracted |
-|  19 | `commands::paste::paste_to_previous`              | `Foreground::paste`                           | Native prototype Ctrl+Shift+V                 | In progress       |
+|  19 | `commands::paste::paste_to_previous`              | `Foreground::paste`                           | Headless missing-window request test          | In progress       |
 |  20 | `commands::permissions::permission_status`        | macOS permissions status                      | —                                             | Retired by scope  |
 |  21 | `commands::permissions::open_permission_settings` | macOS privacy panes                           | —                                             | Retired by scope  |
 |  22 | `commands::clipboard::read_clipboard_history`     | `ClipboardDb::read_all`                       | Synthetic DPAPI SQLite tests                  | Service extracted |
@@ -168,9 +168,9 @@ or an internal UI event.
 |  25 | `commands::rates::get_rates`                      | `RatesService`                                | Injected fetch and stale cache fixtures       | Service extracted |
 |  26 | `commands::explorer::explorer_location`           | `ExplorerSession::capture_hwnd`               | Session and synthetic location tests          | In progress       |
 |  27 | `commands::explorer::list_files_recursive`        | `explorer::list_files_recursive`              | Injected directory tests                      | In progress       |
-|  28 | `commands::launcher::list_apps`                   | `apps::installed_apps`                        | Windows app catalog and search smoke          | In progress       |
-|  29 | `commands::launcher::running_app_paths`           | —                                             | —                                             | Open              |
-|  30 | `commands::launcher::run_app`                     | `apps::launch`                                | Character Map search and launch smoke         | In progress       |
+|  28 | `commands::launcher::list_apps`                   | `HostServices::windows` apps cache            | `host::tests::app_cache_*`                    | In progress       |
+|  29 | `commands::launcher::running_app_paths`           | `match_running_apps_windows` + TTL refresh    | `host::tests::running_apps_never_block_*`     | In progress       |
+|  30 | `commands::launcher::run_app`                     | `WindowsApps::run_app` via engine host        | Compile verified                              | In progress       |
 |  31 | `commands::bookmarks::list_bookmarks`             | `BookmarkService::list_bookmarks`             | Synthetic Chromium and Firefox fixtures       | Service extracted |
 |  32 | `commands::search::search_files`                  | `FileSearchService::search_files`             | FTS5, Everything adapter and walk tests       | In progress       |
 |  33 | `commands::search::file_info`                     | `search::file_info`                           | Synthetic file fixtures                       | Service extracted |
@@ -192,23 +192,23 @@ or an internal UI event.
 |  49 | `commands::monitor_input::set_monitor_input`      | `monitor_input::set_monitor_input`            | Compile verified                              | Service extracted |
 |  50 | `commands::palette_surface::set_palette_surface`  | Onix native surface handoff                   | —                                             | Retired by scope  |
 |  51 | `commands::window::resize_palette_window`         | macOS animated Onix resize                    | —                                             | Retired by scope  |
-|  52 | `commands::window::set_window_transparency`       | `shell::set_transparency`                     | Layered composition probe                     | In progress       |
+|  52 | `commands::window::set_window_transparency`       | `shell::set_transparency` via `UiRequest`     | Headless request test; layered probe          | In progress       |
 |  53 | `commands::window_drag::set_window_drag`          | `window_drag::set_window_drag`                | Geometry, overlay and on/off toggle tests     | Service extracted |
 |  54 | `commands::alt_tab::set_per_monitor_alt_tab`      | `alt_tab::set_per_monitor_alt_tab`            | Switcher and selection tests                  | Service extracted |
-|  55 | `commands::alt_tab::set_alt_tab_theme`            | `alt_tab::set_alt_tab_theme`                  | Compile verified                              | Service extracted |
-|  56 | `commands::screenshot::start_screenshot`          | `Overlay::start`                              | Synthetic desktop smoke                       | In progress       |
+|  55 | `commands::alt_tab::set_alt_tab_theme`            | `theme::alt_tab_theme` + set at apply         | `theme::tests::alt_tab_theme_*`; preview      | In progress       |
+|  56 | `commands::screenshot::start_screenshot`          | `Overlay::start` via `UiRequest` timer        | Headless reply test; synthetic smoke          | In progress       |
 |  57 | `commands::screenshot::show_screenshot_overlay`   | `show_cloaked`                                | DWM and focus smoke                           | In progress       |
 |  58 | `commands::screenshot::reveal_screenshot_overlay` | `cloak`                                       | DWM and focus smoke                           | In progress       |
 |  59 | `commands::screenshot::hide_screenshot_overlay`   | `shell::hide`                                 | Escape and recapture smoke                    | In progress       |
 |  60 | `commands::screenshot::finish_screenshot`         | `DesktopFrame::save_and_copy`                 | File reservation and stroke tests             | In progress       |
 |  61 | `commands::screenshot::pick_frame_color`          | `DesktopFrame::color`                         | Native raw frame sampling                     | In progress       |
 |  62 | `commands::screenshot::cancel_screenshot`         | `Overlay::cancel`                             | Escape and recapture smoke                    | In progress       |
-|  63 | `commands::shortcuts::set_global_hotkey`          | `Hotkeys::set_global`                         | Transactional binding tests                   | In progress       |
-|  64 | `commands::shortcuts::set_screenshot_hotkey`      | `Hotkeys::set_screenshot`                     | Transactional binding tests                   | In progress       |
-|  65 | `commands::shortcuts::set_command_hotkey`         | `Hotkeys::set_command`                        | Transactional binding tests                   | In progress       |
-|  66 | `set_autostart`                                   | `Autostart::set`                              | Throwaway registry key tests                  | Service extracted |
-|  67 | `get_autostart`                                   | `Autostart::is_enabled`                       | Throwaway registry key tests                  | Service extracted |
-|  68 | `set_game_mode`                                   | —                                             | —                                             | Open              |
+|  63 | `commands::shortcuts::set_global_hotkey`          | `Hotkeys::set_global` + persist/rollback      | Mock binding tests; headless failure          | In progress       |
+|  64 | `commands::shortcuts::set_screenshot_hotkey`      | `Hotkeys::set_screenshot` + persist/rollback  | Mock binding tests; headless failure          | In progress       |
+|  65 | `commands::shortcuts::set_command_hotkey`         | `Hotkeys::set_command` + persist/rollback     | Mock binding tests; headless failure          | In progress       |
+|  66 | `set_autostart`                                   | `Autostart::set` via tray/host service        | Throwaway registry key tests                  | In progress       |
+|  67 | `get_autostart`                                   | `Autostart::is_enabled` startup/tray          | Throwaway registry key tests                  | In progress       |
+|  68 | `set_game_mode`                                   | `UiRequest::SetGameMode` + game-mode swap     | `hotkeys::tests::game_mode_swaps_*`           | In progress       |
 |  69 | `resize_palette`                                  | Wayland layer-shell sizing                    | —                                             | Retired by scope  |
-|  70 | `recenter_palette`                                | —                                             | —                                             | Open              |
+|  70 | `recenter_palette`                                | `shell::show_scaled` recenter on width change | `shell::tests::palette_width_*`               | In progress       |
 |  71 | `env_info`                                        | —                                             | —                                             | Open              |
