@@ -7,6 +7,9 @@ each page links to the modules that implement the behavior it describes.
 
 ## Start here
 
+For the Windows-only GPUI branch, see the [migration ledger](windows-gpui-ledger.md).
+The subsystem pages below describe the Tauri reference during the transition.
+
 | Need                                          | Read                                                                    |
 | --------------------------------------------- | ----------------------------------------------------------------------- |
 | Understand the app as a whole                 | [`architecture.md`](architecture.md)                                    |

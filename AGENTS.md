@@ -10,6 +10,12 @@ Read the relevant page before changing behavior; update that page in the same
 change when interfaces, platform support, storage, configuration, or test
 procedures change.
 
+On `codex/gpui-migration`, the [Windows GPUI migration ledger](docs/windows-gpui-ledger.md)
+records the active Windows-only rewrite and verification. The existing product
+instructions below still apply to the Tauri reference. Build the candidate with
+`cargo build --manifest-path native/Cargo.toml --locked --release`. Keep
+intermediate migration checkpoints on the migration branch.
+
 ## Project
 
 Commandeer is a Raycast-style command palette built with Tauri 2 (React/TypeScript

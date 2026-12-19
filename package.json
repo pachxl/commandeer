@@ -12,10 +12,10 @@
     "tauri": "node tauri.cjs",
     "release": "node release.cjs",
     "lint": "eslint .",
-    "format": "prettier --write . && cargo fmt --manifest-path src-tauri/Cargo.toml",
-    "format:check": "prettier --check . && cargo fmt --check --manifest-path src-tauri/Cargo.toml",
+    "format": "prettier --write . && npm run format:rust",
+    "format:check": "prettier --check . && cargo fmt --check --manifest-path src-tauri/Cargo.toml && cargo fmt --check --manifest-path native/Cargo.toml --all",
     "format:frontend": "prettier --write .",
-    "format:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml",
+    "format:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml && cargo fmt --manifest-path native/Cargo.toml --all",
     "prepare": "husky"
   },
   "dependencies": {
@@ -45,6 +45,7 @@
   },
   "lint-staged": {
     "*.{ts,tsx,js,cjs,mjs,jsx,json,jsonc,css,md,mdx,yml,yaml}": "prettier --write",
-    "*.rs": "rustfmt --edition 2021"
+    "{src-tauri,native/crates/windows}/**/*.rs": "rustfmt --edition 2021",
+    "{native/src,native/crates/!(windows)}/**/*.rs": "rustfmt --edition 2024"
   }
 }

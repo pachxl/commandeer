@@ -1,0 +1,41 @@
+[package]
+name = "commandeer-windows"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+publish = false
+
+[target.'cfg(target_os = "windows")'.dependencies]
+serde = { version = "1", features = ["derive"] }
+# Private adapter for the extracted Windows reference code. The GPUI app uses
+# windows 0.62; keeping the ported modules on 0.58 avoids leaking either
+# version's handles across this crate's public API.
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Devices_Display",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_System_SystemInformation",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_Security_Cryptography",
+    "Win32_Security",
+    "Win32_System_Power",
+    "Win32_System_Shutdown",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }

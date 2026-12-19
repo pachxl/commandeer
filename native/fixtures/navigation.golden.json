@@ -1,0 +1,2853 @@
+{
+  "meta": {
+    "suite": "navigation",
+    "referenceCommit": "91a4244d12e8d848e37d8a95c43da8074b35bc8a",
+    "referenceBranch": "codex/gpui-migration",
+    "generatedBy": "native/fixtures/generate.fixtures.ts",
+    "generationCommand": "npx vitest run --config native/fixtures/vitest.config.ts",
+    "sourceFiles": ["src/lib/paletteReducer.ts", "src/lib/paletteNavigation.ts", "src/components/Palette.tsx"],
+    "syntheticDataOnly": true,
+    "platform": "win32",
+    "fixtureClockUtc": "2026-12-19T12:00:00.000Z",
+    "lateResultModelNote": "Reducer traces and clamp outputs are produced by the real TypeScript reducer/helpers. lateResultScenarios replay Palette.tsx effect guards + paletteReducer; they are a deterministic model of the effect control flow, not a mounted React component test."
+  },
+  "reducerTraces": [
+    {
+      "id": "root-query-selection-and-errors",
+      "description": "Root query reset selects first row and clears error; selection is absolute and floored at 0; loading clears error; SET_ERROR stops loading.",
+      "initial": {
+        "query": "",
+        "stepStack": [],
+        "selectionStack": [],
+        "itemCache": { "__root__": [] },
+        "selectedIndex": 0,
+        "loading": false,
+        "error": null
+      },
+      "events": [
+        {
+          "action": {
+            "type": "SET_ITEMS",
+            "stepId": "__root__",
+            "items": [
+              { "id": "r0", "label": "r0", "icon": "script" },
+              { "id": "r1", "label": "r1", "icon": "script" },
+              { "id": "r2", "label": "r2", "icon": "script" },
+              { "id": "r3", "label": "r3", "icon": "script" },
+              { "id": "r4", "label": "r4", "icon": "script" }
+            ],
+            "preserveSelection": false
+          },
+          "expected": {
+            "query": "",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_SELECTION", "index": 3 },
+          "expected": {
+            "query": "",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4"] },
+            "selectedIndex": 3,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_QUERY", "query": "sync" },
+          "expected": {
+            "query": "sync",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_SELECTION", "index": -4 },
+          "expected": {
+            "query": "sync",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_ERROR", "error": "boom" },
+          "expected": {
+            "query": "sync",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": "boom"
+          }
+        },
+        {
+          "action": { "type": "SET_LOADING", "loading": true },
+          "expected": {
+            "query": "sync",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4"] },
+            "selectedIndex": 0,
+            "loading": true,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_LOADING", "loading": false },
+          "expected": {
+            "query": "sync",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_ERROR", "error": "again" },
+          "expected": {
+            "query": "sync",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": "again"
+          }
+        },
+        {
+          "action": {
+            "type": "SET_ITEMS",
+            "stepId": "__root__",
+            "items": [
+              { "id": "r0", "label": "r0", "icon": "script" },
+              { "id": "r1", "label": "r1", "icon": "script" }
+            ],
+            "preserveSelection": false
+          },
+          "expected": {
+            "query": "sync",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": "again"
+          }
+        }
+      ]
+    },
+    {
+      "id": "push-pop-restores-query-and-selection",
+      "description": "PUSH_STEP saves query+selection on selectionStack and resets query/selection; nested POP restores each level; extra POP at root yields empty query/zero selection.",
+      "initial": {
+        "query": "",
+        "stepStack": [],
+        "selectionStack": [],
+        "itemCache": { "__root__": [] },
+        "selectedIndex": 0,
+        "loading": false,
+        "error": null
+      },
+      "events": [
+        {
+          "action": {
+            "type": "SET_ITEMS",
+            "stepId": "__root__",
+            "items": [
+              { "id": "r0", "label": "r0", "icon": "script" },
+              { "id": "r1", "label": "r1", "icon": "script" },
+              { "id": "r2", "label": "r2", "icon": "script" },
+              { "id": "r3", "label": "r3", "icon": "script" },
+              { "id": "r4", "label": "r4", "icon": "script" },
+              { "id": "r5", "label": "r5", "icon": "script" }
+            ],
+            "preserveSelection": false
+          },
+          "expected": {
+            "query": "",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4", "r5"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_QUERY", "query": "abc" },
+          "expected": {
+            "query": "abc",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4", "r5"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_SELECTION", "index": 2 },
+          "expected": {
+            "query": "abc",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4", "r5"] },
+            "selectedIndex": 2,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "PUSH_STEP", "step": { "id": "tools", "label": "Tools", "placeholder": "Search..." } },
+          "expected": {
+            "query": "",
+            "stepStack": [{ "id": "tools", "label": "Tools", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "abc", "selectedIndex": 2 }],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4", "r5"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_QUERY", "query": "vol" },
+          "expected": {
+            "query": "vol",
+            "stepStack": [{ "id": "tools", "label": "Tools", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "abc", "selectedIndex": 2 }],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4", "r5"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_SELECTION", "index": 1 },
+          "expected": {
+            "query": "vol",
+            "stepStack": [{ "id": "tools", "label": "Tools", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "abc", "selectedIndex": 2 }],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4", "r5"] },
+            "selectedIndex": 1,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": {
+            "type": "SET_ITEMS",
+            "stepId": "tools",
+            "items": [
+              { "id": "t1", "label": "t1", "icon": "script" },
+              { "id": "t2", "label": "t2", "icon": "script" }
+            ],
+            "preserveSelection": false
+          },
+          "expected": {
+            "query": "vol",
+            "stepStack": [{ "id": "tools", "label": "Tools", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "abc", "selectedIndex": 2 }],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4", "r5"], "tools": ["t1", "t2"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "PUSH_STEP", "step": { "id": "volume", "label": "Volume", "placeholder": "Search..." } },
+          "expected": {
+            "query": "",
+            "stepStack": [
+              { "id": "tools", "label": "Tools", "placeholder": "Search..." },
+              { "id": "volume", "label": "Volume", "placeholder": "Search..." }
+            ],
+            "selectionStack": [
+              { "query": "abc", "selectedIndex": 2 },
+              { "query": "vol", "selectedIndex": 0 }
+            ],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4", "r5"], "tools": ["t1", "t2"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_ERROR", "error": "nested error" },
+          "expected": {
+            "query": "",
+            "stepStack": [
+              { "id": "tools", "label": "Tools", "placeholder": "Search..." },
+              { "id": "volume", "label": "Volume", "placeholder": "Search..." }
+            ],
+            "selectionStack": [
+              { "query": "abc", "selectedIndex": 2 },
+              { "query": "vol", "selectedIndex": 0 }
+            ],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4", "r5"], "tools": ["t1", "t2"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": "nested error"
+          }
+        },
+        {
+          "action": { "type": "POP_STEP" },
+          "expected": {
+            "query": "vol",
+            "stepStack": [{ "id": "tools", "label": "Tools", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "abc", "selectedIndex": 2 }],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4", "r5"], "tools": ["t1", "t2"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "POP_STEP" },
+          "expected": {
+            "query": "abc",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4", "r5"], "tools": ["t1", "t2"] },
+            "selectedIndex": 2,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "POP_STEP" },
+          "expected": {
+            "query": "",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4", "r5"], "tools": ["t1", "t2"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "replace-step-resets-unless-preserve",
+      "description": "REPLACE_STEP without preserveSelection resets query and selection; selectionStack is left untouched; then preserveSelection keeps query/highlight and clears loading/error.",
+      "initial": {
+        "query": "",
+        "stepStack": [],
+        "selectionStack": [],
+        "itemCache": { "__root__": [] },
+        "selectedIndex": 0,
+        "loading": false,
+        "error": null
+      },
+      "events": [
+        {
+          "action": { "type": "PUSH_STEP", "step": { "id": "tools", "label": "Tools", "placeholder": "Search..." } },
+          "expected": {
+            "query": "",
+            "stepStack": [{ "id": "tools", "label": "Tools", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+            "itemCache": { "__root__": [] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": {
+            "type": "SET_ITEMS",
+            "stepId": "tools",
+            "items": [
+              { "id": "t1", "label": "t1", "icon": "script" },
+              { "id": "t2", "label": "t2", "icon": "script" },
+              { "id": "t3", "label": "t3", "icon": "script" }
+            ],
+            "preserveSelection": false
+          },
+          "expected": {
+            "query": "",
+            "stepStack": [{ "id": "tools", "label": "Tools", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+            "itemCache": { "__root__": [], "tools": ["t1", "t2", "t3"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_QUERY", "query": "tool" },
+          "expected": {
+            "query": "tool",
+            "stepStack": [{ "id": "tools", "label": "Tools", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+            "itemCache": { "__root__": [], "tools": ["t1", "t2", "t3"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_SELECTION", "index": 2 },
+          "expected": {
+            "query": "tool",
+            "stepStack": [{ "id": "tools", "label": "Tools", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+            "itemCache": { "__root__": [], "tools": ["t1", "t2", "t3"] },
+            "selectedIndex": 2,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_ERROR", "error": "old error" },
+          "expected": {
+            "query": "tool",
+            "stepStack": [{ "id": "tools", "label": "Tools", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+            "itemCache": { "__root__": [], "tools": ["t1", "t2", "t3"] },
+            "selectedIndex": 2,
+            "loading": false,
+            "error": "old error"
+          }
+        },
+        {
+          "action": {
+            "type": "REPLACE_STEP",
+            "step": { "id": "tools", "label": "Tools Reloaded", "placeholder": "Search..." },
+            "preserveSelection": false
+          },
+          "expected": {
+            "query": "",
+            "stepStack": [{ "id": "tools", "label": "Tools Reloaded", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+            "itemCache": { "__root__": [], "tools": ["t1", "t2", "t3"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_QUERY", "query": "tool2" },
+          "expected": {
+            "query": "tool2",
+            "stepStack": [{ "id": "tools", "label": "Tools Reloaded", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+            "itemCache": { "__root__": [], "tools": ["t1", "t2", "t3"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_SELECTION", "index": 1 },
+          "expected": {
+            "query": "tool2",
+            "stepStack": [{ "id": "tools", "label": "Tools Reloaded", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+            "itemCache": { "__root__": [], "tools": ["t1", "t2", "t3"] },
+            "selectedIndex": 1,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_LOADING", "loading": true },
+          "expected": {
+            "query": "tool2",
+            "stepStack": [{ "id": "tools", "label": "Tools Reloaded", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+            "itemCache": { "__root__": [], "tools": ["t1", "t2", "t3"] },
+            "selectedIndex": 1,
+            "loading": true,
+            "error": null
+          }
+        },
+        {
+          "action": {
+            "type": "REPLACE_STEP",
+            "step": { "id": "tools", "label": "Tools Reloaded Again", "placeholder": "Search..." },
+            "preserveSelection": true
+          },
+          "expected": {
+            "query": "tool2",
+            "stepStack": [{ "id": "tools", "label": "Tools Reloaded Again", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+            "itemCache": { "__root__": [], "tools": ["t1", "t2", "t3"] },
+            "selectedIndex": 1,
+            "loading": false,
+            "error": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "set-items-preserve-selection-behavior",
+      "description": "SET_ITEMS always clears loading; preserveSelection=true keeps raw selectedIndex even when new list is shorter (render clamp handles that separately), false resets to 0.",
+      "initial": {
+        "query": "",
+        "stepStack": [],
+        "selectionStack": [],
+        "itemCache": { "__root__": [] },
+        "selectedIndex": 0,
+        "loading": false,
+        "error": null
+      },
+      "events": [
+        {
+          "action": {
+            "type": "SET_ITEMS",
+            "stepId": "__root__",
+            "items": [
+              { "id": "r0", "label": "r0", "icon": "script" },
+              { "id": "r1", "label": "r1", "icon": "script" },
+              { "id": "r2", "label": "r2", "icon": "script" },
+              { "id": "r3", "label": "r3", "icon": "script" },
+              { "id": "r4", "label": "r4", "icon": "script" }
+            ],
+            "preserveSelection": false
+          },
+          "expected": {
+            "query": "",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_SELECTION", "index": 4 },
+          "expected": {
+            "query": "",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4"] },
+            "selectedIndex": 4,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_LOADING", "loading": true },
+          "expected": {
+            "query": "",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3", "r4"] },
+            "selectedIndex": 4,
+            "loading": true,
+            "error": null
+          }
+        },
+        {
+          "action": {
+            "type": "SET_ITEMS",
+            "stepId": "__root__",
+            "items": [
+              { "id": "r0", "label": "r0", "icon": "script" },
+              { "id": "r1", "label": "r1", "icon": "script" }
+            ],
+            "preserveSelection": true
+          },
+          "expected": {
+            "query": "",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1"] },
+            "selectedIndex": 4,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_SELECTION", "index": 3 },
+          "expected": {
+            "query": "",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1"] },
+            "selectedIndex": 3,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": {
+            "type": "SET_ITEMS",
+            "stepId": "__root__",
+            "items": [
+              { "id": "r0", "label": "r0", "icon": "script" },
+              { "id": "r1", "label": "r1", "icon": "script" },
+              { "id": "r2", "label": "r2", "icon": "script" },
+              { "id": "r3", "label": "r3", "icon": "script" }
+            ],
+            "preserveSelection": false
+          },
+          "expected": {
+            "query": "",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["r0", "r1", "r2", "r3"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        }
+      ]
+    },
+    {
+      "id": "reset-preserves-item-cache",
+      "description": "RESET clears query/stacks/selection/loading/error but keeps itemCache entries (including __root__ and step caches).",
+      "initial": {
+        "query": "",
+        "stepStack": [],
+        "selectionStack": [],
+        "itemCache": { "__root__": [] },
+        "selectedIndex": 0,
+        "loading": false,
+        "error": null
+      },
+      "events": [
+        {
+          "action": {
+            "type": "SET_ITEMS",
+            "stepId": "__root__",
+            "items": [
+              { "id": "root-a", "label": "root-a", "icon": "script" },
+              { "id": "root-b", "label": "root-b", "icon": "script" }
+            ],
+            "preserveSelection": false
+          },
+          "expected": {
+            "query": "",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["root-a", "root-b"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "PUSH_STEP", "step": { "id": "tools", "label": "Tools", "placeholder": "Search..." } },
+          "expected": {
+            "query": "",
+            "stepStack": [{ "id": "tools", "label": "Tools", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+            "itemCache": { "__root__": ["root-a", "root-b"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": {
+            "type": "SET_ITEMS",
+            "stepId": "tools",
+            "items": [{ "id": "tool-a", "label": "tool-a", "icon": "script" }],
+            "preserveSelection": false
+          },
+          "expected": {
+            "query": "",
+            "stepStack": [{ "id": "tools", "label": "Tools", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+            "itemCache": { "__root__": ["root-a", "root-b"], "tools": ["tool-a"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_QUERY", "query": "tool" },
+          "expected": {
+            "query": "tool",
+            "stepStack": [{ "id": "tools", "label": "Tools", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+            "itemCache": { "__root__": ["root-a", "root-b"], "tools": ["tool-a"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_SELECTION", "index": 0 },
+          "expected": {
+            "query": "tool",
+            "stepStack": [{ "id": "tools", "label": "Tools", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+            "itemCache": { "__root__": ["root-a", "root-b"], "tools": ["tool-a"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        },
+        {
+          "action": { "type": "SET_ERROR", "error": "oops" },
+          "expected": {
+            "query": "tool",
+            "stepStack": [{ "id": "tools", "label": "Tools", "placeholder": "Search..." }],
+            "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+            "itemCache": { "__root__": ["root-a", "root-b"], "tools": ["tool-a"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": "oops"
+          }
+        },
+        {
+          "action": { "type": "RESET" },
+          "expected": {
+            "query": "",
+            "stepStack": [],
+            "selectionStack": [],
+            "itemCache": { "__root__": ["root-a", "root-b"], "tools": ["tool-a"] },
+            "selectedIndex": 0,
+            "loading": false,
+            "error": null
+          }
+        }
+      ]
+    }
+  ],
+  "clampCases": [
+    { "index": 12, "itemCount": 3, "expectedClamped": 2 },
+    { "index": 12, "itemCount": 0, "expectedClamped": 0 },
+    { "index": -1, "itemCount": 3, "expectedClamped": 0 },
+    { "index": 0, "itemCount": 0, "expectedClamped": 0 },
+    { "index": 49, "itemCount": 60, "expectedClamped": 49 },
+    { "index": 50, "itemCount": 60, "expectedClamped": 50 },
+    { "index": 55, "itemCount": 50, "expectedClamped": 49 },
+    { "index": 51, "itemCount": 51, "expectedClamped": 50 },
+    { "index": 51, "itemCount": 50, "expectedClamped": 49 },
+    { "index": 2, "itemCount": 3, "expectedClamped": 2 }
+  ],
+  "selectionClampTrace": {
+    "id": "selection-clamp-after-shrink",
+    "description": "Reducer keeps raw index across preserveSelection reload; the Palette render clamp (clampSelectionIndex over visibleItems capped at 50) drives SET_SELECTION so highlight and Enter target stay aligned.",
+    "source": "src/components/Palette.tsx:560,578-588",
+    "events": [
+      {
+        "kind": "action",
+        "note": "root has 60 matched items; visible cap is 50",
+        "action": {
+          "type": "SET_ITEMS",
+          "stepId": "__root__",
+          "items": [
+            { "id": "r0", "label": "r0", "icon": "script" },
+            { "id": "r1", "label": "r1", "icon": "script" },
+            { "id": "r2", "label": "r2", "icon": "script" },
+            { "id": "r3", "label": "r3", "icon": "script" },
+            { "id": "r4", "label": "r4", "icon": "script" },
+            { "id": "r5", "label": "r5", "icon": "script" },
+            { "id": "r6", "label": "r6", "icon": "script" },
+            { "id": "r7", "label": "r7", "icon": "script" },
+            { "id": "r8", "label": "r8", "icon": "script" },
+            { "id": "r9", "label": "r9", "icon": "script" },
+            { "id": "r10", "label": "r10", "icon": "script" },
+            { "id": "r11", "label": "r11", "icon": "script" },
+            { "id": "r12", "label": "r12", "icon": "script" },
+            { "id": "r13", "label": "r13", "icon": "script" },
+            { "id": "r14", "label": "r14", "icon": "script" },
+            { "id": "r15", "label": "r15", "icon": "script" },
+            { "id": "r16", "label": "r16", "icon": "script" },
+            { "id": "r17", "label": "r17", "icon": "script" },
+            { "id": "r18", "label": "r18", "icon": "script" },
+            { "id": "r19", "label": "r19", "icon": "script" },
+            { "id": "r20", "label": "r20", "icon": "script" },
+            { "id": "r21", "label": "r21", "icon": "script" },
+            { "id": "r22", "label": "r22", "icon": "script" },
+            { "id": "r23", "label": "r23", "icon": "script" },
+            { "id": "r24", "label": "r24", "icon": "script" },
+            { "id": "r25", "label": "r25", "icon": "script" },
+            { "id": "r26", "label": "r26", "icon": "script" },
+            { "id": "r27", "label": "r27", "icon": "script" },
+            { "id": "r28", "label": "r28", "icon": "script" },
+            { "id": "r29", "label": "r29", "icon": "script" },
+            { "id": "r30", "label": "r30", "icon": "script" },
+            { "id": "r31", "label": "r31", "icon": "script" },
+            { "id": "r32", "label": "r32", "icon": "script" },
+            { "id": "r33", "label": "r33", "icon": "script" },
+            { "id": "r34", "label": "r34", "icon": "script" },
+            { "id": "r35", "label": "r35", "icon": "script" },
+            { "id": "r36", "label": "r36", "icon": "script" },
+            { "id": "r37", "label": "r37", "icon": "script" },
+            { "id": "r38", "label": "r38", "icon": "script" },
+            { "id": "r39", "label": "r39", "icon": "script" },
+            { "id": "r40", "label": "r40", "icon": "script" },
+            { "id": "r41", "label": "r41", "icon": "script" },
+            { "id": "r42", "label": "r42", "icon": "script" },
+            { "id": "r43", "label": "r43", "icon": "script" },
+            { "id": "r44", "label": "r44", "icon": "script" },
+            { "id": "r45", "label": "r45", "icon": "script" },
+            { "id": "r46", "label": "r46", "icon": "script" },
+            { "id": "r47", "label": "r47", "icon": "script" },
+            { "id": "r48", "label": "r48", "icon": "script" },
+            { "id": "r49", "label": "r49", "icon": "script" },
+            { "id": "r50", "label": "r50", "icon": "script" },
+            { "id": "r51", "label": "r51", "icon": "script" },
+            { "id": "r52", "label": "r52", "icon": "script" },
+            { "id": "r53", "label": "r53", "icon": "script" },
+            { "id": "r54", "label": "r54", "icon": "script" },
+            { "id": "r55", "label": "r55", "icon": "script" },
+            { "id": "r56", "label": "r56", "icon": "script" },
+            { "id": "r57", "label": "r57", "icon": "script" },
+            { "id": "r58", "label": "r58", "icon": "script" },
+            { "id": "r59", "label": "r59", "icon": "script" }
+          ],
+          "preserveSelection": false
+        },
+        "expected": {
+          "query": "",
+          "stepStack": [],
+          "selectionStack": [],
+          "itemCache": {
+            "__root__": [
+              "r0",
+              "r1",
+              "r2",
+              "r3",
+              "r4",
+              "r5",
+              "r6",
+              "r7",
+              "r8",
+              "r9",
+              "r10",
+              "r11",
+              "r12",
+              "r13",
+              "r14",
+              "r15",
+              "r16",
+              "r17",
+              "r18",
+              "r19",
+              "r20",
+              "r21",
+              "r22",
+              "r23",
+              "r24",
+              "r25",
+              "r26",
+              "r27",
+              "r28",
+              "r29",
+              "r30",
+              "r31",
+              "r32",
+              "r33",
+              "r34",
+              "r35",
+              "r36",
+              "r37",
+              "r38",
+              "r39",
+              "r40",
+              "r41",
+              "r42",
+              "r43",
+              "r44",
+              "r45",
+              "r46",
+              "r47",
+              "r48",
+              "r49",
+              "r50",
+              "r51",
+              "r52",
+              "r53",
+              "r54",
+              "r55",
+              "r56",
+              "r57",
+              "r58",
+              "r59"
+            ]
+          },
+          "selectedIndex": 0,
+          "loading": false,
+          "error": null
+        }
+      },
+      {
+        "kind": "action",
+        "note": "raw selection can exceed visible cap",
+        "action": { "type": "SET_SELECTION", "index": 55 },
+        "expected": {
+          "query": "",
+          "stepStack": [],
+          "selectionStack": [],
+          "itemCache": {
+            "__root__": [
+              "r0",
+              "r1",
+              "r2",
+              "r3",
+              "r4",
+              "r5",
+              "r6",
+              "r7",
+              "r8",
+              "r9",
+              "r10",
+              "r11",
+              "r12",
+              "r13",
+              "r14",
+              "r15",
+              "r16",
+              "r17",
+              "r18",
+              "r19",
+              "r20",
+              "r21",
+              "r22",
+              "r23",
+              "r24",
+              "r25",
+              "r26",
+              "r27",
+              "r28",
+              "r29",
+              "r30",
+              "r31",
+              "r32",
+              "r33",
+              "r34",
+              "r35",
+              "r36",
+              "r37",
+              "r38",
+              "r39",
+              "r40",
+              "r41",
+              "r42",
+              "r43",
+              "r44",
+              "r45",
+              "r46",
+              "r47",
+              "r48",
+              "r49",
+              "r50",
+              "r51",
+              "r52",
+              "r53",
+              "r54",
+              "r55",
+              "r56",
+              "r57",
+              "r58",
+              "r59"
+            ]
+          },
+          "selectedIndex": 55,
+          "loading": false,
+          "error": null
+        }
+      },
+      {
+        "kind": "render-clamp",
+        "note": "Palette clamps rendered highlight to visibleItems.length=50 and dispatches SET_SELECTION 49",
+        "rawSelectedIndex": 55,
+        "visibleCount": 50,
+        "expectedClampedIndex": 49,
+        "wouldDispatch": [{ "type": "SET_SELECTION", "index": 49 }]
+      },
+      {
+        "kind": "action",
+        "note": "preserve-selection reload shrinks list to 3",
+        "action": {
+          "type": "SET_ITEMS",
+          "stepId": "__root__",
+          "items": [
+            { "id": "r0", "label": "r0", "icon": "script" },
+            { "id": "r1", "label": "r1", "icon": "script" },
+            { "id": "r2", "label": "r2", "icon": "script" }
+          ],
+          "preserveSelection": true
+        },
+        "expected": {
+          "query": "",
+          "stepStack": [],
+          "selectionStack": [],
+          "itemCache": { "__root__": ["r0", "r1", "r2"] },
+          "selectedIndex": 49,
+          "loading": false,
+          "error": null
+        }
+      },
+      {
+        "kind": "render-clamp",
+        "note": "raw index 49 clamps to 2; Enter must target row index 2 in the rendered list",
+        "rawSelectedIndex": 49,
+        "visibleCount": 3,
+        "expectedClampedIndex": 2,
+        "wouldDispatch": [{ "type": "SET_SELECTION", "index": 2 }]
+      }
+    ]
+  },
+  "stepResultTraces": [
+    {
+      "id": "done-dispatch-reset-then-hide",
+      "description": "done dispatches RESET then awaits window.hide().",
+      "result": { "type": "done" },
+      "opts": {},
+      "expected": { "ops": ["dispatch:RESET", "window.hide"], "dispatched": [{ "type": "RESET" }], "error": null }
+    },
+    {
+      "id": "push-step",
+      "description": "push dispatches PUSH_STEP and never hides the window.",
+      "result": { "type": "push", "step": { "id": "tools", "label": "Tools", "placeholder": "Search..." } },
+      "opts": {},
+      "expected": {
+        "ops": ["dispatch:PUSH_STEP"],
+        "dispatched": [
+          { "type": "PUSH_STEP", "step": { "id": "tools", "label": "Tools", "placeholder": "Search..." } }
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "replace-default-resets",
+      "description": "replace without preserveSelectionOnReplace dispatches REPLACE_STEP with preserveSelection false/undefined semantics.",
+      "result": { "type": "replace", "step": { "id": "tools", "label": "Tools Reloaded", "placeholder": "Search..." } },
+      "opts": {},
+      "expected": {
+        "ops": ["dispatch:REPLACE_STEP"],
+        "dispatched": [
+          {
+            "type": "REPLACE_STEP",
+            "step": { "id": "tools", "label": "Tools Reloaded", "placeholder": "Search..." },
+            "preserveSelection": false
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "replace-preserve-selection",
+      "description": "replace with preserveSelectionOnReplace true keeps query and highlighted row.",
+      "result": { "type": "replace", "step": { "id": "tools", "label": "Tools Reloaded", "placeholder": "Search..." } },
+      "opts": { "preserveSelectionOnReplace": true },
+      "expected": {
+        "ops": ["dispatch:REPLACE_STEP"],
+        "dispatched": [
+          {
+            "type": "REPLACE_STEP",
+            "step": { "id": "tools", "label": "Tools Reloaded", "placeholder": "Search..." },
+            "preserveSelection": true
+          }
+        ],
+        "error": null
+      }
+    },
+    {
+      "id": "pop-step",
+      "description": "pop dispatches POP_STEP.",
+      "result": { "type": "pop" },
+      "opts": {},
+      "expected": { "ops": ["dispatch:POP_STEP"], "dispatched": [{ "type": "POP_STEP" }], "error": null }
+    },
+    {
+      "id": "stay-no-op",
+      "description": "stay dispatches nothing and does not hide.",
+      "result": { "type": "stay" },
+      "opts": {},
+      "expected": { "ops": [], "dispatched": [], "error": null }
+    },
+    {
+      "id": "done-hide-error-still-dispatches-reset",
+      "description": "done dispatches RESET before hide; hide error propagates to caller after dispatch.",
+      "result": { "type": "done" },
+      "opts": {},
+      "expected": {
+        "ops": ["dispatch:RESET", "window.hide"],
+        "dispatched": [{ "type": "RESET" }],
+        "error": "hide-failed"
+      }
+    }
+  ],
+  "lateResultScenarios": [
+    {
+      "id": "step-load-late-response-after-pop-ignored",
+      "description": "Push loadable step starts request; popping immediately invalidates it; late response is ignored and does not overwrite root state.",
+      "source": "src/components/Palette.tsx:455-481,683-699",
+      "events": [
+        {
+          "event": {
+            "type": "setItems",
+            "stepId": "__root__",
+            "items": [
+              { "id": "r0", "label": "r0", "icon": "script" },
+              { "id": "r1", "label": "r1", "icon": "script" }
+            ],
+            "preserveSelection": false
+          },
+          "expected": {
+            "outcome": "items-set",
+            "actions": [
+              {
+                "type": "SET_ITEMS",
+                "stepId": "__root__",
+                "items": [
+                  { "id": "r0", "label": "r0", "icon": "script" },
+                  { "id": "r1", "label": "r1", "icon": "script" }
+                ],
+                "preserveSelection": false
+              }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": ["r0", "r1"] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "pushStep", "step": { "id": "notes", "loadable": true }, "request": "notes-1" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [
+              { "type": "PUSH_STEP", "step": { "id": "notes", "label": "notes", "placeholder": "Search..." } },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "notes", "label": "notes", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": ["r0", "r1"] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "popStep" },
+          "expected": {
+            "outcome": "popped",
+            "actions": [{ "type": "POP_STEP" }],
+            "state": {
+              "query": "",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": ["r0", "r1"] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveStep",
+            "request": "notes-1",
+            "items": [{ "id": "late-note", "label": "late-note", "icon": "script" }]
+          },
+          "expected": {
+            "outcome": "ignored-stale",
+            "actions": [],
+            "state": {
+              "query": "",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": ["r0", "r1"] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "step-replace-same-id-invalidates-old-and-preserves-selection",
+      "description": "Same-id replace keeps query/selection (caller opts preserveSelectionOnReplace), starts new load, stale old response ignored, new response applied with preserveSelection.",
+      "source": "src/components/Palette.tsx:455-481,683-699",
+      "events": [
+        {
+          "event": { "type": "pushStep", "step": { "id": "notes", "loadable": true }, "request": "notes-1" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [
+              { "type": "PUSH_STEP", "step": { "id": "notes", "label": "notes", "placeholder": "Search..." } },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "notes", "label": "notes", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveStep",
+            "request": "notes-1",
+            "items": [
+              { "id": "n0", "label": "n0", "icon": "script" },
+              { "id": "n1", "label": "n1", "icon": "script" },
+              { "id": "n2", "label": "n2", "icon": "script" },
+              { "id": "n3", "label": "n3", "icon": "script" }
+            ]
+          },
+          "expected": {
+            "outcome": "accepted",
+            "actions": [
+              {
+                "type": "SET_ITEMS",
+                "stepId": "notes",
+                "items": [
+                  { "id": "n0", "label": "n0", "icon": "script" },
+                  { "id": "n1", "label": "n1", "icon": "script" },
+                  { "id": "n2", "label": "n2", "icon": "script" },
+                  { "id": "n3", "label": "n3", "icon": "script" }
+                ],
+                "preserveSelection": true
+              }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "notes", "label": "notes", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "notes": ["n0", "n1", "n2", "n3"] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "setSelection", "index": 2 },
+          "expected": {
+            "outcome": "selection-set",
+            "actions": [{ "type": "SET_SELECTION", "index": 2 }],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "notes", "label": "notes", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "notes": ["n0", "n1", "n2", "n3"] },
+              "selectedIndex": 2,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "replaceStep",
+            "step": { "id": "notes", "loadable": true },
+            "preserveSelection": true,
+            "request": "notes-2"
+          },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [
+              {
+                "type": "REPLACE_STEP",
+                "step": { "id": "notes", "label": "notes", "placeholder": "Search..." },
+                "preserveSelection": true
+              },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "notes", "label": "notes", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "notes": ["n0", "n1", "n2", "n3"] },
+              "selectedIndex": 2,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveStep",
+            "request": "notes-1",
+            "items": [{ "id": "stale-old", "label": "stale-old", "icon": "script" }]
+          },
+          "expected": {
+            "outcome": "ignored-stale",
+            "actions": [],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "notes", "label": "notes", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "notes": ["n0", "n1", "n2", "n3"] },
+              "selectedIndex": 2,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveStep",
+            "request": "notes-2",
+            "items": [
+              { "id": "n0", "label": "n0", "icon": "script" },
+              { "id": "n1", "label": "n1", "icon": "script" },
+              { "id": "n2-new", "label": "n2-new", "icon": "script" }
+            ]
+          },
+          "expected": {
+            "outcome": "accepted",
+            "actions": [
+              {
+                "type": "SET_ITEMS",
+                "stepId": "notes",
+                "items": [
+                  { "id": "n0", "label": "n0", "icon": "script" },
+                  { "id": "n1", "label": "n1", "icon": "script" },
+                  { "id": "n2-new", "label": "n2-new", "icon": "script" }
+                ],
+                "preserveSelection": true
+              }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "notes", "label": "notes", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "notes": ["n0", "n1", "n2-new"] },
+              "selectedIndex": 2,
+              "loading": false,
+              "error": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "step-replace-stale-error-ignored",
+      "description": "A stale step request rejection after replacement is ignored (no error); replacement request failure applies SET_ERROR and clears loading.",
+      "source": "src/components/Palette.tsx:455-481,683-699",
+      "events": [
+        {
+          "event": { "type": "pushStep", "step": { "id": "tools", "loadable": true }, "request": "tools-1" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [
+              { "type": "PUSH_STEP", "step": { "id": "tools", "label": "tools", "placeholder": "Search..." } },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "tools", "label": "tools", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "replaceStep",
+            "step": { "id": "tools", "loadable": true },
+            "preserveSelection": true,
+            "request": "tools-2"
+          },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [
+              {
+                "type": "REPLACE_STEP",
+                "step": { "id": "tools", "label": "tools", "placeholder": "Search..." },
+                "preserveSelection": true
+              },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "tools", "label": "tools", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "rejectStep", "request": "tools-1", "error": "stale failure" },
+          "expected": {
+            "outcome": "ignored-stale",
+            "actions": [],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "tools", "label": "tools", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "rejectStep", "request": "tools-2", "error": "current failure" },
+          "expected": {
+            "outcome": "accepted",
+            "actions": [{ "type": "SET_ERROR", "error": "current failure" }],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "tools", "label": "tools", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": "current failure"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "step-reload-older-response-ignored-after-newer",
+      "description": "Two reloadStep invocations share stepLoadSeq; newest request wins even if older resolves first or late.",
+      "source": "src/components/Palette.tsx:455-481,683-699",
+      "events": [
+        {
+          "event": { "type": "pushStep", "step": { "id": "notes", "loadable": true }, "request": "notes-1" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [
+              { "type": "PUSH_STEP", "step": { "id": "notes", "label": "notes", "placeholder": "Search..." } },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "notes", "label": "notes", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveStep",
+            "request": "notes-1",
+            "items": [
+              { "id": "n0", "label": "n0", "icon": "script" },
+              { "id": "n1", "label": "n1", "icon": "script" }
+            ]
+          },
+          "expected": {
+            "outcome": "accepted",
+            "actions": [
+              {
+                "type": "SET_ITEMS",
+                "stepId": "notes",
+                "items": [
+                  { "id": "n0", "label": "n0", "icon": "script" },
+                  { "id": "n1", "label": "n1", "icon": "script" }
+                ],
+                "preserveSelection": true
+              }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "notes", "label": "notes", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "notes": ["n0", "n1"] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "setSelection", "index": 1 },
+          "expected": {
+            "outcome": "selection-set",
+            "actions": [{ "type": "SET_SELECTION", "index": 1 }],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "notes", "label": "notes", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "notes": ["n0", "n1"] },
+              "selectedIndex": 1,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "reloadStep", "request": "reload-old" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [{ "type": "SET_LOADING", "loading": true }],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "notes", "label": "notes", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "notes": ["n0", "n1"] },
+              "selectedIndex": 1,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "reloadStep", "request": "reload-new" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [{ "type": "SET_LOADING", "loading": true }],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "notes", "label": "notes", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "notes": ["n0", "n1"] },
+              "selectedIndex": 1,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveStep",
+            "request": "reload-old",
+            "items": [{ "id": "old", "label": "old", "icon": "script" }]
+          },
+          "expected": {
+            "outcome": "ignored-stale",
+            "actions": [],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "notes", "label": "notes", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "notes": ["n0", "n1"] },
+              "selectedIndex": 1,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveStep",
+            "request": "reload-new",
+            "items": [
+              { "id": "new-0", "label": "new-0", "icon": "script" },
+              { "id": "new-1", "label": "new-1", "icon": "script" }
+            ]
+          },
+          "expected": {
+            "outcome": "accepted",
+            "actions": [
+              {
+                "type": "SET_ITEMS",
+                "stepId": "notes",
+                "items": [
+                  { "id": "new-0", "label": "new-0", "icon": "script" },
+                  { "id": "new-1", "label": "new-1", "icon": "script" }
+                ],
+                "preserveSelection": true
+              }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "notes", "label": "notes", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "notes": ["new-0", "new-1"] },
+              "selectedIndex": 1,
+              "loading": false,
+              "error": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "step-pop-back-to-loadable-step-restarts-load-and-ignores-old",
+      "description": "Popping from child to loadable parent re-runs parent load effect (new request); old parent request token stale; child request stale too.",
+      "source": "src/components/Palette.tsx:455-481,683-699",
+      "events": [
+        {
+          "event": { "type": "pushStep", "step": { "id": "parent", "loadable": true }, "request": "parent-1" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [
+              { "type": "PUSH_STEP", "step": { "id": "parent", "label": "parent", "placeholder": "Search..." } },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "parent", "label": "parent", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveStep",
+            "request": "parent-1",
+            "items": [{ "id": "p0", "label": "p0", "icon": "script" }]
+          },
+          "expected": {
+            "outcome": "accepted",
+            "actions": [
+              {
+                "type": "SET_ITEMS",
+                "stepId": "parent",
+                "items": [{ "id": "p0", "label": "p0", "icon": "script" }],
+                "preserveSelection": true
+              }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "parent", "label": "parent", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "parent": ["p0"] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "pushStep", "step": { "id": "child", "loadable": true }, "request": "child-1" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [
+              { "type": "PUSH_STEP", "step": { "id": "child", "label": "child", "placeholder": "Search..." } },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [
+                { "id": "parent", "label": "parent", "placeholder": "Search..." },
+                { "id": "child", "label": "child", "placeholder": "Search..." }
+              ],
+              "selectionStack": [
+                { "query": "", "selectedIndex": 0 },
+                { "query": "", "selectedIndex": 0 }
+              ],
+              "itemCache": { "__root__": [], "parent": ["p0"] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "popStep", "request": "parent-2" },
+          "expected": {
+            "outcome": "popped",
+            "actions": [{ "type": "POP_STEP" }, { "type": "SET_LOADING", "loading": true }],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "parent", "label": "parent", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "parent": ["p0"] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveStep",
+            "request": "parent-1",
+            "items": [{ "id": "stale-parent", "label": "stale-parent", "icon": "script" }]
+          },
+          "expected": {
+            "outcome": "ignored-stale",
+            "actions": [],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "parent", "label": "parent", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "parent": ["p0"] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveStep",
+            "request": "child-1",
+            "items": [{ "id": "stale-child", "label": "stale-child", "icon": "script" }]
+          },
+          "expected": {
+            "outcome": "ignored-stale",
+            "actions": [],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "parent", "label": "parent", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "parent": ["p0"] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveStep",
+            "request": "parent-2",
+            "items": [{ "id": "p0-fresh", "label": "p0-fresh", "icon": "script" }]
+          },
+          "expected": {
+            "outcome": "accepted",
+            "actions": [
+              {
+                "type": "SET_ITEMS",
+                "stepId": "parent",
+                "items": [{ "id": "p0-fresh", "label": "p0-fresh", "icon": "script" }],
+                "preserveSelection": true
+              }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "parent", "label": "parent", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [], "parent": ["p0-fresh"] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "find-late-result-ignored-after-query-change",
+      "description": "@find debounce request per query; newer query invalidates older token and loading resets/re-sets; newer result wins and older late result is ignored.",
+      "source": "src/components/Palette.tsx:384-410",
+      "events": [
+        {
+          "event": { "type": "typeQuery", "query": "@find al" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [
+              { "type": "SET_QUERY", "query": "@find al" },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "@find al",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "findTimerFires", "request": "find-1" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [],
+            "state": {
+              "query": "@find al",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "typeQuery", "query": "@find alp" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [
+              { "type": "SET_QUERY", "query": "@find alp" },
+              { "type": "SET_LOADING", "loading": false },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "@find alp",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "findTimerFires", "request": "find-2" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [],
+            "state": {
+              "query": "@find alp",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveFind",
+            "request": "find-2",
+            "items": [{ "id": "file:p2", "label": "file:p2", "icon": "script" }]
+          },
+          "expected": {
+            "outcome": "accepted",
+            "actions": [
+              {
+                "type": "SET_ITEMS",
+                "stepId": "__global__",
+                "items": [{ "id": "file:p2", "label": "file:p2", "icon": "script" }],
+                "preserveSelection": false
+              }
+            ],
+            "state": {
+              "query": "@find alp",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [], "__global__": ["file:p2"] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveFind",
+            "request": "find-1",
+            "items": [{ "id": "file:p1-stale", "label": "file:p1-stale", "icon": "script" }]
+          },
+          "expected": {
+            "outcome": "ignored-stale",
+            "actions": [],
+            "state": {
+              "query": "@find alp",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [], "__global__": ["file:p2"] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "find-clear-query-invalidates-inflight-and-empties-global-cache",
+      "description": "Clearing @find rest invalidates in-flight token, clears loading, then new effect stores empty __global__ items; late response ignored.",
+      "source": "src/components/Palette.tsx:384-410",
+      "events": [
+        {
+          "event": { "type": "typeQuery", "query": "@find al" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [
+              { "type": "SET_QUERY", "query": "@find al" },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "@find al",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "findTimerFires", "request": "find-1" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [],
+            "state": {
+              "query": "@find al",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "typeQuery", "query": "@find " },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [
+              { "type": "SET_QUERY", "query": "@find " },
+              { "type": "SET_LOADING", "loading": false },
+              { "type": "SET_ITEMS", "stepId": "__global__", "items": [], "preserveSelection": false }
+            ],
+            "state": {
+              "query": "@find ",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [], "__global__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveFind",
+            "request": "find-1",
+            "items": [{ "id": "file:late", "label": "file:late", "icon": "script" }]
+          },
+          "expected": {
+            "outcome": "ignored-stale",
+            "actions": [],
+            "state": {
+              "query": "@find ",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [], "__global__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "find-debounce-cancel-and-leave-mode",
+      "description": "Typing again before debounce fires cancels the old timer so no old request starts; leaving @find while request in flight invalidates it and ignores late resolve.",
+      "source": "src/components/Palette.tsx:384-410",
+      "events": [
+        {
+          "event": { "type": "typeQuery", "query": "@find a" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [
+              { "type": "SET_QUERY", "query": "@find a" },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "@find a",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "typeQuery", "query": "@find ab" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [
+              { "type": "SET_QUERY", "query": "@find ab" },
+              { "type": "SET_LOADING", "loading": false },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "@find ab",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "findTimerFires", "request": "find-new" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [],
+            "state": {
+              "query": "@find ab",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "typeQuery", "query": "@web hello" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [
+              { "type": "SET_QUERY", "query": "@web hello" },
+              { "type": "SET_LOADING", "loading": false }
+            ],
+            "state": {
+              "query": "@web hello",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveFind",
+            "request": "find-new",
+            "items": [{ "id": "file:late", "label": "file:late", "icon": "script" }]
+          },
+          "expected": {
+            "outcome": "ignored-stale",
+            "actions": [],
+            "state": {
+              "query": "@web hello",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "folder-late-result-after-leave-ignored-and-reentry-cached",
+      "description": "@search load starts once per show; leaving invalidates in-flight load; late response ignored. Returning while loaded reuses cached folder items without reload until focus refocus clears cache.",
+      "source": "src/components/Palette.tsx:349-380,1177-1192",
+      "events": [
+        {
+          "event": { "type": "typeQuery", "query": "@search vol" },
+          "expected": {
+            "outcome": "request-started",
+            "startedRequest": "folder-load-1",
+            "actions": [
+              { "type": "SET_QUERY", "query": "@search vol" },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "@search vol",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "typeQuery", "query": "plain-root" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [
+              { "type": "SET_QUERY", "query": "plain-root" },
+              { "type": "SET_LOADING", "loading": false }
+            ],
+            "state": {
+              "query": "plain-root",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveFolder",
+            "request": "folder-load-1",
+            "items": [{ "id": "file:stale", "label": "file:stale", "icon": "script" }]
+          },
+          "expected": {
+            "outcome": "ignored-stale",
+            "actions": [],
+            "state": {
+              "query": "plain-root",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "typeQuery", "query": "@search vo" },
+          "expected": {
+            "outcome": "request-started",
+            "startedRequest": "folder-load-2",
+            "actions": [
+              { "type": "SET_QUERY", "query": "@search vo" },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "@search vo",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveFolder",
+            "request": "folder-load-2",
+            "items": [
+              { "id": "file:vol1", "label": "file:vol1", "icon": "script" },
+              { "id": "file:vol2", "label": "file:vol2", "icon": "script" }
+            ]
+          },
+          "expected": {
+            "outcome": "accepted",
+            "actions": [
+              {
+                "type": "SET_ITEMS",
+                "stepId": "__folder__",
+                "items": [
+                  { "id": "file:vol1", "label": "file:vol1", "icon": "script" },
+                  { "id": "file:vol2", "label": "file:vol2", "icon": "script" }
+                ],
+                "preserveSelection": false
+              }
+            ],
+            "state": {
+              "query": "@search vo",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [], "__folder__": ["file:vol1", "file:vol2"] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "typeQuery", "query": "plain-root" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [
+              { "type": "SET_QUERY", "query": "plain-root" },
+              { "type": "SET_LOADING", "loading": false }
+            ],
+            "state": {
+              "query": "plain-root",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [], "__folder__": ["file:vol1", "file:vol2"] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "typeQuery", "query": "@search again" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [{ "type": "SET_QUERY", "query": "@search again" }],
+            "state": {
+              "query": "@search again",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [], "__folder__": ["file:vol1", "file:vol2"] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "folder-focus-clears-cache-and-invalidates-inflight",
+      "description": "Focus refocus clears __folder__ items and loading and bumps token; old in-flight response ignored; leaving/re-entering starts fresh request.",
+      "source": "src/components/Palette.tsx:349-380,1177-1192",
+      "events": [
+        {
+          "event": { "type": "typeQuery", "query": "@search vol" },
+          "expected": {
+            "outcome": "request-started",
+            "startedRequest": "folder-load-1",
+            "actions": [
+              { "type": "SET_QUERY", "query": "@search vol" },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "@search vol",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "focusRefocus" },
+          "expected": {
+            "outcome": "folder-cache-cleared",
+            "actions": [
+              { "type": "SET_ITEMS", "stepId": "__folder__", "items": [], "preserveSelection": false },
+              { "type": "SET_LOADING", "loading": false }
+            ],
+            "state": {
+              "query": "@search vol",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [], "__folder__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveFolder",
+            "request": "folder-load-1",
+            "items": [{ "id": "file:stale", "label": "file:stale", "icon": "script" }]
+          },
+          "expected": {
+            "outcome": "ignored-stale",
+            "actions": [],
+            "state": {
+              "query": "@search vol",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [], "__folder__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "typeQuery", "query": "root-again" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [{ "type": "SET_QUERY", "query": "root-again" }],
+            "state": {
+              "query": "root-again",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [], "__folder__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "typeQuery", "query": "@search fresh" },
+          "expected": {
+            "outcome": "request-started",
+            "startedRequest": "folder-load-2",
+            "actions": [
+              { "type": "SET_QUERY", "query": "@search fresh" },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "@search fresh",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [], "__folder__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": {
+            "type": "resolveFolder",
+            "request": "folder-load-2",
+            "items": [{ "id": "file:fresh", "label": "file:fresh", "icon": "script" }]
+          },
+          "expected": {
+            "outcome": "accepted",
+            "actions": [
+              {
+                "type": "SET_ITEMS",
+                "stepId": "__folder__",
+                "items": [{ "id": "file:fresh", "label": "file:fresh", "icon": "script" }],
+                "preserveSelection": false
+              }
+            ],
+            "state": {
+              "query": "@search fresh",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [], "__folder__": ["file:fresh"] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "folder-late-error-ignored-after-leave",
+      "description": "Late @search rejection after leaving folder mode is ignored; no error state is set.",
+      "source": "src/components/Palette.tsx:349-380,1177-1192",
+      "events": [
+        {
+          "event": { "type": "typeQuery", "query": "@search vol" },
+          "expected": {
+            "outcome": "request-started",
+            "startedRequest": "folder-load-1",
+            "actions": [
+              { "type": "SET_QUERY", "query": "@search vol" },
+              { "type": "SET_LOADING", "loading": true }
+            ],
+            "state": {
+              "query": "@search vol",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": true,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "typeQuery", "query": "plain" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [
+              { "type": "SET_QUERY", "query": "plain" },
+              { "type": "SET_LOADING", "loading": false }
+            ],
+            "state": {
+              "query": "plain",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        },
+        {
+          "event": { "type": "rejectFolder", "request": "folder-load-1", "error": "folder stale failure" },
+          "expected": {
+            "outcome": "ignored-stale",
+            "actions": [],
+            "state": {
+              "query": "plain",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "provider-out-of-order-results-ignored",
+      "description": "Provider search request ids increase per query/effect; newest result wins; older late result ignored. Previous provider results are not cleared when typing an ordinary new query.",
+      "source": "src/components/Palette.tsx:412-433",
+      "events": [
+        {
+          "event": { "type": "typeQuery", "query": "a" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [{ "type": "SET_QUERY", "query": "a" }],
+            "state": {
+              "query": "a",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": []
+          }
+        },
+        {
+          "event": { "type": "providerTimerFires", "request": "provider-1" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [],
+            "state": {
+              "query": "a",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": []
+          }
+        },
+        {
+          "event": { "type": "typeQuery", "query": "ab" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [{ "type": "SET_QUERY", "query": "ab" }],
+            "state": {
+              "query": "ab",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": []
+          }
+        },
+        {
+          "event": { "type": "providerTimerFires", "request": "provider-2" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [],
+            "state": {
+              "query": "ab",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": []
+          }
+        },
+        {
+          "event": {
+            "type": "resolveProvider",
+            "request": "provider-2",
+            "commands": [{ "id": "provider-2", "label": "Provider Two", "icon": "app", "source": "builtin" }]
+          },
+          "expected": {
+            "outcome": "accepted",
+            "actions": [],
+            "state": {
+              "query": "ab",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": ["provider-2"]
+          }
+        },
+        {
+          "event": {
+            "type": "resolveProvider",
+            "request": "provider-1",
+            "commands": [{ "id": "provider-1", "label": "Provider One", "icon": "app", "source": "builtin" }]
+          },
+          "expected": {
+            "outcome": "ignored-stale",
+            "actions": [],
+            "state": {
+              "query": "ab",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": ["provider-2"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "provider-retained-during-debounce-cleared-by-step-and-at-mode",
+      "description": "Provider commands stay visible while debouncing a new query; entering a step (or @mode) clears them immediately and invalidates in-flight results.",
+      "source": "src/components/Palette.tsx:412-433",
+      "events": [
+        {
+          "event": { "type": "typeQuery", "query": "a" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [{ "type": "SET_QUERY", "query": "a" }],
+            "state": {
+              "query": "a",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": []
+          }
+        },
+        {
+          "event": { "type": "providerTimerFires", "request": "provider-1" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [],
+            "state": {
+              "query": "a",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": []
+          }
+        },
+        {
+          "event": {
+            "type": "resolveProvider",
+            "request": "provider-1",
+            "commands": [{ "id": "provider-a", "label": "Provider A", "icon": "app", "source": "builtin" }]
+          },
+          "expected": {
+            "outcome": "accepted",
+            "actions": [],
+            "state": {
+              "query": "a",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": ["provider-a"]
+          }
+        },
+        {
+          "event": { "type": "typeQuery", "query": "ab" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [{ "type": "SET_QUERY", "query": "ab" }],
+            "state": {
+              "query": "ab",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": ["provider-a"]
+          }
+        },
+        {
+          "event": { "type": "providerTimerFires", "request": "provider-2" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [],
+            "state": {
+              "query": "ab",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": ["provider-a"]
+          }
+        },
+        {
+          "event": { "type": "typeQuery", "query": "@web hello" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [{ "type": "SET_QUERY", "query": "@web hello" }],
+            "state": {
+              "query": "@web hello",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": []
+          }
+        },
+        {
+          "event": {
+            "type": "resolveProvider",
+            "request": "provider-2",
+            "commands": [{ "id": "provider-late", "label": "Late", "icon": "app", "source": "builtin" }]
+          },
+          "expected": {
+            "outcome": "ignored-stale",
+            "actions": [],
+            "state": {
+              "query": "@web hello",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "provider-step-entry-clears-and-invalidates",
+      "description": "Pushing a step clears provider commands and invalidates in-flight provider result; late result is ignored.",
+      "source": "src/components/Palette.tsx:412-433",
+      "events": [
+        {
+          "event": { "type": "typeQuery", "query": "a" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [{ "type": "SET_QUERY", "query": "a" }],
+            "state": {
+              "query": "a",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": []
+          }
+        },
+        {
+          "event": { "type": "providerTimerFires", "request": "provider-1" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [],
+            "state": {
+              "query": "a",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": []
+          }
+        },
+        {
+          "event": { "type": "pushStep", "step": { "id": "tools" } },
+          "expected": {
+            "outcome": "step-pushed",
+            "actions": [
+              { "type": "PUSH_STEP", "step": { "id": "tools", "label": "tools", "placeholder": "Search..." } }
+            ],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "tools", "label": "tools", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "a", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": []
+          }
+        },
+        {
+          "event": {
+            "type": "resolveProvider",
+            "request": "provider-1",
+            "commands": [{ "id": "provider-late", "label": "Late", "icon": "app", "source": "builtin" }]
+          },
+          "expected": {
+            "outcome": "ignored-stale",
+            "actions": [],
+            "state": {
+              "query": "",
+              "stepStack": [{ "id": "tools", "label": "tools", "placeholder": "Search..." }],
+              "selectionStack": [{ "query": "a", "selectedIndex": 0 }],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "provider-latest-rejection-keeps-previous-results-and-no-error",
+      "description": "Provider rejection is console.error only: no reducer action/error and existing provider results remain.",
+      "source": "src/components/Palette.tsx:412-433",
+      "events": [
+        {
+          "event": { "type": "typeQuery", "query": "a" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [{ "type": "SET_QUERY", "query": "a" }],
+            "state": {
+              "query": "a",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": []
+          }
+        },
+        {
+          "event": { "type": "providerTimerFires", "request": "provider-1" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [],
+            "state": {
+              "query": "a",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": []
+          }
+        },
+        {
+          "event": {
+            "type": "resolveProvider",
+            "request": "provider-1",
+            "commands": [{ "id": "provider-a", "label": "Provider A", "icon": "app", "source": "builtin" }]
+          },
+          "expected": {
+            "outcome": "accepted",
+            "actions": [],
+            "state": {
+              "query": "a",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": ["provider-a"]
+          }
+        },
+        {
+          "event": { "type": "typeQuery", "query": "ab" },
+          "expected": {
+            "outcome": "query-typed",
+            "actions": [{ "type": "SET_QUERY", "query": "ab" }],
+            "state": {
+              "query": "ab",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": ["provider-a"]
+          }
+        },
+        {
+          "event": { "type": "providerTimerFires", "request": "provider-2" },
+          "expected": {
+            "outcome": "request-started",
+            "actions": [],
+            "state": {
+              "query": "ab",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": ["provider-a"]
+          }
+        },
+        {
+          "event": { "type": "rejectProvider", "request": "provider-2", "error": "provider failed" },
+          "expected": {
+            "outcome": "current-error-ignored",
+            "actions": [],
+            "state": {
+              "query": "ab",
+              "stepStack": [],
+              "selectionStack": [],
+              "itemCache": { "__root__": [] },
+              "selectedIndex": 0,
+              "loading": false,
+              "error": null
+            },
+            "providerCommandIds": ["provider-a"]
+          }
+        }
+      ]
+    }
+  ]
+}

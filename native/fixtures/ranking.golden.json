@@ -1,0 +1,2707 @@
+{
+  "meta": {
+    "suite": "ranking",
+    "referenceCommit": "91a4244d12e8d848e37d8a95c43da8074b35bc8a",
+    "referenceBranch": "codex/gpui-migration",
+    "generatedBy": "native/fixtures/generate.fixtures.ts",
+    "generationCommand": "npx vitest run --config native/fixtures/vitest.config.ts",
+    "sourceFiles": [
+      "src/lib/fuzzy.ts",
+      "src/lib/paletteRanking.ts",
+      "src/lib/frecency.ts",
+      "src/lib/paletteModes.ts",
+      "src/lib/paletteItems.ts"
+    ],
+    "syntheticDataOnly": true,
+    "platform": "win32",
+    "fixtureClockUtc": "2026-12-19T12:00:00.000Z",
+    "highlightIndexUnit": "UTF-16 code units into the JS string (not Rust UTF-8 bytes or Unicode scalar indices)",
+    "scorePrecision": "exact JS double emitted by JSON.stringify; compare Rust scores with tolerance while matching order exactly",
+    "atPrefixes": [
+      { "token": "@find", "icon": "folder", "description": "Find files across your computer" },
+      { "token": "@search", "icon": "folder", "description": "Search the focused Explorer folder" },
+      { "token": "@web", "icon": "search", "description": "Search the web" },
+      { "token": "@calc", "icon": "calculator", "description": "Calculate an expression (40+2, 100 usd to eur)" },
+      { "token": "@time", "icon": "clock", "description": "Convert time zones (4pm bst to est)" }
+    ]
+  },
+  "fuzzyCases": [
+    {
+      "id": "single-letter-tiers-and-stable-ties",
+      "description": "Single-character fast path: prefix 160, word-start/separator/camelCase 130, mid-word 90-min(index,20); ties keep input order in fuzzyFilter.",
+      "query": "c",
+      "fieldNames": ["label", "sublabel", "searchText"],
+      "fieldWeights": [1, 0.5, 0.35],
+      "items": [
+        { "id": "chrome", "label": "Chrome" },
+        { "id": "arc-code", "label": "ArcCode" },
+        { "id": "arc-code-sep", "label": "Arc-Code" },
+        { "id": "visual", "label": "Visual Studio Code" },
+        { "id": "discord", "label": "Discord" },
+        { "id": "music", "label": "Music" },
+        { "id": "clock", "label": "Clock" },
+        { "id": "beta", "label": "Beta" },
+        { "id": "alpha", "label": "Alpha" }
+      ],
+      "expected": {
+        "scores": [
+          { "id": "chrome", "score": 160 },
+          { "id": "arc-code", "score": 130 },
+          { "id": "arc-code-sep", "score": 130 },
+          { "id": "visual", "score": 130 },
+          { "id": "discord", "score": 87 },
+          { "id": "music", "score": 86 },
+          { "id": "clock", "score": 160 }
+        ],
+        "filteredOrder": ["chrome", "clock", "arc-code", "arc-code-sep", "visual", "discord", "music"],
+        "labelMatches": [
+          { "id": "chrome", "label": "Chrome", "match": { "score": 32, "positions": [0] } },
+          { "id": "arc-code", "label": "ArcCode", "match": { "score": 30, "positions": [3] } },
+          { "id": "arc-code-sep", "label": "Arc-Code", "match": { "score": 32, "positions": [4] } },
+          { "id": "visual", "label": "Visual Studio Code", "match": { "score": 32, "positions": [14] } },
+          { "id": "discord", "label": "Discord", "match": { "score": 16, "positions": [3] } },
+          { "id": "music", "label": "Music", "match": { "score": 16, "positions": [4] } },
+          { "id": "clock", "label": "Clock", "match": { "score": 32, "positions": [0] } },
+          { "id": "beta", "label": "Beta", "match": null },
+          { "id": "alpha", "label": "Alpha", "match": null }
+        ]
+      }
+    },
+    {
+      "id": "single-letter-uppercase-query",
+      "description": "Single-character lookup lowercases the query and text; ordering is identical to lowercase.",
+      "query": "C",
+      "fieldNames": ["label", "sublabel", "searchText"],
+      "fieldWeights": [1, 0.5, 0.35],
+      "items": [
+        { "id": "music", "label": "Music" },
+        { "id": "discord", "label": "Discord" },
+        { "id": "visual", "label": "Visual Studio Code" },
+        { "id": "chrome", "label": "Chrome" }
+      ],
+      "expected": {
+        "scores": [
+          { "id": "music", "score": 86 },
+          { "id": "discord", "score": 87 },
+          { "id": "visual", "score": 130 },
+          { "id": "chrome", "score": 160 }
+        ],
+        "filteredOrder": ["chrome", "visual", "discord", "music"],
+        "labelMatches": [
+          { "id": "music", "label": "Music", "match": { "score": 16, "positions": [4] } },
+          { "id": "discord", "label": "Discord", "match": { "score": 16, "positions": [3] } },
+          { "id": "visual", "label": "Visual Studio Code", "match": { "score": 32, "positions": [14] } },
+          { "id": "chrome", "label": "Chrome", "match": { "score": 32, "positions": [0] } }
+        ]
+      }
+    },
+    {
+      "id": "single-letter-excludes-non-matches",
+      "description": "Single-character fast path omits items whose fields do not contain the character.",
+      "query": "a",
+      "fieldNames": ["label", "sublabel", "searchText"],
+      "fieldWeights": [1, 0.5, 0.35],
+      "items": [
+        { "id": "alpha", "label": "Alpha" },
+        { "id": "beta", "label": "Beta" },
+        { "id": "clock", "label": "Clock" }
+      ],
+      "expected": {
+        "scores": [
+          { "id": "alpha", "score": 160 },
+          { "id": "beta", "score": 87 }
+        ],
+        "filteredOrder": ["alpha", "beta"],
+        "labelMatches": [
+          { "id": "alpha", "label": "Alpha", "match": { "score": 32, "positions": [0] } },
+          { "id": "beta", "label": "Beta", "match": { "score": 16, "positions": [3] } },
+          { "id": "clock", "label": "Clock", "match": null }
+        ]
+      }
+    },
+    {
+      "id": "single-letter-later-word-start",
+      "description": "Finds a later word start for every supported separator and camelCase boundary and applies field weight.",
+      "query": "c",
+      "fieldNames": ["label", "sublabel", "searchText"],
+      "fieldWeights": [1, 0.5, 0.35],
+      "items": [
+        { "id": "arc-code-0", "label": "Chrome", "searchText": "Arc Code" },
+        { "id": "arc-code-1", "label": "Chrome", "searchText": "Arc-Code" },
+        { "id": "arc-code-2", "label": "Chrome", "searchText": "Arc_Code" },
+        { "id": "arc-code-3", "label": "Chrome", "searchText": "Arc/Code" },
+        { "id": "arc-code-4", "label": "Chrome", "searchText": "Arc\\Code" },
+        { "id": "arc-code-5", "label": "Chrome", "searchText": "Arc.Code" },
+        { "id": "camel", "label": "Chrome", "searchText": "ArcCode" }
+      ],
+      "expected": {
+        "scores": [
+          { "id": "arc-code-0", "score": 160 },
+          { "id": "arc-code-1", "score": 160 },
+          { "id": "arc-code-2", "score": 160 },
+          { "id": "arc-code-3", "score": 160 },
+          { "id": "arc-code-4", "score": 160 },
+          { "id": "arc-code-5", "score": 160 },
+          { "id": "camel", "score": 160 }
+        ],
+        "filteredOrder": ["arc-code-0", "arc-code-1", "arc-code-2", "arc-code-3", "arc-code-4", "arc-code-5", "camel"],
+        "labelMatches": [
+          { "id": "arc-code-0", "label": "Chrome", "match": { "score": 32, "positions": [0] } },
+          { "id": "arc-code-1", "label": "Chrome", "match": { "score": 32, "positions": [0] } },
+          { "id": "arc-code-2", "label": "Chrome", "match": { "score": 32, "positions": [0] } },
+          { "id": "arc-code-3", "label": "Chrome", "match": { "score": 32, "positions": [0] } },
+          { "id": "arc-code-4", "label": "Chrome", "match": { "score": 32, "positions": [0] } },
+          { "id": "arc-code-5", "label": "Chrome", "match": { "score": 32, "positions": [0] } },
+          { "id": "camel", "label": "Chrome", "match": { "score": 32, "positions": [0] } }
+        ]
+      }
+    },
+    {
+      "id": "single-letter-waits-for-custom-field-weights",
+      "description": "When custom fields are used, the highest weighted score across fields wins (existing fuzzy.test.ts case).",
+      "query": "c",
+      "fieldNames": ["title", "alias"],
+      "fieldWeights": [1, 2],
+      "items": [
+        { "id": "title-match", "label": "Calculator", "title": "Calculator" },
+        { "id": "alias-match", "label": "System information", "title": "System information", "alias": "Calculator" }
+      ],
+      "expected": {
+        "scores": [
+          { "id": "title-match", "score": 160 },
+          { "id": "alias-match", "score": 320 }
+        ],
+        "filteredOrder": ["alias-match", "title-match"],
+        "labelMatches": [
+          { "id": "title-match", "label": "Calculator", "match": { "score": 32, "positions": [0] } },
+          { "id": "alias-match", "label": "System information", "match": null }
+        ]
+      }
+    },
+    {
+      "id": "single-letter-prefix-word-start-mid-order",
+      "description": "Prefix beats word-start beats mid-word; existing fuzzy.test.ts ordering case with a single title field.",
+      "query": "c",
+      "fieldNames": ["label"],
+      "fieldWeights": [1],
+      "items": [
+        { "id": "music", "label": "Music" },
+        { "id": "discord", "label": "Discord" },
+        { "id": "visual", "label": "Visual Studio Code" },
+        { "id": "chrome", "label": "Chrome" }
+      ],
+      "expected": {
+        "scores": [
+          { "id": "music", "score": 86 },
+          { "id": "discord", "score": 87 },
+          { "id": "visual", "score": 130 },
+          { "id": "chrome", "score": 160 }
+        ],
+        "filteredOrder": ["chrome", "visual", "discord", "music"],
+        "labelMatches": [
+          { "id": "music", "label": "Music", "match": { "score": 16, "positions": [4] } },
+          { "id": "discord", "label": "Discord", "match": { "score": 16, "positions": [3] } },
+          { "id": "visual", "label": "Visual Studio Code", "match": { "score": 32, "positions": [14] } },
+          { "id": "chrome", "label": "Chrome", "match": { "score": 32, "positions": [0] } }
+        ]
+      }
+    },
+    {
+      "id": "multi-char-camelcase",
+      "description": "Multi-character matching uses Fzf case-insensitive scoring; camelCase abbreviations match initials.",
+      "query": "vsc",
+      "fieldNames": ["label", "sublabel", "searchText"],
+      "fieldWeights": [1, 0.5, 0.35],
+      "items": [
+        { "id": "vsc", "label": "Visual Studio Code" },
+        { "id": "vscode", "label": "VSCode" },
+        { "id": "code", "label": "Code" }
+      ],
+      "expected": {
+        "scores": [
+          { "id": "vsc", "score": 64 },
+          { "id": "vscode", "score": 80 }
+        ],
+        "filteredOrder": ["vscode", "vsc"],
+        "labelMatches": [
+          { "id": "vsc", "label": "Visual Studio Code", "match": { "score": 64, "positions": [0, 7, 14] } },
+          { "id": "vscode", "label": "VSCode", "match": { "score": 80, "positions": [0, 1, 2] } },
+          { "id": "code", "label": "Code", "match": null }
+        ]
+      }
+    },
+    {
+      "id": "multi-char-weighted-fields",
+      "description": "Multi-character weighted fields: label/sublabel/searchText each indexed by Fzf, best weighted score kept per item.",
+      "query": "display",
+      "fieldNames": ["label", "sublabel", "searchText"],
+      "fieldWeights": [1, 0.5, 0.35],
+      "items": [
+        { "id": "label-hit", "label": "Display Settings" },
+        { "id": "sublabel-hit", "label": "System Preferences", "sublabel": "Display" },
+        { "id": "search-hit", "label": "System Preferences", "searchText": "system display settings" },
+        { "id": "no-hit", "label": "Network" }
+      ],
+      "expected": {
+        "scores": [
+          { "id": "label-hit", "score": 176 },
+          { "id": "sublabel-hit", "score": 88 },
+          { "id": "search-hit", "score": 61.599999999999994 }
+        ],
+        "filteredOrder": ["label-hit", "sublabel-hit", "search-hit"],
+        "labelMatches": [
+          {
+            "id": "label-hit",
+            "label": "Display Settings",
+            "match": { "score": 176, "positions": [0, 1, 2, 3, 4, 5, 6] }
+          },
+          { "id": "sublabel-hit", "label": "System Preferences", "match": null },
+          { "id": "search-hit", "label": "System Preferences", "match": null },
+          { "id": "no-hit", "label": "Network", "match": null }
+        ]
+      }
+    },
+    {
+      "id": "empty-query",
+      "description": "Empty query returns all items in input order with score 0 and fuzzyMatch scores 0 with no positions.",
+      "query": "",
+      "fieldNames": ["label", "sublabel", "searchText"],
+      "fieldWeights": [1, 0.5, 0.35],
+      "items": [
+        { "id": "one", "label": "One" },
+        { "id": "two", "label": "Two" }
+      ],
+      "expected": {
+        "scores": [
+          { "id": "one", "score": 0 },
+          { "id": "two", "score": 0 }
+        ],
+        "filteredOrder": ["one", "two"],
+        "labelMatches": [
+          { "id": "one", "label": "One", "match": { "score": 0, "positions": [] } },
+          { "id": "two", "label": "Two", "match": { "score": 0, "positions": [] } }
+        ]
+      }
+    },
+    {
+      "id": "unicode-accented-single-char",
+      "description": "JS toLowerCase preserves accents; accented letters match case-insensitively across fields. Scores use UTF-16 code-unit index.",
+      "query": "é",
+      "fieldNames": ["label", "sublabel", "searchText"],
+      "fieldWeights": [1, 0.5, 0.35],
+      "items": [
+        { "id": "eclair", "label": "Éclair" },
+        { "id": "ecole", "label": "ÉCOLE" },
+        { "id": "cafe-accent", "label": "Café" },
+        { "id": "cafe-plain", "label": "Cafe" }
+      ],
+      "expected": {
+        "scores": [
+          { "id": "eclair", "score": 160 },
+          { "id": "ecole", "score": 160 },
+          { "id": "cafe-accent", "score": 87 }
+        ],
+        "filteredOrder": ["eclair", "ecole", "cafe-accent"],
+        "labelMatches": [
+          { "id": "eclair", "label": "Éclair", "match": { "score": 32, "positions": [0] } },
+          { "id": "ecole", "label": "ÉCOLE", "match": { "score": 32, "positions": [0] } },
+          { "id": "cafe-accent", "label": "Café", "match": { "score": 16, "positions": [3] } },
+          { "id": "cafe-plain", "label": "Cafe", "match": { "score": 16, "positions": [3] } }
+        ]
+      }
+    },
+    {
+      "id": "unicode-cjk-single-char",
+      "description": "CJK single-character fast path uses UTF-16 code-unit index; prefix ties keep input order.",
+      "query": "设",
+      "fieldNames": ["label", "sublabel", "searchText"],
+      "fieldWeights": [1, 0.5, 0.35],
+      "items": [
+        { "id": "settings-cjk", "label": "设置" },
+        { "id": "system-settings-cjk", "label": "系统设置" },
+        { "id": "config-cjk", "label": "配置" }
+      ],
+      "expected": {
+        "scores": [
+          { "id": "settings-cjk", "score": 160 },
+          { "id": "system-settings-cjk", "score": 88 }
+        ],
+        "filteredOrder": ["settings-cjk", "system-settings-cjk"],
+        "labelMatches": [
+          { "id": "settings-cjk", "label": "设置", "match": { "score": 32, "positions": [0] } },
+          { "id": "system-settings-cjk", "label": "系统设置", "match": { "score": 16, "positions": [2] } },
+          { "id": "config-cjk", "label": "配置", "match": null }
+        ]
+      }
+    },
+    {
+      "id": "unicode-emoji-single-char",
+      "description": "Emoji are two UTF-16 code units; scoreSingleChar index reflects UTF-16 length, and highlight positions are UTF-16 offsets.",
+      "query": "l",
+      "fieldNames": ["label", "sublabel", "searchText"],
+      "fieldWeights": [1, 0.5, 0.35],
+      "items": [
+        { "id": "rocket-launch", "label": "🚀 Launch" },
+        { "id": "launch-plain", "label": "Launch" },
+        { "id": "dark", "label": "Dark" }
+      ],
+      "expected": {
+        "scores": [
+          { "id": "rocket-launch", "score": 130 },
+          { "id": "launch-plain", "score": 160 }
+        ],
+        "filteredOrder": ["launch-plain", "rocket-launch"],
+        "labelMatches": [
+          { "id": "rocket-launch", "label": "🚀 Launch", "match": { "score": 32, "positions": [3] } },
+          { "id": "launch-plain", "label": "Launch", "match": { "score": 32, "positions": [0] } },
+          { "id": "dark", "label": "Dark", "match": null }
+        ]
+      }
+    },
+    {
+      "id": "unicode-dotted-turkish-i",
+      "description": "JS toLowerCase(\"İ\") is i + combining dot (length grows); reference scoring/highlighting observes the lowered string. Edge case recorded for explicit parity decisions.",
+      "query": "s",
+      "fieldNames": ["label", "sublabel", "searchText"],
+      "fieldWeights": [1, 0.5, 0.35],
+      "items": [
+        { "id": "istanbul", "label": "İstanbul" },
+        { "id": "samsun", "label": "Samsun" }
+      ],
+      "expected": {
+        "scores": [
+          { "id": "istanbul", "score": 88 },
+          { "id": "samsun", "score": 160 }
+        ],
+        "filteredOrder": ["samsun", "istanbul"],
+        "labelMatches": [
+          { "id": "istanbul", "label": "İstanbul", "match": { "score": 16, "positions": [1] } },
+          { "id": "samsun", "label": "Samsun", "match": { "score": 32, "positions": [0] } }
+        ]
+      }
+    }
+  ],
+  "fuzzyMatchCases": [
+    { "id": "match-empty-query", "query": "", "text": "Anything", "expected": { "score": 0, "positions": [] } },
+    { "id": "match-no-match", "query": "xyz", "text": "Visual Studio Code", "expected": null },
+    {
+      "id": "match-camel-initials",
+      "query": "vsc",
+      "text": "Visual Studio Code",
+      "expected": { "score": 64, "positions": [0, 7, 14] }
+    },
+    {
+      "id": "match-unicode-accents",
+      "query": "éc",
+      "text": "Éclair",
+      "expected": { "score": 56, "positions": [0, 1] }
+    },
+    { "id": "match-cjk", "query": "设置", "text": "系统设置", "expected": { "score": 36, "positions": [2, 3] } },
+    { "id": "match-emoji", "query": "l", "text": "🚀 Launch", "expected": { "score": 32, "positions": [3] } },
+    {
+      "id": "match-emoji-query",
+      "query": "🚀 l",
+      "text": "🚀 Launch",
+      "expected": { "score": 104, "positions": [0, 1, 2, 3] }
+    },
+    { "id": "match-turkish-dotted-i", "query": "s", "text": "İstanbul", "expected": { "score": 16, "positions": [1] } }
+  ],
+  "highlightCases": [
+    {
+      "id": "literal-all-occurrences",
+      "query": " cat ",
+      "text": "Cat coat CAT",
+      "expected": {
+        "query": " cat ",
+        "text": "Cat coat CAT",
+        "positions": [0, 1, 2, 9, 10, 11],
+        "segments": [
+          { "text": "Cat", "matched": true },
+          { "text": " coat ", "matched": false },
+          { "text": "CAT", "matched": true }
+        ]
+      }
+    },
+    {
+      "id": "literal-grouped-segments",
+      "query": "cat",
+      "text": "Cat coat CAT",
+      "expected": {
+        "query": "cat",
+        "text": "Cat coat CAT",
+        "positions": [0, 1, 2, 9, 10, 11],
+        "segments": [
+          { "text": "Cat", "matched": true },
+          { "text": " coat ", "matched": false },
+          { "text": "CAT", "matched": true }
+        ]
+      }
+    },
+    {
+      "id": "fuzzy-fallback-only-when-matching",
+      "query": "vsc",
+      "text": "Visual Studio Code",
+      "expected": {
+        "query": "vsc",
+        "text": "Visual Studio Code",
+        "positions": [0, 7, 14],
+        "segments": [
+          { "text": "V", "matched": true },
+          { "text": "isual ", "matched": false },
+          { "text": "S", "matched": true },
+          { "text": "tudio ", "matched": false },
+          { "text": "C", "matched": true },
+          { "text": "ode", "matched": false }
+        ]
+      }
+    },
+    {
+      "id": "whitespace-query-no-highlight",
+      "query": "   ",
+      "text": "Visual Studio Code",
+      "expected": {
+        "query": "   ",
+        "text": "Visual Studio Code",
+        "positions": [],
+        "segments": [{ "text": "Visual Studio Code", "matched": false }]
+      }
+    },
+    {
+      "id": "non-matching-query-no-highlight",
+      "query": "xyz",
+      "text": "Visual Studio Code",
+      "expected": {
+        "query": "xyz",
+        "text": "Visual Studio Code",
+        "positions": [],
+        "segments": [{ "text": "Visual Studio Code", "matched": false }]
+      }
+    },
+    {
+      "id": "single-char-literal-positions",
+      "query": "c",
+      "text": "ArcCode Chrome",
+      "expected": {
+        "query": "c",
+        "text": "ArcCode Chrome",
+        "positions": [2, 3, 8],
+        "segments": [
+          { "text": "Ar", "matched": false },
+          { "text": "cC", "matched": true },
+          { "text": "ode ", "matched": false },
+          { "text": "C", "matched": true },
+          { "text": "hrome", "matched": false }
+        ]
+      }
+    },
+    {
+      "id": "unicode-emoji-utf16-positions",
+      "query": "l",
+      "text": "🚀 Launch Lab",
+      "expected": {
+        "query": "l",
+        "text": "🚀 Launch Lab",
+        "positions": [3, 10],
+        "segments": [
+          { "text": "🚀 ", "matched": false },
+          { "text": "L", "matched": true },
+          { "text": "aunch ", "matched": false },
+          { "text": "L", "matched": true },
+          { "text": "ab", "matched": false }
+        ]
+      }
+    },
+    {
+      "id": "unicode-accented-positions",
+      "query": "é",
+      "text": "Éclair ÉCOLE",
+      "expected": {
+        "query": "é",
+        "text": "Éclair ÉCOLE",
+        "positions": [0, 7],
+        "segments": [
+          { "text": "É", "matched": true },
+          { "text": "clair ", "matched": false },
+          { "text": "É", "matched": true },
+          { "text": "COLE", "matched": false }
+        ]
+      }
+    },
+    {
+      "id": "unicode-cjk-positions",
+      "query": "设置",
+      "text": "系统设置与设置",
+      "expected": {
+        "query": "设置",
+        "text": "系统设置与设置",
+        "positions": [2, 3, 5, 6],
+        "segments": [
+          { "text": "系统", "matched": false },
+          { "text": "设置", "matched": true },
+          { "text": "与", "matched": false },
+          { "text": "设置", "matched": true }
+        ]
+      }
+    },
+    {
+      "id": "unicode-dotted-i-reference-behavior",
+      "query": "s",
+      "text": "İstanbul",
+      "expected": {
+        "query": "s",
+        "text": "İstanbul",
+        "positions": [2],
+        "segments": [
+          { "text": "İs", "matched": false },
+          { "text": "t", "matched": true },
+          { "text": "anbul", "matched": false }
+        ]
+      }
+    },
+    {
+      "id": "unicode-emoji-query-positions",
+      "query": "🚀 l",
+      "text": "🚀 Launch",
+      "expected": {
+        "query": "🚀 l",
+        "text": "🚀 Launch",
+        "positions": [0, 1, 2, 3],
+        "segments": [
+          { "text": "🚀 L", "matched": true },
+          { "text": "aunch", "matched": false }
+        ]
+      }
+    }
+  ],
+  "applyOverrideCases": [
+    {
+      "id": "no-override-returns-same-object",
+      "description": "Missing override returns the original item reference and leaves searchText undefined.",
+      "item": { "id": "plain", "label": "Plain", "icon": "script" },
+      "expected": { "searchText": null, "sameReference": true }
+    },
+    {
+      "id": "alias-without-search-text-uses-label",
+      "description": "Alias is appended to label when the item has no pre-existing searchText.",
+      "item": { "id": "calc", "label": "Calculator", "icon": "script" },
+      "override": { "alias": "math" },
+      "expected": { "searchText": "Calculator math", "sameReference": false }
+    },
+    {
+      "id": "alias-with-search-text-appends",
+      "description": "Alias is appended to existing searchText with a single separating space.",
+      "item": { "id": "sys", "label": "System", "icon": "script", "searchText": "System info settings" },
+      "override": { "alias": "sysinfo" },
+      "expected": { "searchText": "System info settings sysinfo", "sameReference": false }
+    },
+    {
+      "id": "empty-alias-no-op",
+      "description": "Empty alias is falsy and returns the original item unchanged.",
+      "item": { "id": "noop", "label": "Noop", "icon": "script" },
+      "override": { "alias": "" },
+      "expected": { "searchText": null, "sameReference": true }
+    }
+  ],
+  "aliasPrefixCases": [
+    { "id": "no-override", "query": "c", "expected": null },
+    {
+      "id": "exact-case-insensitive",
+      "query": " CODE ",
+      "override": { "alias": "Code" },
+      "expected": { "tier": 0, "len": 4 }
+    },
+    {
+      "id": "prefix-case-insensitive",
+      "query": "Co",
+      "override": { "alias": "Code" },
+      "expected": { "tier": 1, "len": 4 }
+    },
+    {
+      "id": "prefix-longer-alias",
+      "query": "code",
+      "override": { "alias": "codec" },
+      "expected": { "tier": 1, "len": 5 }
+    },
+    { "id": "not-prefix", "query": "ode", "override": { "alias": "Code" }, "expected": null },
+    {
+      "id": "empty-query-prefix",
+      "query": "   ",
+      "override": { "alias": "Code" },
+      "expected": { "tier": 1, "len": 4 }
+    },
+    { "id": "empty-alias", "query": "", "override": { "alias": "" }, "expected": null }
+  ],
+  "rankingCases": [
+    {
+      "id": "label-exact-prefix-includes-bonuses",
+      "description": "Label exact (+300) beats prefix (+120), which beats includes (+40); fuzzy base scores still order within tiers.",
+      "query": "calc",
+      "items": [
+        { "id": "includes", "label": "Super Calc", "icon": "script" },
+        { "id": "prefix", "label": "Calculator", "icon": "script" },
+        { "id": "exact", "label": "Calc", "icon": "script" },
+        { "id": "camel", "label": "CaLC", "icon": "script", "source": "builtin" }
+      ],
+      "overrides": {},
+      "expected": {
+        "order": ["exact", "camel", "prefix", "includes"],
+        "rows": [
+          {
+            "id": "exact",
+            "label": "Calc",
+            "aliasRank": null,
+            "highlight": {
+              "query": "calc",
+              "text": "Calc",
+              "positions": [0, 1, 2, 3],
+              "segments": [{ "text": "Calc", "matched": true }]
+            }
+          },
+          {
+            "id": "camel",
+            "label": "CaLC",
+            "aliasRank": null,
+            "highlight": {
+              "query": "calc",
+              "text": "CaLC",
+              "positions": [0, 1, 2, 3],
+              "segments": [{ "text": "CaLC", "matched": true }]
+            }
+          },
+          {
+            "id": "prefix",
+            "label": "Calculator",
+            "aliasRank": null,
+            "highlight": {
+              "query": "calc",
+              "text": "Calculator",
+              "positions": [0, 1, 2, 3],
+              "segments": [
+                { "text": "Calc", "matched": true },
+                { "text": "ulator", "matched": false }
+              ]
+            }
+          },
+          {
+            "id": "includes",
+            "label": "Super Calc",
+            "aliasRank": null,
+            "highlight": {
+              "query": "calc",
+              "text": "Super Calc",
+              "positions": [6, 7, 8, 9],
+              "segments": [
+                { "text": "Super ", "matched": false },
+                { "text": "Calc", "matched": true }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "alias-prefix-hoisting-and-shorter-alias-ties",
+      "description": "Alias exact (tier 0) then alias prefix (tier 1) are hoisted above all non-alias rows; shorter alias wins tier-1 ties; equal tier+length preserves input order.",
+      "query": "ca",
+      "items": [
+        { "id": "normal", "label": "Cable", "icon": "script" },
+        { "id": "alias-tie-a", "label": "Zulu", "icon": "script", "searchText": "Zulu cat" },
+        { "id": "alias-includes", "label": "Jet", "icon": "script", "searchText": "Jet jet ca" },
+        { "id": "alias-long-prefix", "label": "Zulu", "icon": "script", "searchText": "Zulu calendar" },
+        { "id": "label-exact-ca", "label": "ca", "icon": "script" },
+        { "id": "script-match", "label": "Cabin", "icon": "script", "source": "script" },
+        { "id": "alias-tie-b", "label": "Zulu", "icon": "script", "searchText": "Zulu car" },
+        { "id": "alias-short-prefix", "label": "Zulu", "icon": "script", "searchText": "Zulu calc" },
+        { "id": "alias-exact", "label": "Zulu", "icon": "script", "searchText": "Zulu ca" }
+      ],
+      "overrides": {
+        "alias-tie-a": { "alias": "cat" },
+        "alias-tie-b": { "alias": "car" },
+        "alias-includes": { "alias": "jet ca" },
+        "alias-long-prefix": { "alias": "calendar" },
+        "label-exact-ca": {},
+        "script-match": {},
+        "alias-short-prefix": { "alias": "calc" },
+        "alias-exact": { "alias": "ca" }
+      },
+      "expected": {
+        "order": [
+          "alias-exact",
+          "alias-tie-a",
+          "alias-tie-b",
+          "alias-short-prefix",
+          "alias-long-prefix",
+          "script-match",
+          "label-exact-ca",
+          "normal",
+          "alias-includes"
+        ],
+        "rows": [
+          {
+            "id": "alias-exact",
+            "label": "Zulu",
+            "aliasRank": { "tier": 0, "len": 2 },
+            "highlight": {
+              "query": "ca",
+              "text": "Zulu",
+              "positions": [],
+              "segments": [{ "text": "Zulu", "matched": false }]
+            }
+          },
+          {
+            "id": "alias-tie-a",
+            "label": "Zulu",
+            "aliasRank": { "tier": 1, "len": 3 },
+            "highlight": {
+              "query": "ca",
+              "text": "Zulu",
+              "positions": [],
+              "segments": [{ "text": "Zulu", "matched": false }]
+            }
+          },
+          {
+            "id": "alias-tie-b",
+            "label": "Zulu",
+            "aliasRank": { "tier": 1, "len": 3 },
+            "highlight": {
+              "query": "ca",
+              "text": "Zulu",
+              "positions": [],
+              "segments": [{ "text": "Zulu", "matched": false }]
+            }
+          },
+          {
+            "id": "alias-short-prefix",
+            "label": "Zulu",
+            "aliasRank": { "tier": 1, "len": 4 },
+            "highlight": {
+              "query": "ca",
+              "text": "Zulu",
+              "positions": [],
+              "segments": [{ "text": "Zulu", "matched": false }]
+            }
+          },
+          {
+            "id": "alias-long-prefix",
+            "label": "Zulu",
+            "aliasRank": { "tier": 1, "len": 8 },
+            "highlight": {
+              "query": "ca",
+              "text": "Zulu",
+              "positions": [],
+              "segments": [{ "text": "Zulu", "matched": false }]
+            }
+          },
+          {
+            "id": "script-match",
+            "label": "Cabin",
+            "aliasRank": null,
+            "highlight": {
+              "query": "ca",
+              "text": "Cabin",
+              "positions": [0, 1],
+              "segments": [
+                { "text": "Ca", "matched": true },
+                { "text": "bin", "matched": false }
+              ]
+            }
+          },
+          {
+            "id": "label-exact-ca",
+            "label": "ca",
+            "aliasRank": null,
+            "highlight": {
+              "query": "ca",
+              "text": "ca",
+              "positions": [0, 1],
+              "segments": [{ "text": "ca", "matched": true }]
+            }
+          },
+          {
+            "id": "normal",
+            "label": "Cable",
+            "aliasRank": null,
+            "highlight": {
+              "query": "ca",
+              "text": "Cable",
+              "positions": [0, 1],
+              "segments": [
+                { "text": "Ca", "matched": true },
+                { "text": "ble", "matched": false }
+              ]
+            }
+          },
+          {
+            "id": "alias-includes",
+            "label": "Jet",
+            "aliasRank": null,
+            "highlight": {
+              "query": "ca",
+              "text": "Jet",
+              "positions": [],
+              "segments": [{ "text": "Jet", "matched": false }]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "alias-includes-bonus-without-prefix-rank",
+      "description": "Alias substring match grants +25 but does not set aliasRank, so it ranks purely by normal tiers/scores.",
+      "query": "ca",
+      "items": [
+        { "id": "no-alias-script", "label": "Cable", "icon": "script", "source": "script" },
+        { "id": "alias-includes", "label": "River", "icon": "script", "searchText": "River jet ca" },
+        { "id": "alias-prefix", "label": "River 2", "icon": "script", "searchText": "River 2 catch" }
+      ],
+      "overrides": { "alias-includes": { "alias": "jet ca" }, "alias-prefix": { "alias": "catch" } },
+      "expected": {
+        "order": ["alias-prefix", "no-alias-script", "alias-includes"],
+        "rows": [
+          {
+            "id": "alias-prefix",
+            "label": "River 2",
+            "aliasRank": { "tier": 1, "len": 5 },
+            "highlight": {
+              "query": "ca",
+              "text": "River 2",
+              "positions": [],
+              "segments": [{ "text": "River 2", "matched": false }]
+            }
+          },
+          {
+            "id": "no-alias-script",
+            "label": "Cable",
+            "aliasRank": null,
+            "highlight": {
+              "query": "ca",
+              "text": "Cable",
+              "positions": [0, 1],
+              "segments": [
+                { "text": "Ca", "matched": true },
+                { "text": "ble", "matched": false }
+              ]
+            }
+          },
+          {
+            "id": "alias-includes",
+            "label": "River",
+            "aliasRank": null,
+            "highlight": {
+              "query": "ca",
+              "text": "River",
+              "positions": [],
+              "segments": [{ "text": "River", "matched": false }]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "script-tier-before-score-and-stable-ties",
+      "description": "Non-alias sort puts every source=script item before non-scripts regardless of score, then descends score, then preserves input order on equal scores.",
+      "query": "sync",
+      "items": [
+        { "id": "builtin-a", "label": "Sync", "icon": "script" },
+        { "id": "script-a", "label": "Sync", "icon": "script", "source": "script" },
+        { "id": "builtin-b", "label": "Sync", "icon": "script" },
+        { "id": "script-b", "label": "Sync", "icon": "script", "source": "script" }
+      ],
+      "overrides": {},
+      "expected": {
+        "order": ["script-a", "script-b", "builtin-a", "builtin-b"],
+        "rows": [
+          {
+            "id": "script-a",
+            "label": "Sync",
+            "aliasRank": null,
+            "highlight": {
+              "query": "sync",
+              "text": "Sync",
+              "positions": [0, 1, 2, 3],
+              "segments": [{ "text": "Sync", "matched": true }]
+            }
+          },
+          {
+            "id": "script-b",
+            "label": "Sync",
+            "aliasRank": null,
+            "highlight": {
+              "query": "sync",
+              "text": "Sync",
+              "positions": [0, 1, 2, 3],
+              "segments": [{ "text": "Sync", "matched": true }]
+            }
+          },
+          {
+            "id": "builtin-a",
+            "label": "Sync",
+            "aliasRank": null,
+            "highlight": {
+              "query": "sync",
+              "text": "Sync",
+              "positions": [0, 1, 2, 3],
+              "segments": [{ "text": "Sync", "matched": true }]
+            }
+          },
+          {
+            "id": "builtin-b",
+            "label": "Sync",
+            "aliasRank": null,
+            "highlight": {
+              "query": "sync",
+              "text": "Sync",
+              "positions": [0, 1, 2, 3],
+              "segments": [{ "text": "Sync", "matched": true }]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "pin-bonus-ordering",
+      "description": "Pinned override adds +10, flipping equal-label rows; unpinned equal rows keep input order.",
+      "query": "tick",
+      "items": [
+        { "id": "tick-a", "label": "Tick", "icon": "script" },
+        { "id": "tick-b", "label": "Tick", "icon": "script" },
+        { "id": "tick-c", "label": "Tick", "icon": "script" }
+      ],
+      "overrides": { "tick-b": { "pinned": true } },
+      "expected": {
+        "order": ["tick-b", "tick-a", "tick-c"],
+        "rows": [
+          {
+            "id": "tick-b",
+            "label": "Tick",
+            "aliasRank": null,
+            "highlight": {
+              "query": "tick",
+              "text": "Tick",
+              "positions": [0, 1, 2, 3],
+              "segments": [{ "text": "Tick", "matched": true }]
+            }
+          },
+          {
+            "id": "tick-a",
+            "label": "Tick",
+            "aliasRank": null,
+            "highlight": {
+              "query": "tick",
+              "text": "Tick",
+              "positions": [0, 1, 2, 3],
+              "segments": [{ "text": "Tick", "matched": true }]
+            }
+          },
+          {
+            "id": "tick-c",
+            "label": "Tick",
+            "aliasRank": null,
+            "highlight": {
+              "query": "tick",
+              "text": "Tick",
+              "positions": [0, 1, 2, 3],
+              "segments": [{ "text": "Tick", "matched": true }]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "frecency-ordering",
+      "description": "Seeded frecency adds capped boost (frequency + recency); order is frequent-old > recent-once > unseen.",
+      "query": "sync",
+      "items": [
+        { "id": "freq-none", "label": "Sync", "icon": "script" },
+        { "id": "freq-recent", "label": "Sync", "icon": "script" },
+        { "id": "freq-frequent", "label": "Sync", "icon": "script" }
+      ],
+      "overrides": {},
+      "expected": {
+        "order": ["freq-frequent", "freq-recent", "freq-none"],
+        "rows": [
+          {
+            "id": "freq-frequent",
+            "label": "Sync",
+            "aliasRank": null,
+            "highlight": {
+              "query": "sync",
+              "text": "Sync",
+              "positions": [0, 1, 2, 3],
+              "segments": [{ "text": "Sync", "matched": true }]
+            }
+          },
+          {
+            "id": "freq-recent",
+            "label": "Sync",
+            "aliasRank": null,
+            "highlight": {
+              "query": "sync",
+              "text": "Sync",
+              "positions": [0, 1, 2, 3],
+              "segments": [{ "text": "Sync", "matched": true }]
+            }
+          },
+          {
+            "id": "freq-none",
+            "label": "Sync",
+            "aliasRank": null,
+            "highlight": {
+              "query": "sync",
+              "text": "Sync",
+              "positions": [0, 1, 2, 3],
+              "segments": [{ "text": "Sync", "matched": true }]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "frecency-vs-pin-boundary",
+      "description": "Seeded recent-once frecency bonus is about 10.4766, slightly above pin +10, so recent wins over pinned equal-label row.",
+      "query": "sync",
+      "items": [
+        { "id": "pin-only", "label": "Sync", "icon": "script" },
+        { "id": "freq-recent", "label": "Sync", "icon": "script" }
+      ],
+      "overrides": { "pin-only": { "pinned": true } },
+      "expected": {
+        "order": ["freq-recent", "pin-only"],
+        "rows": [
+          {
+            "id": "freq-recent",
+            "label": "Sync",
+            "aliasRank": null,
+            "highlight": {
+              "query": "sync",
+              "text": "Sync",
+              "positions": [0, 1, 2, 3],
+              "segments": [{ "text": "Sync", "matched": true }]
+            }
+          },
+          {
+            "id": "pin-only",
+            "label": "Sync",
+            "aliasRank": null,
+            "highlight": {
+              "query": "sync",
+              "text": "Sync",
+              "positions": [0, 1, 2, 3],
+              "segments": [{ "text": "Sync", "matched": true }]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "unicode-ranking-accented",
+      "description": "Accented exact/prefix/word matches rank using JS lowercasing and UTF-16 positions.",
+      "query": "é",
+      "items": [
+        { "id": "cafe", "label": "Café", "icon": "script" },
+        { "id": "ecole", "label": "ÉCOLE", "icon": "script" },
+        { "id": "eclair", "label": "Éclair", "icon": "script" },
+        { "id": "cafe-plain", "label": "Cafe", "icon": "script" }
+      ],
+      "overrides": {},
+      "expected": {
+        "order": ["ecole", "eclair", "cafe"],
+        "rows": [
+          {
+            "id": "ecole",
+            "label": "ÉCOLE",
+            "aliasRank": null,
+            "highlight": {
+              "query": "é",
+              "text": "ÉCOLE",
+              "positions": [0],
+              "segments": [
+                { "text": "É", "matched": true },
+                { "text": "COLE", "matched": false }
+              ]
+            }
+          },
+          {
+            "id": "eclair",
+            "label": "Éclair",
+            "aliasRank": null,
+            "highlight": {
+              "query": "é",
+              "text": "Éclair",
+              "positions": [0],
+              "segments": [
+                { "text": "É", "matched": true },
+                { "text": "clair", "matched": false }
+              ]
+            }
+          },
+          {
+            "id": "cafe",
+            "label": "Café",
+            "aliasRank": null,
+            "highlight": {
+              "query": "é",
+              "text": "Café",
+              "positions": [3],
+              "segments": [
+                { "text": "Caf", "matched": false },
+                { "text": "é", "matched": true }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "unicode-ranking-cjk",
+      "description": "CJK label exact (+300) beats includes; equal fuzzy ties keep input order.",
+      "query": "设置",
+      "items": [
+        { "id": "system-cjk", "label": "系统设置", "icon": "script" },
+        { "id": "exact-cjk", "label": "设置", "icon": "script" },
+        { "id": "other-cjk", "label": "配置设置", "icon": "script" }
+      ],
+      "overrides": {},
+      "expected": {
+        "order": ["exact-cjk", "system-cjk", "other-cjk"],
+        "rows": [
+          {
+            "id": "exact-cjk",
+            "label": "设置",
+            "aliasRank": null,
+            "highlight": {
+              "query": "设置",
+              "text": "设置",
+              "positions": [0, 1],
+              "segments": [{ "text": "设置", "matched": true }]
+            }
+          },
+          {
+            "id": "system-cjk",
+            "label": "系统设置",
+            "aliasRank": null,
+            "highlight": {
+              "query": "设置",
+              "text": "系统设置",
+              "positions": [2, 3],
+              "segments": [
+                { "text": "系统", "matched": false },
+                { "text": "设置", "matched": true }
+              ]
+            }
+          },
+          {
+            "id": "other-cjk",
+            "label": "配置设置",
+            "aliasRank": null,
+            "highlight": {
+              "query": "设置",
+              "text": "配置设置",
+              "positions": [2, 3],
+              "segments": [
+                { "text": "配置", "matched": false },
+                { "text": "设置", "matched": true }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "unicode-ranking-emoji",
+      "description": "Emoji-bearing label ranks and highlights by UTF-16 code-unit offsets.",
+      "query": "l",
+      "items": [
+        { "id": "rocket-launch", "label": "🚀 Launch", "icon": "script" },
+        { "id": "launch-plain", "label": "Launch", "icon": "script" },
+        { "id": "dark", "label": "Dark", "icon": "script" }
+      ],
+      "overrides": {},
+      "expected": {
+        "order": ["launch-plain", "rocket-launch"],
+        "rows": [
+          {
+            "id": "launch-plain",
+            "label": "Launch",
+            "aliasRank": null,
+            "highlight": {
+              "query": "l",
+              "text": "Launch",
+              "positions": [0],
+              "segments": [
+                { "text": "L", "matched": true },
+                { "text": "aunch", "matched": false }
+              ]
+            }
+          },
+          {
+            "id": "rocket-launch",
+            "label": "🚀 Launch",
+            "aliasRank": null,
+            "highlight": {
+              "query": "l",
+              "text": "🚀 Launch",
+              "positions": [3],
+              "segments": [
+                { "text": "🚀 ", "matched": false },
+                { "text": "L", "matched": true },
+                { "text": "aunch", "matched": false }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "alias-folded-into-search-text",
+      "description": "After applyOverride folds an alias into searchText, buildQueryResults matches the alias text and applies alias bonuses/rank.",
+      "query": "collab",
+      "items": [
+        { "id": "other", "label": "Other", "icon": "script" },
+        { "id": "alias-via-override", "label": "Sync", "icon": "script", "searchText": "Sync collaborate" }
+      ],
+      "overrides": { "alias-via-override": { "alias": "collaborate" } },
+      "expected": {
+        "order": ["alias-via-override"],
+        "rows": [
+          {
+            "id": "alias-via-override",
+            "label": "Sync",
+            "aliasRank": { "tier": 1, "len": 11 },
+            "highlight": {
+              "query": "collab",
+              "text": "Sync",
+              "positions": [],
+              "segments": [{ "text": "Sync", "matched": false }]
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "modeCases": [
+    {
+      "id": "parse-@",
+      "query": "@",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@",
+        "atToken": "@",
+        "atRest": "",
+        "atComplete": false,
+        "atSuggestMode": true,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-@f",
+      "query": "@f",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@f",
+        "atToken": "@f",
+        "atRest": "",
+        "atComplete": false,
+        "atSuggestMode": true,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-@fi",
+      "query": "@fi",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@fi",
+        "atToken": "@fi",
+        "atRest": "",
+        "atComplete": false,
+        "atSuggestMode": true,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-@find",
+      "query": "@find",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@find",
+        "atToken": "@find",
+        "atRest": "",
+        "atComplete": false,
+        "atSuggestMode": true,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-@findx",
+      "query": "@findx",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@findx",
+        "atToken": "@findx",
+        "atRest": "",
+        "atComplete": false,
+        "atSuggestMode": true,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-@find ",
+      "query": "@find ",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@find ",
+        "atToken": "@find",
+        "atRest": "",
+        "atComplete": true,
+        "atSuggestMode": false,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": true,
+        "findQuery": "",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-@find  alpha  ",
+      "query": "@find  alpha  ",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@find  alpha  ",
+        "atToken": "@find",
+        "atRest": " alpha  ",
+        "atComplete": true,
+        "atSuggestMode": false,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": true,
+        "findQuery": "alpha  ",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-@FIND beta",
+      "query": "@FIND beta",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@FIND beta",
+        "atToken": "@find",
+        "atRest": "beta",
+        "atComplete": true,
+        "atSuggestMode": false,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": true,
+        "findQuery": "beta",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-@findx beta",
+      "query": "@findx beta",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@findx beta",
+        "atToken": "@findx",
+        "atRest": "beta",
+        "atComplete": false,
+        "atSuggestMode": true,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-@search ",
+      "query": "@search ",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@search ",
+        "atToken": "@search",
+        "atRest": "",
+        "atComplete": true,
+        "atSuggestMode": false,
+        "folderMode": true,
+        "folderQuery": "",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-@search  vol  ",
+      "query": "@search  vol  ",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@search  vol  ",
+        "atToken": "@search",
+        "atRest": " vol  ",
+        "atComplete": true,
+        "atSuggestMode": false,
+        "folderMode": true,
+        "folderQuery": "vol  ",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-@web ",
+      "query": "@web ",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@web ",
+        "atToken": "@web",
+        "atRest": "",
+        "atComplete": true,
+        "atSuggestMode": false,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": true,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-@web  hello world ",
+      "query": "@web  hello world ",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@web  hello world ",
+        "atToken": "@web",
+        "atRest": " hello world ",
+        "atComplete": true,
+        "atSuggestMode": false,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": true,
+        "webQuery": "hello world",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-@calc ",
+      "query": "@calc ",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@calc ",
+        "atToken": "@calc",
+        "atRest": "",
+        "atComplete": true,
+        "atSuggestMode": false,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": true,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-@calc 6*7",
+      "query": "@calc 6*7",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@calc 6*7",
+        "atToken": "@calc",
+        "atRest": "6*7",
+        "atComplete": true,
+        "atSuggestMode": false,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": true,
+        "calcQuery": "6*7",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-@time ",
+      "query": "@time ",
+      "hasStep": false,
+      "expected": {
+        "atRaw": "@time ",
+        "atToken": "@time",
+        "atRest": "",
+        "atComplete": true,
+        "atSuggestMode": false,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": true,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-plain",
+      "query": "plain",
+      "hasStep": false,
+      "expected": {
+        "atRaw": null,
+        "atToken": null,
+        "atRest": "",
+        "atComplete": false,
+        "atSuggestMode": false,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse- @find leading-space",
+      "query": " @find leading-space",
+      "hasStep": false,
+      "expected": {
+        "atRaw": null,
+        "atToken": null,
+        "atRest": "",
+        "atComplete": false,
+        "atSuggestMode": false,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    },
+    {
+      "id": "parse-with-step-disables-all-modes",
+      "query": "@find alpha",
+      "hasStep": true,
+      "expected": {
+        "atRaw": null,
+        "atToken": null,
+        "atRest": "",
+        "atComplete": false,
+        "atSuggestMode": false,
+        "folderMode": false,
+        "folderQuery": "",
+        "findMode": false,
+        "findQuery": "",
+        "webMode": false,
+        "webQuery": "",
+        "calcMode": false,
+        "calcQuery": "",
+        "timeMode": false,
+        "timeQuery": ""
+      }
+    }
+  ],
+  "matchedItemCases": [
+    {
+      "id": "root-browse-empty-query",
+      "description": "Root empty query returns raw items untouched; provider commands ignored.",
+      "query": "",
+      "rawItems": [
+        {
+          "id": "queue",
+          "label": "Queue Tasks",
+          "icon": "script",
+          "sublabel": "Background jobs",
+          "searchText": "Queue Tasks Background jobs"
+        },
+        {
+          "id": "quick",
+          "label": "Quick Note",
+          "icon": "script",
+          "sublabel": "Scratchpad",
+          "searchText": "Quick Note Scratchpad"
+        },
+        { "id": "settings", "label": "Settings", "icon": "script", "searchText": "Settings Preferences" },
+        { "id": "zzz", "label": "Zzz", "icon": "script", "searchText": "Zzz Impossible" }
+      ],
+      "providerCommands": [{ "id": "prov-ignored", "label": "Provider Ignored", "icon": "app", "source": "builtin" }],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": {
+        "order": ["queue", "quick", "settings", "zzz"],
+        "rows": [
+          {
+            "id": "queue",
+            "label": "Queue Tasks",
+            "sublabel": "Background jobs",
+            "icon": "script",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "",
+              "text": "Queue Tasks",
+              "positions": [],
+              "segments": [{ "text": "Queue Tasks", "matched": false }]
+            }
+          },
+          {
+            "id": "quick",
+            "label": "Quick Note",
+            "sublabel": "Scratchpad",
+            "icon": "script",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "",
+              "text": "Quick Note",
+              "positions": [],
+              "segments": [{ "text": "Quick Note", "matched": false }]
+            }
+          },
+          {
+            "id": "settings",
+            "label": "Settings",
+            "sublabel": null,
+            "icon": "script",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "",
+              "text": "Settings",
+              "positions": [],
+              "segments": [{ "text": "Settings", "matched": false }]
+            }
+          },
+          {
+            "id": "zzz",
+            "label": "Zzz",
+            "sublabel": null,
+            "icon": "script",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "",
+              "text": "Zzz",
+              "positions": [],
+              "segments": [{ "text": "Zzz", "matched": false }]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "root-query-merges-dedupes-and-applies-provider-overrides",
+      "description": "Root query merges raw items then provider commands, keeps first occurrence per id, and applies item overrides to provider commands.",
+      "query": "sync",
+      "rawItems": [
+        { "id": "shared", "label": "Sync Raw", "icon": "script", "source": "script" },
+        { "id": "raw-sync", "label": "Sync Raw Two", "icon": "script", "source": "script" }
+      ],
+      "providerCommands": [
+        { "id": "shared", "label": "Sync Provider Duplicate", "icon": "app", "source": "builtin" },
+        { "id": "provider-sync", "label": "Zed", "icon": "app", "source": "builtin", "aliases": ["synchronize"] },
+        {
+          "id": "provider-alias-override",
+          "label": "Kilo",
+          "icon": "app",
+          "source": "builtin",
+          "description": "sync via override"
+        },
+        { "id": "provider-sync", "label": "Sync Provider Duplicate Second", "icon": "app", "source": "builtin" }
+      ],
+      "overrides": { "provider-alias-override": { "alias": "sync" } },
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": {
+        "order": ["provider-alias-override", "shared", "raw-sync", "provider-sync"],
+        "rows": [
+          {
+            "id": "provider-alias-override",
+            "label": "Kilo",
+            "sublabel": "sync via override",
+            "icon": "app",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "sync",
+              "text": "Kilo",
+              "positions": [],
+              "segments": [{ "text": "Kilo", "matched": false }]
+            }
+          },
+          {
+            "id": "shared",
+            "label": "Sync Raw",
+            "sublabel": null,
+            "icon": "script",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "sync",
+              "text": "Sync Raw",
+              "positions": [0, 1, 2, 3],
+              "segments": [
+                { "text": "Sync", "matched": true },
+                { "text": " Raw", "matched": false }
+              ]
+            }
+          },
+          {
+            "id": "raw-sync",
+            "label": "Sync Raw Two",
+            "sublabel": null,
+            "icon": "script",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "sync",
+              "text": "Sync Raw Two",
+              "positions": [0, 1, 2, 3],
+              "segments": [
+                { "text": "Sync", "matched": true },
+                { "text": " Raw Two", "matched": false }
+              ]
+            }
+          },
+          {
+            "id": "provider-sync",
+            "label": "Zed",
+            "sublabel": null,
+            "icon": "app",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "sync",
+              "text": "Zed",
+              "positions": [],
+              "segments": [{ "text": "Zed", "matched": false }]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "root-query-no-match-fallback-order",
+      "description": "No matches return synthetic web/files/GitHub fallback rows in fixed order with trimmed query.",
+      "query": "  zzz-nothing  ",
+      "rawItems": [{ "id": "settings", "label": "Settings", "icon": "script" }],
+      "providerCommands": [],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": {
+        "order": ["fallback:web", "fallback:files", "fallback:github"],
+        "rows": [
+          {
+            "id": "fallback:web",
+            "label": "Search the web for “zzz-nothing”",
+            "sublabel": null,
+            "icon": "search",
+            "actionLabel": "Open",
+            "dataKind": "web",
+            "highlight": {
+              "query": "zzz-nothing",
+              "text": "Search the web for “zzz-nothing”",
+              "positions": [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30],
+              "segments": [
+                { "text": "Search the web for “", "matched": false },
+                { "text": "zzz-nothing", "matched": true },
+                { "text": "”", "matched": false }
+              ]
+            }
+          },
+          {
+            "id": "fallback:files",
+            "label": "Search files for “zzz-nothing”",
+            "sublabel": null,
+            "icon": "folder",
+            "actionLabel": "Search",
+            "dataKind": "files",
+            "highlight": {
+              "query": "zzz-nothing",
+              "text": "Search files for “zzz-nothing”",
+              "positions": [18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
+              "segments": [
+                { "text": "Search files for “", "matched": false },
+                { "text": "zzz-nothing", "matched": true },
+                { "text": "”", "matched": false }
+              ]
+            }
+          },
+          {
+            "id": "fallback:github",
+            "label": "Search GitHub for “zzz-nothing”",
+            "sublabel": null,
+            "icon": "search",
+            "actionLabel": "Open",
+            "dataKind": "github",
+            "highlight": {
+              "query": "zzz-nothing",
+              "text": "Search GitHub for “zzz-nothing”",
+              "positions": [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29],
+              "segments": [
+                { "text": "Search GitHub for “", "matched": false },
+                { "text": "zzz-nothing", "matched": true },
+                { "text": "”", "matched": false }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "root-query-deduped-provider-only-alias-match",
+      "description": "Provider command alias folded into searchText matches; preserves first occurrence dedupe.",
+      "query": "calc",
+      "rawItems": [],
+      "providerCommands": [
+        { "id": "calc-provider", "label": "Calculator", "icon": "app", "source": "builtin", "aliases": ["math"] },
+        { "id": "calc-provider", "label": "Calculator Duplicate", "icon": "app", "source": "builtin" },
+        { "id": "calculator-2", "label": "Calc Thing", "icon": "app", "source": "builtin" }
+      ],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": {
+        "order": ["calc-provider", "calculator-2"],
+        "rows": [
+          {
+            "id": "calc-provider",
+            "label": "Calculator",
+            "sublabel": null,
+            "icon": "app",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "calc",
+              "text": "Calculator",
+              "positions": [0, 1, 2, 3],
+              "segments": [
+                { "text": "Calc", "matched": true },
+                { "text": "ulator", "matched": false }
+              ]
+            }
+          },
+          {
+            "id": "calculator-2",
+            "label": "Calc Thing",
+            "sublabel": null,
+            "icon": "app",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "calc",
+              "text": "Calc Thing",
+              "positions": [0, 1, 2, 3],
+              "segments": [
+                { "text": "Calc", "matched": true },
+                { "text": " Thing", "matched": false }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "step-query-filters-with-searchtext-or-label-sublabel",
+      "description": "Inside a step, query filters rawItems with fuzzyFilter using searchText ?? label + sublabel; step does not merge providers or rank by root bonuses.",
+      "query": "vol",
+      "rawItems": [
+        {
+          "id": "volume-mixer",
+          "label": "Volume Mixer",
+          "icon": "script",
+          "sublabel": "System",
+          "searchText": "Volume Mixer System"
+        },
+        { "id": "volume-slider", "label": "Volume", "icon": "script", "sublabel": "Audio output" },
+        { "id": "other", "label": "Other", "icon": "script", "sublabel": "Nothing" }
+      ],
+      "providerCommands": [
+        { "id": "provider-ignored", "label": "Volume Provider", "icon": "app", "source": "builtin" }
+      ],
+      "overrides": {},
+      "step": { "id": "tools", "label": "Tools", "placeholder": "Search..." },
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": {
+        "order": ["volume-mixer", "volume-slider"],
+        "rows": [
+          {
+            "id": "volume-mixer",
+            "label": "Volume Mixer",
+            "sublabel": "System",
+            "icon": "script",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "vol",
+              "text": "Volume Mixer",
+              "positions": [0, 1, 2],
+              "segments": [
+                { "text": "Vol", "matched": true },
+                { "text": "ume Mixer", "matched": false }
+              ]
+            }
+          },
+          {
+            "id": "volume-slider",
+            "label": "Volume",
+            "sublabel": "Audio output",
+            "icon": "script",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "vol",
+              "text": "Volume",
+              "positions": [0, 1, 2],
+              "segments": [
+                { "text": "Vol", "matched": true },
+                { "text": "ume", "matched": false }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "step-query-without-searchtext-uses-label-and-sublabel",
+      "description": "Step getter includes label plus sublabel when searchText is undefined.",
+      "query": "scratch",
+      "rawItems": [
+        { "id": "quick", "label": "Quick Note", "icon": "script", "sublabel": "Scratchpad" },
+        { "id": "queue", "label": "Queue Tasks", "icon": "script", "sublabel": "Background jobs" }
+      ],
+      "providerCommands": [],
+      "overrides": {},
+      "step": { "id": "tools", "label": "Tools", "placeholder": "Search..." },
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": {
+        "order": ["quick"],
+        "rows": [
+          {
+            "id": "quick",
+            "label": "Quick Note",
+            "sublabel": "Scratchpad",
+            "icon": "script",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "scratch",
+              "text": "Quick Note",
+              "positions": [],
+              "segments": [{ "text": "Quick Note", "matched": false }]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "folder-mode-uses-searchtext-or-label-sublabel",
+      "description": "@search filters folder items using @search rest trimmed at start; raw ordering feeds fuzzy scores.",
+      "query": "@search vol",
+      "rawItems": [
+        {
+          "id": "file-volume",
+          "label": "volume.txt",
+          "icon": "script",
+          "sublabel": "C:\\Synthetic\\volume.txt",
+          "searchText": "volume.txt C:\\Synthetic\\volume.txt"
+        },
+        { "id": "file-other", "label": "other.txt", "icon": "script", "sublabel": "C:\\Synthetic\\other.txt" }
+      ],
+      "providerCommands": [{ "id": "ignored", "label": "Volume Ignored", "icon": "app", "source": "builtin" }],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": {
+        "order": ["file-volume"],
+        "rows": [
+          {
+            "id": "file-volume",
+            "label": "volume.txt",
+            "sublabel": "C:\\Synthetic\\volume.txt",
+            "icon": "script",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "vol",
+              "text": "volume.txt",
+              "positions": [0, 1, 2],
+              "segments": [
+                { "text": "vol", "matched": true },
+                { "text": "ume.txt", "matched": false }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "find-mode-passthrough",
+      "description": "@find returns rawItems unchanged because global search already ranked them.",
+      "query": "@find alpha",
+      "rawItems": [
+        { "id": "file:1", "label": "alpha.txt", "icon": "script", "sublabel": "C:\\Synthetic\\alpha.txt" },
+        { "id": "file:2", "label": "zeta.txt", "icon": "script" }
+      ],
+      "providerCommands": [],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": {
+        "order": ["file:1", "file:2"],
+        "rows": [
+          {
+            "id": "file:1",
+            "label": "alpha.txt",
+            "sublabel": "C:\\Synthetic\\alpha.txt",
+            "icon": "script",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "alpha",
+              "text": "alpha.txt",
+              "positions": [0, 1, 2, 3, 4],
+              "segments": [
+                { "text": "alpha", "matched": true },
+                { "text": ".txt", "matched": false }
+              ]
+            }
+          },
+          {
+            "id": "file:2",
+            "label": "zeta.txt",
+            "sublabel": null,
+            "icon": "script",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "alpha",
+              "text": "zeta.txt",
+              "positions": [],
+              "segments": [{ "text": "zeta.txt", "matched": false }]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "web-mode-row",
+      "description": "@web non-empty query yields a single web search row.",
+      "query": "@web  hello world ",
+      "rawItems": [
+        {
+          "id": "queue",
+          "label": "Queue Tasks",
+          "icon": "script",
+          "sublabel": "Background jobs",
+          "searchText": "Queue Tasks Background jobs"
+        },
+        {
+          "id": "quick",
+          "label": "Quick Note",
+          "icon": "script",
+          "sublabel": "Scratchpad",
+          "searchText": "Quick Note Scratchpad"
+        },
+        { "id": "settings", "label": "Settings", "icon": "script", "searchText": "Settings Preferences" },
+        { "id": "zzz", "label": "Zzz", "icon": "script", "searchText": "Zzz Impossible" }
+      ],
+      "providerCommands": [],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": {
+        "order": ["web:hello world"],
+        "rows": [
+          {
+            "id": "web:hello world",
+            "label": "Search the web for \"hello world\"",
+            "sublabel": "Opens your browser",
+            "icon": "search",
+            "actionLabel": "Search",
+            "dataKind": null,
+            "highlight": {
+              "query": "",
+              "text": "Search the web for \"hello world\"",
+              "positions": [],
+              "segments": [{ "text": "Search the web for \"hello world\"", "matched": false }]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "web-mode-empty-query",
+      "description": "@web with empty trimmed rest yields no rows.",
+      "query": "@web   ",
+      "rawItems": [
+        {
+          "id": "queue",
+          "label": "Queue Tasks",
+          "icon": "script",
+          "sublabel": "Background jobs",
+          "searchText": "Queue Tasks Background jobs"
+        },
+        {
+          "id": "quick",
+          "label": "Quick Note",
+          "icon": "script",
+          "sublabel": "Scratchpad",
+          "searchText": "Quick Note Scratchpad"
+        },
+        { "id": "settings", "label": "Settings", "icon": "script", "searchText": "Settings Preferences" },
+        { "id": "zzz", "label": "Zzz", "icon": "script", "searchText": "Zzz Impossible" }
+      ],
+      "providerCommands": [],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": { "order": [], "rows": [] }
+    },
+    {
+      "id": "calc-mode-no-list-rows",
+      "description": "@calc yields no list rows (preview only).",
+      "query": "@calc 6*7",
+      "rawItems": [
+        {
+          "id": "queue",
+          "label": "Queue Tasks",
+          "icon": "script",
+          "sublabel": "Background jobs",
+          "searchText": "Queue Tasks Background jobs"
+        },
+        {
+          "id": "quick",
+          "label": "Quick Note",
+          "icon": "script",
+          "sublabel": "Scratchpad",
+          "searchText": "Quick Note Scratchpad"
+        },
+        { "id": "settings", "label": "Settings", "icon": "script", "searchText": "Settings Preferences" },
+        { "id": "zzz", "label": "Zzz", "icon": "script", "searchText": "Zzz Impossible" }
+      ],
+      "providerCommands": [],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": { "order": [], "rows": [] }
+    },
+    {
+      "id": "time-mode-no-list-rows",
+      "description": "@time yields no list rows (preview only).",
+      "query": "@time 4pm bst to est",
+      "rawItems": [
+        {
+          "id": "queue",
+          "label": "Queue Tasks",
+          "icon": "script",
+          "sublabel": "Background jobs",
+          "searchText": "Queue Tasks Background jobs"
+        },
+        {
+          "id": "quick",
+          "label": "Quick Note",
+          "icon": "script",
+          "sublabel": "Scratchpad",
+          "searchText": "Quick Note Scratchpad"
+        },
+        { "id": "settings", "label": "Settings", "icon": "script", "searchText": "Settings Preferences" },
+        { "id": "zzz", "label": "Zzz", "icon": "script", "searchText": "Zzz Impossible" }
+      ],
+      "providerCommands": [],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": { "order": [], "rows": [] }
+    },
+    {
+      "id": "at-suggest-at",
+      "description": "@ alone lists all AT_PREFIXES in declaration order.",
+      "query": "@",
+      "rawItems": [
+        {
+          "id": "queue",
+          "label": "Queue Tasks",
+          "icon": "script",
+          "sublabel": "Background jobs",
+          "searchText": "Queue Tasks Background jobs"
+        },
+        {
+          "id": "quick",
+          "label": "Quick Note",
+          "icon": "script",
+          "sublabel": "Scratchpad",
+          "searchText": "Quick Note Scratchpad"
+        },
+        { "id": "settings", "label": "Settings", "icon": "script", "searchText": "Settings Preferences" },
+        { "id": "zzz", "label": "Zzz", "icon": "script", "searchText": "Zzz Impossible" }
+      ],
+      "providerCommands": [],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": {
+        "order": ["at:@find", "at:@search", "at:@web", "at:@calc", "at:@time"],
+        "rows": [
+          {
+            "id": "at:@find",
+            "label": "@find",
+            "sublabel": "Find files across your computer",
+            "icon": "folder",
+            "actionLabel": "Use",
+            "dataKind": null,
+            "highlight": {
+              "query": "",
+              "text": "@find",
+              "positions": [],
+              "segments": [{ "text": "@find", "matched": false }]
+            }
+          },
+          {
+            "id": "at:@search",
+            "label": "@search",
+            "sublabel": "Search the focused Explorer folder",
+            "icon": "folder",
+            "actionLabel": "Use",
+            "dataKind": null,
+            "highlight": {
+              "query": "",
+              "text": "@search",
+              "positions": [],
+              "segments": [{ "text": "@search", "matched": false }]
+            }
+          },
+          {
+            "id": "at:@web",
+            "label": "@web",
+            "sublabel": "Search the web",
+            "icon": "search",
+            "actionLabel": "Use",
+            "dataKind": null,
+            "highlight": {
+              "query": "",
+              "text": "@web",
+              "positions": [],
+              "segments": [{ "text": "@web", "matched": false }]
+            }
+          },
+          {
+            "id": "at:@calc",
+            "label": "@calc",
+            "sublabel": "Calculate an expression (40+2, 100 usd to eur)",
+            "icon": "calculator",
+            "actionLabel": "Use",
+            "dataKind": null,
+            "highlight": {
+              "query": "",
+              "text": "@calc",
+              "positions": [],
+              "segments": [{ "text": "@calc", "matched": false }]
+            }
+          },
+          {
+            "id": "at:@time",
+            "label": "@time",
+            "sublabel": "Convert time zones (4pm bst to est)",
+            "icon": "clock",
+            "actionLabel": "Use",
+            "dataKind": null,
+            "highlight": {
+              "query": "",
+              "text": "@time",
+              "positions": [],
+              "segments": [{ "text": "@time", "matched": false }]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "at-suggest-partial-f",
+      "description": "@f lists prefixes starting with @f.",
+      "query": "@f",
+      "rawItems": [
+        {
+          "id": "queue",
+          "label": "Queue Tasks",
+          "icon": "script",
+          "sublabel": "Background jobs",
+          "searchText": "Queue Tasks Background jobs"
+        },
+        {
+          "id": "quick",
+          "label": "Quick Note",
+          "icon": "script",
+          "sublabel": "Scratchpad",
+          "searchText": "Quick Note Scratchpad"
+        },
+        { "id": "settings", "label": "Settings", "icon": "script", "searchText": "Settings Preferences" },
+        { "id": "zzz", "label": "Zzz", "icon": "script", "searchText": "Zzz Impossible" }
+      ],
+      "providerCommands": [],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": {
+        "order": ["at:@find"],
+        "rows": [
+          {
+            "id": "at:@find",
+            "label": "@find",
+            "sublabel": "Find files across your computer",
+            "icon": "folder",
+            "actionLabel": "Use",
+            "dataKind": null,
+            "highlight": {
+              "query": "",
+              "text": "@find",
+              "positions": [],
+              "segments": [{ "text": "@find", "matched": false }]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "at-suggest-full-token-without-space",
+      "description": "@find without trailing space is still suggestion mode.",
+      "query": "@find",
+      "rawItems": [
+        {
+          "id": "queue",
+          "label": "Queue Tasks",
+          "icon": "script",
+          "sublabel": "Background jobs",
+          "searchText": "Queue Tasks Background jobs"
+        },
+        {
+          "id": "quick",
+          "label": "Quick Note",
+          "icon": "script",
+          "sublabel": "Scratchpad",
+          "searchText": "Quick Note Scratchpad"
+        },
+        { "id": "settings", "label": "Settings", "icon": "script", "searchText": "Settings Preferences" },
+        { "id": "zzz", "label": "Zzz", "icon": "script", "searchText": "Zzz Impossible" }
+      ],
+      "providerCommands": [],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": {
+        "order": ["at:@find"],
+        "rows": [
+          {
+            "id": "at:@find",
+            "label": "@find",
+            "sublabel": "Find files across your computer",
+            "icon": "folder",
+            "actionLabel": "Use",
+            "dataKind": null,
+            "highlight": {
+              "query": "",
+              "text": "@find",
+              "positions": [],
+              "segments": [{ "text": "@find", "matched": false }]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "at-suggest-unknown-prefix",
+      "description": "Unknown partial prefix yields no suggestions.",
+      "query": "@findx",
+      "rawItems": [
+        {
+          "id": "queue",
+          "label": "Queue Tasks",
+          "icon": "script",
+          "sublabel": "Background jobs",
+          "searchText": "Queue Tasks Background jobs"
+        },
+        {
+          "id": "quick",
+          "label": "Quick Note",
+          "icon": "script",
+          "sublabel": "Scratchpad",
+          "searchText": "Quick Note Scratchpad"
+        },
+        { "id": "settings", "label": "Settings", "icon": "script", "searchText": "Settings Preferences" },
+        { "id": "zzz", "label": "Zzz", "icon": "script", "searchText": "Zzz Impossible" }
+      ],
+      "providerCommands": [],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": { "order": [], "rows": [] }
+    },
+    {
+      "id": "input-step-no-list-rows",
+      "description": "Input/slider/form and volume mixer steps return no list rows even at root-like query.",
+      "query": "anything",
+      "rawItems": [
+        {
+          "id": "queue",
+          "label": "Queue Tasks",
+          "icon": "script",
+          "sublabel": "Background jobs",
+          "searchText": "Queue Tasks Background jobs"
+        },
+        {
+          "id": "quick",
+          "label": "Quick Note",
+          "icon": "script",
+          "sublabel": "Scratchpad",
+          "searchText": "Quick Note Scratchpad"
+        },
+        { "id": "settings", "label": "Settings", "icon": "script", "searchText": "Settings Preferences" },
+        { "id": "zzz", "label": "Zzz", "icon": "script", "searchText": "Zzz Impossible" }
+      ],
+      "providerCommands": [],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": true, "isSliderStep": false, "isFormStep": false },
+      "expected": { "order": [], "rows": [] }
+    },
+    {
+      "id": "slider-step-no-list-rows",
+      "description": "Slider step returns no list rows.",
+      "query": "anything",
+      "rawItems": [
+        {
+          "id": "queue",
+          "label": "Queue Tasks",
+          "icon": "script",
+          "sublabel": "Background jobs",
+          "searchText": "Queue Tasks Background jobs"
+        },
+        {
+          "id": "quick",
+          "label": "Quick Note",
+          "icon": "script",
+          "sublabel": "Scratchpad",
+          "searchText": "Quick Note Scratchpad"
+        },
+        { "id": "settings", "label": "Settings", "icon": "script", "searchText": "Settings Preferences" },
+        { "id": "zzz", "label": "Zzz", "icon": "script", "searchText": "Zzz Impossible" }
+      ],
+      "providerCommands": [],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": true, "isFormStep": false },
+      "expected": { "order": [], "rows": [] }
+    },
+    {
+      "id": "form-step-no-list-rows",
+      "description": "Form step returns no list rows.",
+      "query": "anything",
+      "rawItems": [
+        {
+          "id": "queue",
+          "label": "Queue Tasks",
+          "icon": "script",
+          "sublabel": "Background jobs",
+          "searchText": "Queue Tasks Background jobs"
+        },
+        {
+          "id": "quick",
+          "label": "Quick Note",
+          "icon": "script",
+          "sublabel": "Scratchpad",
+          "searchText": "Quick Note Scratchpad"
+        },
+        { "id": "settings", "label": "Settings", "icon": "script", "searchText": "Settings Preferences" },
+        { "id": "zzz", "label": "Zzz", "icon": "script", "searchText": "Zzz Impossible" }
+      ],
+      "providerCommands": [],
+      "overrides": {},
+      "step": null,
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": true },
+      "expected": { "order": [], "rows": [] }
+    },
+    {
+      "id": "step-rejects-at-mode-prefix",
+      "description": "@find inside a step is ordinary step query text, not @-mode.",
+      "query": "@find alpha",
+      "rawItems": [
+        { "id": "file:1", "label": "@find alpha", "icon": "script" },
+        { "id": "other", "label": "Other", "icon": "script" }
+      ],
+      "providerCommands": [],
+      "overrides": {},
+      "step": { "id": "tools", "label": "Tools", "placeholder": "Search..." },
+      "flags": { "isInputStep": false, "isSliderStep": false, "isFormStep": false },
+      "expected": {
+        "order": ["file:1"],
+        "rows": [
+          {
+            "id": "file:1",
+            "label": "@find alpha",
+            "sublabel": null,
+            "icon": "script",
+            "actionLabel": null,
+            "dataKind": null,
+            "highlight": {
+              "query": "@find alpha",
+              "text": "@find alpha",
+              "positions": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+              "segments": [{ "text": "@find alpha", "matched": true }]
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "previewCases": [
+    {
+      "id": "calc-preview-6-times-7",
+      "query": "6*7",
+      "params": {
+        "currentStep": null,
+        "query": "@calc 6*7",
+        "calcMode": true,
+        "calcQuery": "6*7",
+        "timeMode": false,
+        "timeQuery": ""
+      },
+      "expected": { "label": "42", "copy": "42" }
+    }
+  ],
+  "frecency": {
+    "nowUtc": "2026-12-19T12:00:00.000Z",
+    "nowMs": 1797681600000,
+    "seed": {
+      "freq-recent": { "visitCount": 1, "lastVisitedAt": 1797681600000 },
+      "freq-frequent": { "visitCount": 200, "lastVisitedAt": 1792497600000 },
+      "freq-none": {},
+      "legacy-entry": { "weight": 4.2, "last": 1795089600000 },
+      "very-frequent": { "visitCount": 500, "lastVisitedAt": 1711281600000 },
+      "cap-over-25": { "visitCount": 100000, "lastVisitedAt": 1797681600000 },
+      "invalid-entry": { "visitCount": "x", "lastVisitedAt": 1797681600000 }
+    },
+    "invalidSeedHandling": "Invalid JSON falls back to empty map; entries lacking both visitCount+lastVisitedAt and weight+last are ignored; legacy weight/last migrates to visitCount=max(1,round(weight)) preserving last timestamp.",
+    "bonuses": [
+      { "id": "freq-recent", "bonus": 10.476550899021625 },
+      { "id": "freq-frequent", "bonus": 16.57596502098324 },
+      { "id": "freq-none", "bonus": 0 },
+      { "id": "legacy-entry", "bonus": 5.361155594820488 },
+      { "id": "very-frequent", "bonus": 19.65912816362166 },
+      { "id": "cap-over-25", "bonus": 25 },
+      { "id": "invalid-entry", "bonus": 0 },
+      { "id": "missing-id", "bonus": 0 }
+    ],
+    "recordUseSequence": {
+      "sequence": ["recordUse(\"recorded-once\")", "recordUse(\"recorded-once\")", "advanceTimersByTime(50)"],
+      "expectedStoredEntry": { "visitCount": 2, "lastVisitedAt": 1797681600000 },
+      "expectedStoredKeysSorted": [
+        "cap-over-25",
+        "freq-frequent",
+        "freq-recent",
+        "legacy-entry",
+        "recorded-once",
+        "very-frequent"
+      ]
+    }
+  }
+}

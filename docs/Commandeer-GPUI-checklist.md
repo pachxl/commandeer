@@ -1,5 +1,9 @@
 # Commandeer · GPUI implementation and parity checklist
 
+Use the [Windows GPUI migration ledger](windows-gpui-ledger.md) for the current
+branch, reference revision and supported scope. The checklist below retains the
+earlier cross-platform audit material.
+
 [Read the full migration plan](./Commandeer-GPUI-migration.md) · Baseline `c93f37a07d85cf100fc5988d0f348efe88992c3f`
 
 **All boxes start open.** This is a work inventory. For each line add the implementing commit, destination symbol or retired behavior, test or recording, target OS and reviewer before checking it. Record an unsupported platform only where the current product already has that limitation. Keep this inventory synchronized with changes during migration.

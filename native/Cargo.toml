@@ -1,0 +1,44 @@
+[package]
+name = "commandeer-gpui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace]
+members = ["crates/core", "crates/files", "crates/preferences", "crates/services", "crates/tools", "crates/update", "crates/windows"]
+exclude = ["crates/preflight", "crates/runtime"]
+
+[target.'cfg(target_os = "windows")'.dependencies]
+anyhow = "1"
+arboard = "3.6"
+async-channel = "2"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+commandeer-core = { path = "crates/core" }
+commandeer-files = { path = "crates/files" }
+commandeer-preferences = { path = "crates/preferences" }
+commandeer-services = { path = "crates/services" }
+commandeer-tools = { path = "crates/tools" }
+commandeer-windows = { path = "crates/windows" }
+global-hotkey = "0.7"
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", default-features = false, features = ["windows-manifest"] }
+gpui_platform_windows = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", default-features = false, features = ["d3d11"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+raw-window-handle = "0.6"
+serde_json = "1"
+unicode-segmentation = "1"
+walkdir = "2"
+windows = { version = "0.62", features = [
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"

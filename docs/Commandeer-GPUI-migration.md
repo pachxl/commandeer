@@ -1,5 +1,9 @@
 # Commandeer · Full GPUI migration plan
 
+For current scope, reference revision and implementation evidence, see the
+[Windows GPUI migration ledger](windows-gpui-ledger.md). This page retains the
+earlier cross-platform proposal as a reference for the detailed contracts.
+
 **Status** Planning only · **Baseline** `perf/palette-snapshots` at `c93f37a07d85cf100fc5988d0f348efe88992c3f` · **Target** Windows x64, Linux x64 (COSMIC/Wayland and existing X11 paths), macOS arm64 and x64
 
 [Open the implementation and parity checklist](./Commandeer-GPUI-checklist.md)
