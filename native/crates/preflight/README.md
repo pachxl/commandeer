@@ -68,7 +68,7 @@ Supported options:
   (must be outside the read-only legacy UDF).
 - `--report FILE` — optional JSON report output. If supplied, write failures
   are nonzero failures. Reports contain only paths, classifications, counts,
-  digests, warnings and error codes/messages — never raw preference values,
+  digests, warnings and error codes — never raw preference values, error text,
   localStorage payloads or clipboard data.
 - `--now-ms MS` — deterministic clock for synthetic tests/diagnostics.
 - `-h`/`--help`, `--version`.
@@ -76,7 +76,9 @@ Supported options:
 Unknown/duplicate options, relative paths and `..` components are rejected.
 Exit code `0` means preflight completed successfully; `1` is an operational
 fail-closed failure; `2` is invalid CLI usage. On any failure the installer must
-abort before mutating the old install.
+abort before mutating the old install. The helper is a Windows GUI-subsystem
+executable so setup never flashes a console window; exit codes and the report
+file are its contract.
 
 ## Accepted app-owned paths
 

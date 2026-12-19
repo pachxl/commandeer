@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 //! `commandeer-preflight.exe`: installer-only fail-closed preflight entrypoint.
 //!
 //! It never compiles or links into the GPUI application. See README.md for the

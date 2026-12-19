@@ -908,7 +908,9 @@ Section "Preflight"
       Call EnsureAppStopped
       ${If} $R8 != 0
         Delete "$PLUGINSDIR\commandeer-preflight.exe"
-        Goto preflight_abort
+        ; A cancelled/blocked process close is not an optional leftover import:
+        ; abort directly without the "install without preferences" prompt.
+        Goto preflight_fatal
       ${EndIf}
 
       DetailPrint "Running migration preflight for existing Commandeer $LegacyVersion at $INSTDIR..."
@@ -921,7 +923,15 @@ Section "Preflight"
       ${EndIf}
       Delete "$PLUGINSDIR\commandeer-preflight.exe"
       ${If} $0 != 0
-        StrCpy $R9 "Migration preflight failed with exit code $0. The existing Commandeer installation was not changed."
+        ; $PLUGINSDIR is removed when setup exits; keep the diagnostic report
+        ; in $TEMP and point the failure message at it.
+        Delete "$TEMP\commandeer-preflight-report.json"
+        CopyFiles /SILENT "$PLUGINSDIR\commandeer-preflight-report.json" "$TEMP"
+        ${If} ${FileExists} "$TEMP\commandeer-preflight-report.json"
+          StrCpy $R9 "Migration preflight failed with exit code $0. The existing Commandeer installation was not changed. Diagnostic report: $TEMP\commandeer-preflight-report.json"
+        ${Else}
+          StrCpy $R9 "Migration preflight failed with exit code $0. The existing Commandeer installation was not changed."
+        ${EndIf}
         Goto preflight_abort
       ${EndIf}
       DetailPrint "Migration preflight succeeded."
@@ -937,6 +947,7 @@ Section "Preflight"
       ${EndIf}
       MessageBox MB_YESNO|MB_ICONEXCLAMATION "$R9$\r$\n$\r$\nInstall Commandeer without the preferences of the earlier version?" /SD IDYES IDYES preflight_done
     ${EndIf}
+  preflight_fatal:
     Call ReportFailure
     Call ResumePreviousApp
     SetErrorLevel ${FAILURE_EXIT_CODE}
