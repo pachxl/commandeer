@@ -1026,6 +1026,7 @@ impl ProviderStep {
             self.placeholder.clone(),
             self.kind.clone(),
         );
+        step.icon = self.icon.clone();
         step.capabilities = self.capabilities();
         step
     }
@@ -1415,4 +1416,16 @@ pub enum FeatureToggle {
     AntigravityUsage,
     SystemStats,
     WebSearch,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_core_step_preserves_provider_step_icon() {
+        let step = ProviderStep::volume_mixer();
+        let core = step.to_core_step();
+        assert_eq!(core.icon.as_deref(), Some("volume"));
+    }
 }
