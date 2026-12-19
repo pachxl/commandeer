@@ -163,11 +163,11 @@ impl Forwarder {
         {
             return Err(InstanceError::Rejected);
         }
-        if !matches!(intent, ActivationIntent::StartScreenshot) {
-            // A shell-started secondary can transfer its foreground right to
-            // the primary. Background launches may have no right to transfer.
-            let _ = unsafe { AllowSetForegroundWindow(server_pid) };
-        }
+        // Transfer the secondary's foreground right to the primary for every
+        // activation, including screenshot capture, whose overlay needs focus.
+        // A shell-started secondary can transfer it; background launches may
+        // have no right to transfer, so this stays best-effort.
+        let _ = unsafe { AllowSetForegroundWindow(server_pid) };
 
         let deadline = Instant::now() + Duration::from_millis(CLIENT_IO_TIMEOUT_MS);
         write_all_pipe(pipe.raw(), &frame, deadline, None, "WriteFile")

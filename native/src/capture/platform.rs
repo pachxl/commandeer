@@ -7,14 +7,16 @@ use std::sync::{
 };
 
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute},
+    System::Threading::{AttachThreadInput, GetCurrentThreadId},
     UI::{
-        Input::KeyboardAndMouse::{VK_LMENU, VK_MENU, VK_RMENU},
+        Input::KeyboardAndMouse::{SetFocus, VK_LMENU, VK_MENU, VK_RMENU},
         WindowsAndMessaging::{
-            CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, HWND_TOPMOST, SC_KEYMENU,
-            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-            WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDPROC,
+            CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetForegroundWindow, GetWindowRect,
+            GetWindowThreadProcessId, HWND_TOPMOST, SC_KEYMENU, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+            SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WM_SYSCHAR, WM_SYSCOMMAND,
+            WM_SYSKEYDOWN, WM_SYSKEYUP, WNDPROC,
         },
     },
 };
@@ -121,11 +123,19 @@ pub fn cloak(id: isize, hidden: bool) -> anyhow::Result<()> {
 /// before the reveal flips the cloak atomically.
 pub fn show_cloaked(id: isize, frame: &DesktopFrame) -> anyhow::Result<()> {
     cloak(id, true)?;
+    crate::window_frame::use_borderless_popup(id)?;
     install_subclass(id);
     let placement = geometry::placement(frame.origin, frame.width, frame.height);
+    let window = HWND(id as *mut _);
+    let target = RECT {
+        left: placement.x,
+        top: placement.y,
+        right: placement.x + placement.width,
+        bottom: placement.y + placement.height,
+    };
     unsafe {
         SetWindowPos(
-            HWND(id as *mut _),
+            window,
             Some(HWND_TOPMOST),
             placement.x,
             placement.y,
@@ -133,15 +143,50 @@ pub fn show_cloaked(id: isize, frame: &DesktopFrame) -> anyhow::Result<()> {
             placement.height,
             SWP_SHOWWINDOW | SWP_NOACTIVATE,
         )?;
+        // SetWindowPos can cross monitors, and GPUI's synchronous
+        // WM_DPICHANGED handler then applies the system-suggested rect over
+        // ours. Re-apply our captured virtual-desktop bounds if that happened.
+        let mut current = RECT::default();
+        GetWindowRect(window, &mut current)?;
+        if current != target {
+            SetWindowPos(
+                window,
+                Some(HWND_TOPMOST),
+                placement.x,
+                placement.y,
+                placement.width,
+                placement.height,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            )?;
+        }
     }
     Ok(())
+}
+
+fn set_foreground(window: HWND) {
+    unsafe {
+        if SetForegroundWindow(window).as_bool() {
+            return;
+        }
+        let current_thread = GetCurrentThreadId();
+        let foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        if foreground_thread != 0
+            && foreground_thread != current_thread
+            && AttachThreadInput(current_thread, foreground_thread, true).as_bool()
+        {
+            let _ = SetForegroundWindow(window);
+            let _ = AttachThreadInput(current_thread, foreground_thread, false);
+        }
+    }
 }
 
 pub fn reveal(id: isize) {
     if let Err(error) = cloak(id, false) {
         eprintln!("screenshot reveal: {error:#}");
     }
+    let window = HWND(id as *mut _);
+    set_foreground(window);
     unsafe {
-        let _ = SetForegroundWindow(HWND(id as *mut _));
+        let _ = SetFocus(Some(window));
     }
 }

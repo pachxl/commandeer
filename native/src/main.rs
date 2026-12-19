@@ -44,6 +44,8 @@ mod tray;
 mod usage_panels;
 #[cfg(target_os = "windows")]
 mod views;
+#[cfg(target_os = "windows")]
+mod window_frame;
 
 #[cfg(target_os = "windows")]
 fn main() -> anyhow::Result<()> {

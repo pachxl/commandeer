@@ -113,6 +113,11 @@ impl Overlay {
         let blur = cx.on_blur(&focus, window, |this, _window, cx| {
             this.clear_alt(cx);
         });
+        let view = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = view.update(cx, |this, cx| this.cancel(window, cx));
+            false
+        });
         Self {
             focus,
             frame,
@@ -245,6 +250,23 @@ impl Overlay {
             eprintln!("screenshot show: {error:#}");
             return;
         }
+        // show_cloaked's SetWindowPos synchronously delivers WM_SIZE and
+        // WM_DPICHANGED while the App is borrowed, so GPUI's resize callback
+        // drops its nested update and leaves viewport_size stale. Re-read the
+        // scale factor and content size after this update settles, before the
+        // two-frame reveal is scheduled.
+        window.defer(cx, |window, cx| window.bounds_changed(cx));
+        self.schedule_reveal(window, cx, id, generation, presentation);
+    }
+
+    fn schedule_reveal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        id: isize,
+        generation: u64,
+        presentation: u64,
+    ) {
         let view = cx.entity().downgrade();
         window.on_next_frame(move |window, _| {
             window.on_next_frame(move |_, cx| {
