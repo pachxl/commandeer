@@ -4,7 +4,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use commandeer_core::palette::{CommandSource, ItemPayload, PaletteItem};
 use commandeer_core::ranking::{FrecencyStore, SearchRecord, SearchSource, rank_global_file_items};
@@ -36,8 +37,8 @@ use windows::core::{PCWSTR, w};
 
 use crate::services::{
     AppsBackend, AudioBackend, AutostartBackend, BookmarkBackend, ClipboardBackend,
-    FileSearchBackend, HostServices, MonitorBackend, PreferenceBackend, ProcessBackend,
-    RatesBackend, ShellBackend, SystemClock, WindowsSettingsBackend,
+    ClipboardHandle, FileSearchBackend, HostServices, MonitorBackend, PreferenceBackend,
+    ProcessBackend, RatesBackend, ShellBackend, SystemClock, WindowsSettingsBackend,
 };
 
 struct BridgePreferences {
@@ -301,31 +302,27 @@ impl BookmarkBackend for WindowsBookmarks {
 }
 
 struct WindowsClipboard {
-    paths: AppPaths,
-    db: Mutex<Option<commandeer_services::ClipboardDb>>,
+    handle: ClipboardHandle,
+}
+
+impl WindowsClipboard {
+    fn database(&self) -> Result<commandeer_services::ClipboardDb, String> {
+        self.handle
+            .get()
+            .or_else(|| self.handle.wait(Duration::from_secs(5)))
+            .ok_or_else(|| "clipboard database is unavailable".to_string())
+    }
 }
 
 impl ClipboardBackend for WindowsClipboard {
     fn read_history(&self) -> Result<Vec<ClipboardItem>, String> {
-        let items = {
-            let mut guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_none() {
-                *guard = Some(commandeer_services::ClipboardDb::open(&self.paths)?);
-            }
-            guard
-                .as_ref()
-                .expect("clipboard db")
-                .read_all(commandeer_services::CLIPBOARD_MAX_HISTORY)?
-        };
+        let db = self.database()?;
+        let items = db.read_all(commandeer_services::CLIPBOARD_MAX_HISTORY)?;
         Ok(items.into_iter().map(ClipboardItem::from).collect())
     }
 
     fn clear_history(&self) -> Result<(), String> {
-        let mut guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            *guard = Some(commandeer_services::ClipboardDb::open(&self.paths)?);
-        }
-        guard.as_ref().expect("clipboard db").clear()
+        self.database()?.clear()
     }
 
     fn copy_text(&self, text: &str) -> Result<(), String> {
@@ -438,7 +435,10 @@ struct RealFilesState {
 struct RealFiles {
     paths: AppPaths,
     explorer: ExplorerSession,
-    state: OnceLock<Result<RealFilesState, String>>,
+    /// `None` until the index opens. Failures are never cached, so a later
+    /// search (or the startup warm-up) retries instead of permanently
+    /// disabling indexed search.
+    state: Arc<Mutex<Option<Arc<RealFilesState>>>>,
 }
 
 impl RealFiles {
@@ -446,28 +446,35 @@ impl RealFiles {
         Self {
             paths,
             explorer: ExplorerSession::new(),
-            state: OnceLock::new(),
+            state: Arc::new(Mutex::new(None)),
         }
     }
 
-    fn state(&self) -> Result<&RealFilesState, String> {
-        self.state
-            .get_or_init(|| {
-                let locations = SearchLocations::under_home(self.paths.home_dir.clone());
-                let config = ConfigService::new(self.paths.clone()).load_config();
-                let roots = config.search_paths.unwrap_or_default();
-                let index = FileIndex::open_at(&self.paths.data_dir)?;
-                let watcher =
-                    IndexManager::start_default(index.clone(), locations.collect_roots(&roots))?;
-                Ok(RealFilesState {
-                    search: FileSearchService::new(index, locations),
-                    roots,
-                    watcher,
-                    ready: AtomicBool::new(false),
-                })
-            })
-            .as_ref()
-            .map_err(Clone::clone)
+    fn ensure_state(
+        paths: &AppPaths,
+        slot: &Mutex<Option<Arc<RealFilesState>>>,
+    ) -> Result<Arc<RealFilesState>, String> {
+        let mut guard = slot.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(state) = guard.as_ref() {
+            return Ok(Arc::clone(state));
+        }
+        let locations = SearchLocations::under_home(paths.home_dir.clone());
+        let config = ConfigService::new(paths.clone()).load_config();
+        let roots = config.search_paths.unwrap_or_default();
+        let index = FileIndex::open_at(&paths.data_dir)?;
+        let watcher = IndexManager::start_default(index.clone(), locations.collect_roots(&roots))?;
+        let built = Arc::new(RealFilesState {
+            search: FileSearchService::new(index, locations),
+            roots,
+            watcher,
+            ready: AtomicBool::new(false),
+        });
+        *guard = Some(Arc::clone(&built));
+        Ok(built)
+    }
+
+    fn state(&self) -> Result<Arc<RealFilesState>, String> {
+        Self::ensure_state(&self.paths, &self.state)
     }
 }
 
@@ -512,7 +519,12 @@ fn ranked_files(results: Vec<FileResult>, query: &str) -> Vec<PaletteItem> {
 
 impl FileSearchBackend for RealFiles {
     fn indexed(&self, query: &str) -> Option<Result<Vec<PaletteItem>, String>> {
-        let state = self.state().ok()?;
+        // Never wait for startup/index work here: return None so the engine can
+        // fall back to the debounced global search (Everything/walk).
+        let state = {
+            let guard = self.state.try_lock().ok()?;
+            guard.as_ref().map(Arc::clone)?
+        };
         while let Ok(event) = state.watcher.try_recv_event() {
             if let IndexEvent::Ready {
                 scan_error: None, ..
@@ -529,11 +541,24 @@ impl FileSearchBackend for RealFiles {
     }
 
     fn global(&self, query: &str) -> Result<Vec<PaletteItem>, String> {
-        let state = self.state()?;
-        state
-            .search
-            .search_files(query, &state.roots)
-            .map(|results| ranked_files(results, query))
+        match self.state() {
+            Ok(state) => state
+                .search
+                .search_files(query, &state.roots)
+                .map(|results| ranked_files(results, query)),
+            Err(error) => {
+                // The index failed to open; keep @find useful with the
+                // Everything -> walk fallback instead of caching failure.
+                eprintln!("file index unavailable for search: {error}");
+                let locations = SearchLocations::under_home(self.paths.home_dir.clone());
+                let roots = ConfigService::new(self.paths.clone())
+                    .load_config()
+                    .search_paths
+                    .unwrap_or_default();
+                let results = commandeer_files::fallback_file_search(query, &roots, &locations);
+                Ok(ranked_files(results, query))
+            }
+        }
     }
 
     fn capture_folder(&self, hwnd: Option<isize>) {
@@ -566,13 +591,29 @@ impl FileSearchBackend for RealFiles {
             })
             .collect())
     }
+
+    fn warm(&self) {
+        let paths = self.paths.clone();
+        let slot = Arc::clone(&self.state);
+        let _ = std::thread::Builder::new()
+            .name("commandeer-file-index-warm".into())
+            .spawn(move || {
+                if let Err(error) = Self::ensure_state(&paths, &slot) {
+                    eprintln!("file index unavailable at startup: {error}");
+                }
+            });
+    }
 }
 
 impl HostServices {
     /// Build the real Windows service set for the given (isolated or production)
     /// profile paths. No profile files are read until a request occurs. The app
     /// supplies `autostart`, which is bound to its profile identity.
-    pub fn windows(paths: AppPaths, autostart: Arc<dyn AutostartBackend>) -> Self {
+    pub fn windows(
+        paths: AppPaths,
+        autostart: Arc<dyn AutostartBackend>,
+        clipboard: ClipboardHandle,
+    ) -> Self {
         let local_app_data = paths
             .cache_dir
             .parent()
@@ -598,10 +639,7 @@ impl HostServices {
             apps: Arc::new(WindowsApps),
             shell: Arc::new(WindowsShell),
             bookmarks: Arc::new(WindowsBookmarks { service: bookmarks }),
-            clipboard: Arc::new(WindowsClipboard {
-                paths: paths.clone(),
-                db: Mutex::new(None),
-            }),
+            clipboard: Arc::new(WindowsClipboard { handle: clipboard }),
             processes: Arc::new(WindowsProcesses),
             audio: Arc::new(WindowsAudio),
             monitors: Arc::new(WindowsMonitors),
@@ -612,5 +650,27 @@ impl HostServices {
             files: Arc::new(RealFiles::new(paths)),
             clock: Arc::new(SystemClock),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_files_index_failure_is_retried_and_never_cached() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = AppPaths::isolated(root.path());
+        std::fs::create_dir_all(paths.data_dir.parent().unwrap()).unwrap();
+        std::fs::write(&paths.data_dir, b"not a directory").unwrap();
+        let slot = Mutex::new(None);
+        assert!(RealFiles::ensure_state(&paths, &slot).is_err());
+        assert!(slot.lock().unwrap().is_none());
+        std::fs::remove_file(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let state = RealFiles::ensure_state(&paths, &slot).expect("retry opens the index");
+        assert!(slot.lock().unwrap().is_some());
+        drop(state);
+        *slot.lock().unwrap() = None;
     }
 }

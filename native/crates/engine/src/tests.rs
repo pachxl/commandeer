@@ -520,7 +520,6 @@ impl World {
 
 fn describe_ui(request: &UiRequest) -> String {
     match request {
-        UiRequest::Confirm { options, .. } => format!("Confirm:{}", options.message),
         UiRequest::SetGlobalHotkey { .. } => "SetGlobalHotkey".into(),
         UiRequest::SetScreenshotHotkey { .. } => "SetScreenshotHotkey".into(),
         UiRequest::SetCommandHotkey { command_id, .. } => format!("SetCommandHotkey:{command_id}"),
@@ -546,9 +545,6 @@ fn describe_ui(request: &UiRequest) -> String {
 
 fn reply_ui(request: UiRequest, accept: bool) {
     match request {
-        UiRequest::Confirm { reply, .. } => {
-            let _ = reply.send(accept);
-        }
         UiRequest::PasteToPrevious { reply, .. } => {
             let _ = reply.send(accept);
         }
@@ -580,7 +576,6 @@ struct Harness {
     state: PaletteState,
     ui_log: Vec<String>,
     held_ui: Vec<UiRequest>,
-    hold_confirm: bool,
     hold_previews: bool,
     catalog_revision: u64,
     provider_completions: Vec<(RequestId, Result<usize, String>)>,
@@ -599,7 +594,6 @@ impl Harness {
             state: initial_state(),
             ui_log: Vec::new(),
             held_ui: Vec::new(),
-            hold_confirm: false,
             hold_previews: false,
             catalog_revision: 0,
             provider_completions: Vec::new(),
@@ -632,7 +626,6 @@ impl Harness {
             EngineEvent::UiRequest(request) => {
                 self.ui_log.push(describe_ui(&request));
                 let hold = match &request {
-                    UiRequest::Confirm { .. } => self.hold_confirm,
                     UiRequest::PreviewTheme { .. } => self.hold_previews,
                     _ => false,
                 };
@@ -720,15 +713,6 @@ impl Harness {
         reply_ui(request, accept);
     }
 
-    fn reply_held_confirm(&mut self, accept: bool) {
-        let index = self
-            .held_ui
-            .iter()
-            .position(|request| matches!(request, UiRequest::Confirm { .. }))
-            .expect("held confirm");
-        self.reply_held(index, accept);
-    }
-
     fn reply_held_preview(&mut self) -> String {
         let index = self
             .held_ui
@@ -764,7 +748,6 @@ fn blocked_confirm_does_not_delay_provider_search() {
         .push(process(7, "demo.exe"));
     let mut harness = Harness::new(world.services());
     harness.wait_catalog();
-    harness.hold_confirm = true;
 
     let snapshot = harness.snapshot();
     harness.dispatch(vec![Effect::RunCommandAction {
@@ -774,11 +757,8 @@ fn blocked_confirm_does_not_delay_provider_search() {
         no_close: false,
     }]);
     harness.pump_until(Duration::from_secs(2), |h| {
-        h.held_ui
-            .iter()
-            .any(|request| matches!(request, UiRequest::Confirm { .. }))
+        h.state.confirmation.pending.is_some()
     });
-    assert!(harness.state.confirmation.pending.is_some());
 
     let session = harness.state.session_id;
     harness.dispatch(vec![Effect::SearchProviders {
@@ -804,14 +784,12 @@ fn blocked_confirm_does_not_delay_provider_search() {
             .all(|(request, _)| *request != RequestId::new(1)),
         "blocked confirmation must not complete the action"
     );
-    assert!(
-        harness
-            .held_ui
-            .iter()
-            .any(|r| matches!(r, UiRequest::Confirm { .. }))
-    );
+    assert!(harness.state.confirmation.pending.is_some());
 
-    harness.reply_held_confirm(false);
+    harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::ResolveConfirm { accepted: false },
+    );
     harness.pump_until(Duration::from_secs(2), |h| {
         h.operation_completions
             .iter()
@@ -900,10 +878,12 @@ fn slider_changes_coalesce_to_newest_and_always_deliver_final_value() {
         "volume:devices"
     );
 
+    let shown = harness.engine.view_model(&harness.state);
     assert!(
         harness
             .engine
-            .handle_key(&mut harness.state, KeyEvent::new(Key::Enter))
+            .handle_key(&mut harness.state, KeyEvent::new(Key::Enter), &shown)
+            .handled
     );
     harness.pump_until(Duration::from_secs(2), |h| {
         h.state
@@ -956,10 +936,12 @@ fn push_child_item(harness: &mut Harness, step_id: &str, item_id: &str) {
             index: index as i64,
         },
     );
+    let shown = harness.engine.view_model(&harness.state);
     assert!(
         harness
             .engine
-            .handle_key(&mut harness.state, KeyEvent::new(Key::Enter))
+            .handle_key(&mut harness.state, KeyEvent::new(Key::Enter), &shown)
+            .handled
     );
 }
 
