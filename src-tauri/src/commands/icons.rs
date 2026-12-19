@@ -314,7 +314,7 @@ mod win {
                 DIB_RGB_COLORS,
             );
             if lines != 0 {
-                if bgra.chunks_exact(4).all(|px| px[3] == 0) {
+                if bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
                     let mut mask = vec![0u8; count * 4];
                     let mut mask_bmi = BITMAPINFO {
                         bmiHeader: header,
@@ -330,12 +330,12 @@ mod win {
                             &mut mask_bmi,
                             DIB_RGB_COLORS,
                         ) != 0;
-                    for (i, px) in bgra.chunks_exact_mut(4).enumerate() {
+                    for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         px[3] = if mask_ok && mask[i * 4] != 0 { 0 } else { 255 };
                     }
                 }
                 let mut rgba = Vec::with_capacity(count * 4);
-                for px in bgra.chunks_exact(4) {
+                for px in bgra.as_chunks::<4>().0 {
                     rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
                 }
                 result = Some(encode_png(width as u32, height as u32, &rgba));
@@ -399,13 +399,13 @@ mod win {
             return None;
         }
 
-        if bgra.chunks_exact(4).all(|px| px[3] == 0) {
-            for px in bgra.chunks_exact_mut(4) {
+        if bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+            for px in bgra.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
         }
         let mut rgba = Vec::with_capacity(count * 4);
-        for px in bgra.chunks_exact(4) {
+        for px in bgra.as_chunks::<4>().0 {
             rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
         }
         Some(encode_png(width as u32, height as u32, &rgba))
