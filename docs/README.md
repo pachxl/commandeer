@@ -9,6 +9,7 @@ each page links to the modules that implement the behavior it describes.
 
 For the Windows-only GPUI branch, start with the [current responsiveness and visual refinement plan](windows-gpui-refinement.md).
 The [unified search plan](windows-gpui-unified-search.md) covers natural queries, ranking, contextual files and safe activation.
+The [local search plan](windows-gpui-local-search.md) covers instant matching, file indexing and optional on-device content search.
 See also the [migration ledger](windows-gpui-ledger.md),
 [current state and next steps](windows-gpui-handoff.md) and
 [input, redraw and resize performance plan](windows-gpui-performance.md).
