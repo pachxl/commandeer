@@ -45,12 +45,31 @@ const LIMIT_TRACK_H: f32 = 4.0;
 const LIMIT_ROW_H: f32 = LIMIT_HEADER_H + LIMIT_HEADER_GAP + LIMIT_TRACK_H;
 const LIMIT_GAP: f32 = 10.0;
 
+#[cfg(test)]
 const RATE_NOTICE_H: f32 = 2.0 + MONO_10_LINE + 2.0;
+#[cfg(test)]
 const ERROR_NOTICE_H: f32 = 4.0 + 15.0 + 4.0;
+#[cfg(test)]
 const EMPTY_NOTICE_H: f32 = 4.0 + MONO_11_LINE + 4.0;
 const CREDITS_H: f32 = MONO_10_LINE;
 
 const STATS_PANEL_H: f32 = PANEL_CHROME + PANEL_HEADER_H + LIMIT_HEADER_GAP + LIMIT_TRACK_H;
+
+// Layout heights are reserved from panel visibility alone so text, limit or
+// notice updates after reveal never resize the palette window. Two limit rows
+// cover the standard Claude/Codex/Antigravity panels; extra content scrolls
+// inside the fixed panel box instead of changing the window height.
+const CLAUDE_PANEL_H: f32 =
+    PANEL_CHROME + PANEL_HEADER_H + PANEL_GAP + LIMIT_ROW_H * 2.0 + LIMIT_GAP;
+const CODEX_PANEL_H: f32 = PANEL_CHROME
+    + PANEL_HEADER_H
+    + PANEL_GAP
+    + LIMIT_ROW_H * 2.0
+    + LIMIT_GAP
+    + PANEL_GAP
+    + CREDITS_H;
+const ANTIGRAVITY_PANEL_H: f32 =
+    PANEL_CHROME + PANEL_HEADER_H + PANEL_GAP + LIMIT_ROW_H * 2.0 + LIMIT_GAP;
 
 const TRACK_BG: Rgba = Rgba {
     r: 1.0,
@@ -396,6 +415,7 @@ fn stat_cells(stats: Option<&SystemStats>) -> Vec<StatCellView> {
     ]
 }
 
+#[cfg(test)]
 fn panel_height(children: &[f32]) -> f32 {
     if children.is_empty() {
         return 0.0;
@@ -405,6 +425,7 @@ fn panel_height(children: &[f32]) -> f32 {
         + PANEL_GAP * (children.len().saturating_sub(1)) as f32
 }
 
+#[cfg(test)]
 fn limits_height(count: usize) -> f32 {
     if count == 0 {
         return 0.0;
@@ -412,6 +433,7 @@ fn limits_height(count: usize) -> f32 {
     LIMIT_ROW_H * count as f32 + LIMIT_GAP * (count - 1) as f32
 }
 
+#[cfg(test)]
 fn claude_height(view: &ClaudeView) -> f32 {
     let mut children = vec![PANEL_HEADER_H];
     if !view.limits.is_empty() {
@@ -426,6 +448,7 @@ fn claude_height(view: &ClaudeView) -> f32 {
     panel_height(&children)
 }
 
+#[cfg(test)]
 fn codex_height(view: &CodexView) -> f32 {
     let mut children = vec![PANEL_HEADER_H];
     if !view.limits.is_empty() {
@@ -446,6 +469,7 @@ fn codex_height(view: &CodexView) -> f32 {
     panel_height(&children)
 }
 
+#[cfg(test)]
 fn antigravity_height(view: &AntigravityView) -> f32 {
     let mut children = vec![PANEL_HEADER_H];
     if !view.limits.is_empty() {
@@ -1299,14 +1323,14 @@ fn next_rate_notice_change_at(until: u64, now: u64) -> Option<u64> {
 
 fn views_height(views: &Views) -> f32 {
     let mut height = 0.0;
-    if let Some(view) = &views.claude {
-        height += claude_height(view);
+    if views.claude.is_some() {
+        height += CLAUDE_PANEL_H;
     }
-    if let Some(view) = &views.codex {
-        height += codex_height(view);
+    if views.codex.is_some() {
+        height += CODEX_PANEL_H;
     }
-    if let Some(view) = &views.antigravity {
-        height += antigravity_height(view);
+    if views.antigravity.is_some() {
+        height += ANTIGRAVITY_PANEL_H;
     }
     if views.system_stats.is_some() {
         height += STATS_PANEL_H;
@@ -1528,6 +1552,8 @@ fn render_error_notice(id: &'static str, text: String) -> Stateful<Div> {
 
 fn render_claude(view: &ClaudeView, theme: PaletteTheme) -> Stateful<Div> {
     panel_root("claude-usage-panel", "Claude usage", theme)
+        .h(px(CLAUDE_PANEL_H))
+        .overflow_y_scroll()
         .child(
             div()
                 .flex()
@@ -1554,6 +1580,8 @@ fn render_claude(view: &ClaudeView, theme: PaletteTheme) -> Stateful<Div> {
 
 fn render_codex(view: &CodexView, theme: PaletteTheme) -> Stateful<Div> {
     panel_root("codex-usage-panel", "Codex usage", theme)
+        .h(px(CODEX_PANEL_H))
+        .overflow_y_scroll()
         .child(
             div()
                 .flex()
@@ -1611,6 +1639,8 @@ fn render_codex(view: &CodexView, theme: PaletteTheme) -> Stateful<Div> {
 
 fn render_antigravity(view: &AntigravityView, theme: PaletteTheme) -> Stateful<Div> {
     panel_root("antigravity-usage-panel", "Antigravity usage", theme)
+        .h(px(ANTIGRAVITY_PANEL_H))
+        .overflow_y_scroll()
         .child(
             div()
                 .flex()
@@ -2003,6 +2033,93 @@ mod tests {
         assert_eq!(claude_height(&with_notices), 19.0 + 13.0 + 8.0 + 16.0);
 
         assert_eq!(STATS_PANEL_H, 40.0);
+    }
+
+    #[test]
+    fn layout_height_tracks_visible_panels_only() {
+        let limit = LimitView {
+            label: "Current session".into(),
+            percent: 42,
+            reset: String::new(),
+            color: TrafficColor::Blue,
+            description: None,
+        };
+        let loading = Views {
+            claude: Some(ClaudeView {
+                loading: true,
+                limits: Vec::new(),
+                rate_notice: None,
+                error_notice: None,
+            }),
+            codex: Some(CodexView {
+                loading: true,
+                plan: None,
+                limits: Vec::new(),
+                credits: None,
+                rate_notice: None,
+                error_notice: None,
+                empty_notice: false,
+            }),
+            antigravity: Some(AntigravityView {
+                loading: true,
+                limits: Vec::new(),
+                error_notice: None,
+            }),
+            system_stats: Some(StatsView {
+                cells: stat_cells(None),
+            }),
+        };
+        let loaded = Views {
+            claude: Some(ClaudeView {
+                loading: false,
+                limits: vec![limit.clone(), limit.clone()],
+                rate_notice: None,
+                error_notice: None,
+            }),
+            codex: Some(CodexView {
+                loading: false,
+                plan: Some("Plus".into()),
+                limits: vec![limit.clone(), limit.clone()],
+                credits: Some("Credits: 12.50".into()),
+                rate_notice: None,
+                error_notice: None,
+                empty_notice: false,
+            }),
+            antigravity: Some(AntigravityView {
+                loading: false,
+                limits: vec![limit.clone(), limit],
+                error_notice: None,
+            }),
+            system_stats: Some(StatsView {
+                cells: stat_cells(Some(&SystemStats {
+                    cpu: 42.0,
+                    mem_used: 8 * 1024 * 1024 * 1024,
+                    mem_total: 16 * 1024 * 1024 * 1024,
+                    mem_percent: 50.0,
+                    gpu: Some(10.0),
+                })),
+            }),
+        };
+        assert_eq!(views_height(&loading), views_height(&loaded));
+        assert_eq!(
+            views_height(&loaded),
+            CLAUDE_PANEL_H + CODEX_PANEL_H + ANTIGRAVITY_PANEL_H + STATS_PANEL_H
+        );
+        assert_eq!(
+            CLAUDE_PANEL_H,
+            claude_height(&loaded.claude.clone().unwrap())
+        );
+        assert_eq!(CODEX_PANEL_H, codex_height(&loaded.codex.clone().unwrap()));
+        assert_eq!(
+            ANTIGRAVITY_PANEL_H,
+            antigravity_height(&loaded.antigravity.clone().unwrap())
+        );
+        let mut fewer = loaded;
+        fewer.codex = None;
+        assert_eq!(
+            views_height(&fewer),
+            CLAUDE_PANEL_H + ANTIGRAVITY_PANEL_H + STATS_PANEL_H
+        );
     }
 
     #[test]

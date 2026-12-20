@@ -599,6 +599,26 @@ impl Palette {
         self.redraw.footer.clone()
     }
 
+    /// Resolve the opening selection's detail pane before the first layout
+    /// snapshot. Preview/file loads are normally asynchronous, but the pane
+    /// height is part of the window height: letting it arrive after reveal
+    /// grows the window visibly. The load stays bounded (one item, capped text
+    /// preview) so the prepared frame already carries the final geometry.
+    pub(crate) fn preload_detail_for_open(&mut self) {
+        let Some(item) = self
+            .vm
+            .detail_visible
+            .then(|| self.vm.selected_item.clone())
+            .flatten()
+        else {
+            return;
+        };
+        self.detail_item_id = Some(item.id.as_str().to_owned());
+        self.detail_generation = self.detail_generation.wrapping_add(1);
+        self.detail_task = None;
+        self.detail = detail::load_detail(item);
+    }
+
     fn sync_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current_id = if self.vm.detail_visible {
             self.vm.selected_item.as_ref().map(|item| item.id.as_str())

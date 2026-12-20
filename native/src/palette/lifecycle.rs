@@ -273,6 +273,7 @@ impl Palette {
             timing.usage_ms = started.elapsed().as_secs_f64() * 1000.0;
             started = Instant::now();
         }
+        self.preload_detail_for_open();
         self.sync_ui(window, cx);
         #[cfg(test)]
         {

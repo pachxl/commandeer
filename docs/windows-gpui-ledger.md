@@ -83,6 +83,13 @@ ranking, modes and navigation on synthetic data.
   synthetic script commands, all usage panels enabled with synthetic cached
   data, and synthetic services. It reports p50/p95/max for `prepare_open`,
   `finish_open`, each prepare/finish stage and the first `window.draw`.
+- Revealed open geometry is stable: the prepared session resolves the opening
+  selection's bounded detail preview before the first layout snapshot, while
+  usage panel layout heights are reserved from panel visibility so later
+  content updates never resize the window. Covered by
+  `palette::tests::open::open_with_default_synthetic_panels_reveals_at_final_height`,
+  `palette::tests::open::usage_panel_content_update_keeps_opened_height` and
+  `usage_panels::tests::layout_height_tracks_visible_panels_only`.
 - The in-memory desktop capture passed two Escape/cancel cycles and showed a
   changed synthetic fixture on the second capture. The report includes DWM
   visibility and foreground observations. Displayed-frame timing, the saved

@@ -969,6 +969,186 @@ fn prepare_keeps_first_frame_ready_and_finish_starts_polling_without_resize(
     });
 }
 
+fn default_synthetic_panels(prefs: &TestPrefs) {
+    *prefs.features.lock().unwrap() = FeatureFlags::default();
+}
+
+#[gpui::test]
+fn open_with_default_synthetic_panels_reveals_at_final_height(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let stats_calls = Arc::new(AtomicUsize::new(0));
+    let stats_source = {
+        let stats_calls = Arc::clone(&stats_calls);
+        Arc::new(move || {
+            stats_calls.fetch_add(1, Ordering::SeqCst);
+            synthetic_stats()
+        }) as Arc<dyn Fn() -> SystemStats + Send + Sync>
+    };
+    let fixture_dir = tempfile::tempdir().unwrap();
+    let script_path = fixture_dir.path().join("alpha.ps1");
+    std::fs::write(
+        &script_path,
+        "# @vicinae.title Alpha\n# @vicinae.description Synthetic script\n\
+         Write-Output '0123456789012345678901234567890123456789012345678901234567890123456789'\n"
+            .repeat(4),
+    )
+    .unwrap();
+    let script_path = script_path.to_string_lossy().into_owned();
+    let (world, cx) = open_world_with_prefs(
+        cx,
+        vec![
+            script("Alpha", &script_path),
+            script("Beta", "C:/synthetic/beta.ps1"),
+        ],
+        default_synthetic_panels,
+        |init| init.stats_source = Some(stats_source),
+    );
+
+    let mut token = 0;
+    let mut prepared_height = 0;
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            let prepared = match palette.prepare_open(OpenRoute::Open, window, cx) {
+                PrepareOutcome::Prepared(prepared) => prepared,
+                PrepareOutcome::Handled => panic!("expected prepared open"),
+            };
+            token = prepared.token;
+            prepared_height = prepared.height;
+            assert_eq!(prepared.height, palette.geometry.window_height);
+            assert!(
+                palette.detail.preview_text.is_some(),
+                "opening detail content must be loaded before the first layout"
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        stats_calls.load(Ordering::SeqCst),
+        0,
+        "prepare must not start stats polling"
+    );
+
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            assert!(palette.finish_open(token, window, cx));
+        });
+    });
+    assert_eq!(
+        world.view(cx, |palette| palette.geometry.window_height),
+        prepared_height,
+        "finish_open must keep the prepared height"
+    );
+    world.draw(cx);
+    assert!(
+        cx.debug_bounds("palette-detail-pane").is_some(),
+        "the first frame must already paint the detail pane"
+    );
+    let layout_after_first_frame = perf::count(Mark::Layout);
+    let resize_requests_after_first_frame = perf::count(Mark::ResizeRequest);
+    let resize_writes_after_first_frame = perf::count(Mark::ResizeWrite);
+
+    for _ in 0..20 {
+        cx.run_until_parked();
+        if stats_calls.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        cx.executor().advance_clock(Duration::from_millis(1));
+    }
+    assert!(
+        stats_calls.load(Ordering::SeqCst) > 0,
+        "stats polling starts"
+    );
+    world.settle(cx);
+
+    let settled_height = world.view(cx, |palette| palette.geometry.window_height);
+    assert_eq!(
+        settled_height, prepared_height,
+        "late detail/stats updates must not change the opened height"
+    );
+    assert_eq!(
+        perf::count(Mark::Layout),
+        layout_after_first_frame,
+        "late detail/stats updates must not recompute layout after the first frame"
+    );
+    assert_eq!(
+        perf::count(Mark::ResizeRequest),
+        resize_requests_after_first_frame,
+        "late detail/stats updates must not request a resize after the first frame"
+    );
+    assert_eq!(
+        perf::count(Mark::ResizeWrite),
+        resize_writes_after_first_frame,
+        "late detail/stats updates must not write a resize after the first frame"
+    );
+
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.hide_palette(window, cx, false);
+        });
+    });
+}
+
+#[gpui::test]
+fn usage_panel_content_update_keeps_opened_height(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world_with_prefs(
+        cx,
+        vec![script("Alpha", "C:/synthetic/alpha.ps1")],
+        |prefs| {
+            *prefs.features.lock().unwrap() = FeatureFlags {
+                claude_usage: true,
+                system_stats: false,
+                ..FeatureFlags::default()
+            };
+        },
+        open_bench_synthetic_usage,
+    );
+
+    let mut token = 0;
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            let prepared = match palette.prepare_open(OpenRoute::Open, window, cx) {
+                PrepareOutcome::Prepared(prepared) => prepared,
+                PrepareOutcome::Handled => panic!("expected prepared open"),
+            };
+            token = prepared.token;
+        });
+    });
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            assert!(palette.finish_open(token, window, cx));
+        });
+    });
+    world.draw(cx);
+    let opened_height = world.view(cx, |palette| palette.geometry.window_height);
+    let layout_before = perf::count(Mark::Layout);
+    let resize_before = perf::count(Mark::ResizeRequest);
+
+    cx.update(|_, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.usage_panels.update(cx, |panels, cx| {
+                panels.set_test_claude_limit(cx);
+            });
+        });
+    });
+    cx.run_until_parked();
+    world.draw(cx);
+    assert_eq!(
+        world.view(cx, |palette| palette.geometry.window_height),
+        opened_height,
+        "panel content arriving after reveal must not change the window height"
+    );
+    assert_eq!(perf::count(Mark::Layout), layout_before);
+    assert_eq!(perf::count(Mark::ResizeRequest), resize_before);
+
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.hide_palette(window, cx, false);
+            palette.shutdown_resources();
+        });
+    });
+}
+
 fn open_bench_percentiles(label: &str, samples: &mut [f64]) {
     samples.sort_by(|a, b| a.total_cmp(b));
     let percentile = |p: f64| {
