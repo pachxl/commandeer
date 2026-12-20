@@ -3,9 +3,10 @@
 //! finish or roll back. Used by the hotkey bridge and queued intents.
 
 use std::{
+    cell::RefCell,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, ThreadId},
 };
@@ -156,58 +157,87 @@ pub(crate) fn run_open_action(
     }
 }
 
-struct HotkeyInner {
-    thread: ThreadId,
+/// GPUI state stays on the main thread. The callback only ever holds
+/// [`HotkeyBridge`], a small `Send + Sync` token that looks up this
+/// thread-local context, so dropping or sharing the bridge from a hotkey
+/// callback thread never touches the non-atomic `AsyncWindowContext` there.
+struct HotkeyContext {
+    token: u64,
     cx: AsyncWindowContext,
     palette: WeakEntity<Palette>,
     native: Arc<dyn NativeOpen>,
 }
 
-// The hotkey bridge is only ever touched from the main thread after checking
-// `thread`; the lock keeps concurrent/re-entrant callers on the fallback path.
-struct MainThread<T>(T);
+thread_local! {
+    static HOTKEY_CONTEXT: RefCell<Option<HotkeyContext>> = const { RefCell::new(None) };
+}
 
-unsafe impl<T> Send for MainThread<T> {}
+static NEXT_HOTKEY_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) struct HotkeyBridge {
-    inner: Mutex<Option<MainThread<HotkeyInner>>>,
+    token: u64,
+    thread: ThreadId,
 }
 
 impl HotkeyBridge {
+    /// Install the GPUI context in the current (main) thread's storage and
+    /// return the Send token shared with the hotkey callback.
     pub(crate) fn new(
         cx: AsyncWindowContext,
         palette: WeakEntity<Palette>,
         native: Arc<dyn NativeOpen>,
     ) -> Self {
-        Self {
-            inner: Mutex::new(Some(MainThread(HotkeyInner {
-                thread: thread::current().id(),
+        let token = NEXT_HOTKEY_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let thread = thread::current().id();
+        HOTKEY_CONTEXT.with(|slot| {
+            *slot.borrow_mut() = Some(HotkeyContext {
+                token,
                 cx,
                 palette,
                 native,
-            }))),
-        }
+            });
+        });
+        Self { token, thread }
     }
 
+    /// Run the open synchronously only when called on the installing main
+    /// thread. Other threads return false so the hotkey handler queues an
+    /// intent instead. `try_borrow_mut` keeps re-entrant calls on the fallback
+    /// path.
     pub(crate) fn try_route(&self, route: OpenRoute) -> bool {
-        let Ok(mut guard) = self.inner.try_lock() else {
-            return false;
-        };
-        let Some(MainThread(inner)) = guard.as_mut() else {
-            return false;
-        };
-        if thread::current().id() != inner.thread {
+        if thread::current().id() != self.thread {
             return false;
         }
-        let HotkeyInner {
-            cx,
-            palette,
-            native,
-            ..
-        } = inner;
-        matches!(
-            run_open_action(cx, palette, native, route),
-            OpenRunOutcome::Completed | OpenRunOutcome::Handled
-        )
+        HOTKEY_CONTEXT.with(|slot| {
+            let Ok(mut slot) = slot.try_borrow_mut() else {
+                return false;
+            };
+            let Some(context) = slot.as_mut() else {
+                return false;
+            };
+            if context.token != self.token {
+                return false;
+            }
+            matches!(
+                run_open_action(&mut context.cx, &context.palette, &context.native, route),
+                OpenRunOutcome::Completed | OpenRunOutcome::Handled
+            )
+        })
+    }
+
+    /// Remove this token's GPUI context during palette shutdown.
+    pub(crate) fn shutdown(&self) {
+        if thread::current().id() != self.thread {
+            return;
+        }
+        HOTKEY_CONTEXT.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|context| context.token == self.token)
+            {
+                *slot = None;
+            }
+        });
     }
 }

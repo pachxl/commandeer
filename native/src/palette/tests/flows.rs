@@ -5,7 +5,7 @@ use commandeer_core::palette::{
 };
 use gpui::{
     EntityInputHandler, InputPreference, Keystroke, KeystrokeEvent, Modifiers, TestAppContext,
-    point, px,
+    VisualTestContext, point, px,
 };
 
 use super::support::*;
@@ -134,6 +134,263 @@ fn late_result_does_not_retarget_enter_before_paint(cx: &mut TestAppContext) {
         world.shell.opened_paths.lock().unwrap().as_slice(),
         ["C:/old.txt"]
     );
+}
+
+fn keystroke_event(key: &'static str) -> KeystrokeEvent {
+    KeystrokeEvent {
+        keystroke: Keystroke::parse(key).unwrap(),
+        input_preference: InputPreference::KeyBindings,
+        action: None,
+        context_stack: Vec::new(),
+    }
+}
+
+fn open_painted_file_rows(
+    world: &World,
+    cx: &mut VisualTestContext,
+    rows: Vec<commandeer_core::palette::PaletteItem>,
+) {
+    apply(
+        world,
+        cx,
+        PaletteAction::SetQuery {
+            query: "@find report".into(),
+        },
+    );
+    world.wait_until(cx, |palette| !palette.state.loading);
+    apply(
+        world,
+        cx,
+        PaletteAction::SetItems {
+            target: CacheKey::Global,
+            items: rows,
+            preserve_selection: false,
+        },
+    );
+    world.settle(cx);
+}
+
+#[gpui::test]
+fn reorder_before_render_then_enter_runs_painted_identity(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    let a = file_item("C:/painted-a.txt");
+    let b = file_item("C:/painted-b.txt");
+    open_painted_file_rows(&world, cx, vec![b.clone(), a.clone()]);
+
+    cx.simulate_keystrokes("down");
+    world.draw(cx);
+    assert_eq!(world.view(cx, |palette| palette.state.selected_index), 1);
+    assert_eq!(
+        world.view(cx, |palette| palette
+            .shown_vm
+            .selected_item
+            .as_ref()
+            .map(|item| item.id.clone())),
+        Some("file:C:/painted-a.txt".into())
+    );
+
+    // Async events reorder the current rows and leave state.selected_index at
+    // 0 (A in the new order) while the painted selection is still A at index 1.
+    // Handle Enter in the same update before any render can adopt the new VM.
+    let (shown_before, vm_rows, state_index, handled) = cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.on_engine_event(
+                commandeer_engine::EngineEvent::Action(PaletteAction::SetSelection { index: 0 }),
+                window,
+                cx,
+            );
+            palette.on_engine_event(
+                commandeer_engine::EngineEvent::Action(PaletteAction::SetItems {
+                    target: CacheKey::Global,
+                    items: vec![a, b],
+                    preserve_selection: true,
+                }),
+                window,
+                cx,
+            );
+            let shown_before = palette
+                .shown_vm
+                .selected_item
+                .as_ref()
+                .map(|item| item.id.clone());
+            let vm_rows = palette
+                .vm
+                .rows
+                .iter()
+                .map(|row| row.item.label.clone())
+                .collect::<Vec<_>>();
+            let state_index = palette.state.selected_index;
+            let handled = palette.on_keystroke(&keystroke_event("enter"), window, cx);
+            (shown_before, vm_rows, state_index, handled)
+        })
+    });
+    assert_eq!(shown_before, Some("file:C:/painted-a.txt".into()));
+    assert_eq!(vm_rows, ["painted-a.txt", "painted-b.txt"]);
+    assert_eq!(state_index, 0);
+    assert!(handled);
+    world.wait_until(cx, |_| !world.shell.opened_paths.lock().unwrap().is_empty());
+    assert_eq!(
+        world.shell.opened_paths.lock().unwrap().as_slice(),
+        ["C:/painted-a.txt"]
+    );
+}
+
+#[gpui::test]
+fn removed_before_render_then_enter_runs_painted_row(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    let a = file_item("C:/painted-a.txt");
+    let b = file_item("C:/painted-b.txt");
+    open_painted_file_rows(&world, cx, vec![b.clone(), a]);
+
+    cx.simulate_keystrokes("down");
+    world.draw(cx);
+    assert_eq!(world.view(cx, |palette| palette.state.selected_index), 1);
+
+    // The painted selected row is removed, then Enter arrives before render.
+    let (shown_before, vm_rows, state_index, handled) = cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.on_engine_event(
+                commandeer_engine::EngineEvent::Action(PaletteAction::SetItems {
+                    target: CacheKey::Global,
+                    items: vec![b],
+                    preserve_selection: false,
+                }),
+                window,
+                cx,
+            );
+            let shown_before = palette
+                .shown_vm
+                .selected_item
+                .as_ref()
+                .map(|item| item.id.clone());
+            let vm_rows = palette
+                .vm
+                .rows
+                .iter()
+                .map(|row| row.item.label.clone())
+                .collect::<Vec<_>>();
+            let state_index = palette.state.selected_index;
+            let handled = palette.on_keystroke(&keystroke_event("enter"), window, cx);
+            (shown_before, vm_rows, state_index, handled)
+        })
+    });
+    assert_eq!(shown_before, Some("file:C:/painted-a.txt".into()));
+    assert_eq!(vm_rows, ["painted-b.txt"]);
+    assert_eq!(state_index, 0);
+    assert!(handled);
+    world.wait_until(cx, |_| !world.shell.opened_paths.lock().unwrap().is_empty());
+    assert_eq!(
+        world.shell.opened_paths.lock().unwrap().as_slice(),
+        ["C:/painted-a.txt"]
+    );
+}
+
+#[gpui::test]
+fn ctrl_k_before_render_opens_actions_for_painted_row(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    let a = file_item("C:/painted-a.txt");
+    let b = file_item("C:/painted-b.txt");
+    open_painted_file_rows(&world, cx, vec![b.clone(), a.clone()]);
+
+    cx.simulate_keystrokes("down");
+    world.draw(cx);
+    assert_eq!(world.view(cx, |palette| palette.state.selected_index), 1);
+
+    // Reorder to [A, B] while preserving the numeric index 1, which now points
+    // at B even though A was the painted selected row. Open and execute the
+    // action panel in the same update before any render.
+    let (shown_before, state_before, vm_selected, ctrl_k, opened) = cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.on_engine_event(
+                commandeer_engine::EngineEvent::Action(PaletteAction::SetItems {
+                    target: CacheKey::Global,
+                    items: vec![a, b],
+                    preserve_selection: true,
+                }),
+                window,
+                cx,
+            );
+            let shown_before = palette
+                .shown_vm
+                .selected_item
+                .as_ref()
+                .map(|item| item.id.clone());
+            let state_before = palette.state.selected_index;
+            let vm_selected = palette
+                .vm
+                .selected_item
+                .as_ref()
+                .map(|item| item.id.clone());
+            let ctrl_k = palette.on_keystroke(&keystroke_event("ctrl-k"), window, cx);
+            let opened = palette.state.action_panel.open;
+            palette.on_keystroke(&keystroke_event("r"), window, cx);
+            (shown_before, state_before, vm_selected, ctrl_k, opened)
+        })
+    });
+    assert_eq!(shown_before, Some("file:C:/painted-a.txt".into()));
+    assert_eq!(state_before, 1);
+    assert_eq!(vm_selected, Some("file:C:/painted-b.txt".into()));
+    assert!(ctrl_k);
+    assert!(opened, "Ctrl+K must open the action panel");
+    world.wait_until(cx, |_| !world.shell.revealed.lock().unwrap().is_empty());
+    assert_eq!(
+        world.shell.revealed.lock().unwrap().as_slice(),
+        ["C:/painted-a.txt"]
+    );
+}
+
+#[gpui::test]
+fn arrow_before_render_moves_from_painted_selection(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    let a = file_item("C:/painted-a.txt");
+    let b = file_item("C:/painted-b.txt");
+    let c = file_item("C:/painted-c.txt");
+    open_painted_file_rows(&world, cx, vec![b.clone(), c.clone(), a]);
+
+    cx.simulate_keystrokes("down down");
+    world.draw(cx);
+    assert_eq!(world.view(cx, |palette| palette.state.selected_index), 2);
+
+    // Remove the painted selected row; current rows are [B, C] with index 0.
+    // Arrow navigation still moves relative to the painted selection A.
+    let (shown_before, state_before, handled, selected_after) = cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.on_engine_event(
+                commandeer_engine::EngineEvent::Action(PaletteAction::SetItems {
+                    target: CacheKey::Global,
+                    items: vec![b, c],
+                    preserve_selection: false,
+                }),
+                window,
+                cx,
+            );
+            let shown_before = palette
+                .shown_vm
+                .selected_item
+                .as_ref()
+                .map(|item| item.id.clone());
+            let state_before = palette.state.selected_index;
+            let handled = palette.on_keystroke(&keystroke_event("up"), window, cx);
+            let selected_after = palette
+                .vm
+                .selected_item
+                .as_ref()
+                .map(|item| item.id.clone());
+            (shown_before, state_before, handled, selected_after)
+        })
+    });
+    assert_eq!(shown_before, Some("file:C:/painted-a.txt".into()));
+    assert_eq!(state_before, 0);
+    assert!(handled);
+    assert_eq!(selected_after, Some("file:C:/painted-c.txt".into()));
 }
 
 #[gpui::test]

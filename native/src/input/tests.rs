@@ -861,6 +861,248 @@ fn multiline_paste_preserves_newlines(cx: &mut TestAppContext) {
     assert_eq!(text(cx, &input), "one");
 }
 
+fn double_click_word_without_release(
+    cx: &mut VisualTestContext,
+    input: &Entity<TextInput>,
+    offset: usize,
+) {
+    let position = point_for_offset(cx, input, offset);
+    mouse_down(cx, position, 2, Modifiers::default());
+}
+
+fn assert_stored_ranges_valid(cx: &mut VisualTestContext, input: &Entity<TextInput>) {
+    cx.read(|app| {
+        let input = input.read(app);
+        let content = input.query();
+        let check = |name: &str, range: &Range<usize>| {
+            assert!(
+                range.start <= range.end,
+                "{name} reversed {range:?} in {content:?}"
+            );
+            assert!(
+                range.end <= content.len(),
+                "{name} past end {range:?} in {content:?}"
+            );
+            assert!(
+                content.is_char_boundary(range.start) && content.is_char_boundary(range.end),
+                "{name} off char boundary {range:?} in {content:?}"
+            );
+        };
+        check("selected_range", &input.selected_range);
+        if let Some(marked) = &input.marked_range {
+            check("marked_range", marked);
+        }
+        if let Some(DragSelection::Range { start, end }) = input.drag_selection {
+            check("drag_selection", &(start..end));
+        }
+    });
+}
+
+fn assert_drag_cancelled(cx: &mut VisualTestContext, input: &Entity<TextInput>) {
+    cx.read(|app| {
+        let input = input.read(app);
+        assert!(
+            input.drag_selection.is_none(),
+            "drag anchor was not cancelled"
+        );
+        assert!(!input.is_selecting, "mouse selection stayed active");
+    });
+}
+
+fn move_while_dragging_and_type(
+    cx: &mut VisualTestContext,
+    input: &Entity<TextInput>,
+    offset: usize,
+    typed: &str,
+) {
+    draw(cx);
+    assert_drag_cancelled(cx, input);
+    assert_stored_ranges_valid(cx, input);
+    let position = point_for_offset(cx, input, offset);
+    cx.simulate_mouse_move(position, Some(MouseButton::Left), Modifiers::default());
+    draw(cx);
+    assert_stored_ranges_valid(cx, input);
+    cx.simulate_input(typed);
+    draw(cx);
+    assert_stored_ranges_valid(cx, input);
+}
+
+#[gpui::test]
+fn double_click_drag_then_typing_does_not_restore_stale_range(cx: &mut TestAppContext) {
+    let (view, cx) = open_input(cx, 300., false, "alpha beta");
+    let input = input_entity(cx, &view);
+    draw(cx);
+
+    double_click_word_without_release(cx, &input, 7);
+    assert_eq!(selected(cx, &input), 6..10);
+    cx.simulate_input("x");
+    draw(cx);
+    assert_eq!(text(cx, &input), "alpha x");
+    assert_stored_ranges_valid(cx, &input);
+
+    move_while_dragging_and_type(cx, &input, 1, "y");
+    assert_eq!(text(cx, &input), "alpha xy");
+}
+
+#[gpui::test]
+fn double_click_drag_then_paste_does_not_restore_stale_range(cx: &mut TestAppContext) {
+    let (view, cx) = open_input(cx, 300., false, "alpha beta");
+    let input = input_entity(cx, &view);
+    draw(cx);
+
+    double_click_word_without_release(cx, &input, 7);
+    cx.write_to_clipboard(ClipboardItem::new_string("x".to_owned()));
+    cx.simulate_keystrokes("ctrl-v");
+    draw(cx);
+    assert_eq!(text(cx, &input), "alpha x");
+    assert_stored_ranges_valid(cx, &input);
+
+    move_while_dragging_and_type(cx, &input, 1, "y");
+    assert_eq!(text(cx, &input), "alpha xy");
+}
+
+#[gpui::test]
+fn double_click_drag_then_ime_mark_and_unmark_does_not_restore_stale_range(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = open_input(cx, 300., false, "alpha beta");
+    let input = input_entity(cx, &view);
+    draw(cx);
+
+    double_click_word_without_release(cx, &input, 7);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "x", Some(1..1), window, cx);
+        });
+    });
+    draw(cx);
+    assert_eq!(text(cx, &input), "alpha x");
+    assert!(cx.read(|app| input.read(app).composing()));
+    assert_stored_ranges_valid(cx, &input);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| input.unmark_text(window, cx));
+    });
+    draw(cx);
+    assert!(!cx.read(|app| input.read(app).composing()));
+
+    move_while_dragging_and_type(cx, &input, 1, "y");
+    assert_eq!(text(cx, &input), "alpha xy");
+}
+
+#[gpui::test]
+fn double_click_drag_then_ime_mark_delete_does_not_restore_stale_range(cx: &mut TestAppContext) {
+    let (view, cx) = open_input(cx, 300., false, "alpha beta");
+    let input = input_entity(cx, &view);
+    draw(cx);
+
+    double_click_word_without_release(cx, &input, 7);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.replace_and_mark_text_in_range(None, "", None, window, cx);
+        });
+    });
+    draw(cx);
+    assert_eq!(text(cx, &input), "alpha ");
+    assert_stored_ranges_valid(cx, &input);
+
+    move_while_dragging_and_type(cx, &input, 1, "y");
+    assert_eq!(text(cx, &input), "alpha y");
+}
+
+#[gpui::test]
+fn double_click_drag_then_ime_commit_does_not_restore_stale_range(cx: &mut TestAppContext) {
+    let (view, cx) = open_input(cx, 300., false, "alpha beta");
+    let input = input_entity(cx, &view);
+    draw(cx);
+
+    double_click_word_without_release(cx, &input, 7);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.replace_text_in_range(None, "x", window, cx);
+        });
+    });
+    draw(cx);
+    assert_eq!(text(cx, &input), "alpha x");
+    assert_stored_ranges_valid(cx, &input);
+
+    move_while_dragging_and_type(cx, &input, 1, "y");
+    assert_eq!(text(cx, &input), "alpha xy");
+}
+
+#[gpui::test]
+fn double_click_drag_then_undo_and_redo_does_not_restore_stale_range(cx: &mut TestAppContext) {
+    let (view, cx) = open_input(cx, 300., false, "x");
+    let input = input_entity(cx, &view);
+    draw(cx);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.replace_text_in_range(Some(0..1), "alpha beta", window, cx);
+        });
+    });
+    draw(cx);
+    assert_eq!(text(cx, &input), "alpha beta");
+
+    double_click_word_without_release(cx, &input, 7);
+    cx.simulate_keystrokes("ctrl-z");
+    draw(cx);
+    assert_eq!(text(cx, &input), "x");
+    assert_stored_ranges_valid(cx, &input);
+    move_while_dragging_and_type(cx, &input, 1, "y");
+    assert_eq!(text(cx, &input), "xy");
+
+    let (view, cx) = open_input(cx, 300., false, "alpha beta");
+    let input = input_entity(cx, &view);
+    draw(cx);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| {
+            input.replace_text_in_range(Some(0..10), "x", window, cx);
+        });
+    });
+    draw(cx);
+    assert_eq!(text(cx, &input), "x");
+    cx.simulate_keystrokes("ctrl-z");
+    draw(cx);
+    assert_eq!(text(cx, &input), "alpha beta");
+
+    double_click_word_without_release(cx, &input, 7);
+    cx.simulate_keystrokes("ctrl-y");
+    draw(cx);
+    assert_eq!(text(cx, &input), "x");
+    assert_stored_ranges_valid(cx, &input);
+    move_while_dragging_and_type(cx, &input, 1, "y");
+    assert_eq!(text(cx, &input), "xy");
+}
+
+#[gpui::test]
+fn double_click_drag_then_reset_and_set_query_cancel_anchor(cx: &mut TestAppContext) {
+    let (view, cx) = open_input(cx, 300., false, "alpha beta");
+    let input = input_entity(cx, &view);
+    draw(cx);
+
+    double_click_word_without_release(cx, &input, 7);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| input.set_query("x".to_owned(), window, cx));
+    });
+    draw(cx);
+    assert_eq!(text(cx, &input), "x");
+    assert_stored_ranges_valid(cx, &input);
+    move_while_dragging_and_type(cx, &input, 1, "y");
+    assert_eq!(text(cx, &input), "xy");
+
+    let (view, cx) = open_input(cx, 300., false, "alpha beta");
+    let input = input_entity(cx, &view);
+    draw(cx);
+    double_click_word_without_release(cx, &input, 7);
+    cx.update(|window, cx| {
+        input.update(cx, |input, cx| input.reset(window, cx));
+    });
+    draw(cx);
+    assert_eq!(text(cx, &input), "");
+    assert_stored_ranges_valid(cx, &input);
+    move_while_dragging_and_type(cx, &input, 0, "y");
+    assert_eq!(text(cx, &input), "y");
+}
+
 #[gpui::test]
 fn no_op_edits_do_not_notify_observers(cx: &mut TestAppContext) {
     let notifications = Rc::new(Cell::new(0));

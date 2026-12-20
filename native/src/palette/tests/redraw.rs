@@ -585,6 +585,116 @@ fn stale_icon_results_after_hide_are_dropped(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn obsolete_icon_batch_is_cached_without_notify_or_repaint(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    let mut items: Vec<PaletteItem> = (0..4).map(icon_item).collect();
+    items[0].label = "Old Zero".into();
+    items[1].label = "Old One".into();
+    items[2].label = "New Two".into();
+    items[3].label = "New Three".into();
+    show_list_step(&world, cx, "redraw-obsolete-icons", items);
+    let epoch = world.view(cx, |palette| palette.icons.session());
+
+    apply(
+        &world,
+        cx,
+        PaletteAction::SetQuery {
+            query: "old".into(),
+        },
+    );
+    world.draw(cx);
+    world.settle(cx);
+    assert_eq!(
+        world.view(cx, |palette| palette
+            .vm
+            .rows
+            .iter()
+            .map(|row| row.item.id.as_str().to_owned())
+            .collect::<Vec<_>>()),
+        [
+            "file:c:/synthetic/icon-0.exe",
+            "file:c:/synthetic/icon-1.exe"
+        ]
+    );
+
+    let notifications = Rc::new(std::cell::Cell::new(0usize));
+    let counter = Rc::clone(&notifications);
+    cx.update(|_, cx| {
+        cx.observe(&world.palette, move |_, _| {
+            counter.set(counter.get() + 1);
+        })
+        .detach();
+    });
+    let renders_before = count(Mark::RenderStart);
+    let batch = icon_batch(2..4);
+    cx.update(|_, cx| {
+        world.palette.update(cx, |palette, cx| {
+            assert!(palette.apply_icon_results(epoch, batch, cx));
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(notifications.get(), 0, "obsolete icon batch notified");
+    assert_eq!(
+        count(Mark::RenderStart),
+        renders_before,
+        "obsolete icon batch rendered"
+    );
+    assert!(world.view(cx, |palette| {
+        palette.icons.cache_contains_icon(&icon_key(2))
+            && palette.icons.cache_contains_icon(&icon_key(3))
+    }));
+
+    apply(
+        &world,
+        cx,
+        PaletteAction::SetQuery {
+            query: "new".into(),
+        },
+    );
+    world.draw(cx);
+    let icons: Vec<bool> = cx.update(|_, cx| {
+        world.palette.update(cx, |palette, _| {
+            let rows = Arc::clone(&palette.vm.rows);
+            let map = palette.icons.icon_map(&rows);
+            rows.iter()
+                .map(|row| map.contains_key(row.item.id.as_str()))
+                .collect()
+        })
+    });
+    assert_eq!(icons, [true, true]);
+}
+
+#[test]
+fn icon_result_cache_is_quiet_for_other_rows_and_prevents_new_jobs() {
+    let old_rows = view_rows(vec![icon_item(0), icon_item(1)]);
+    let new_rows = view_rows(vec![icon_item(2), icon_item(3)]);
+    let mut loader = icons::IconLoader::new(true);
+    let old_order = vec![0, 1];
+    let _ = loader.icon_map(&old_rows);
+    assert_eq!(loader.take_jobs(&old_rows, &old_order).len(), 2);
+
+    let _ = loader.icon_map(&new_rows);
+    let new_map_before = loader.icon_map(&new_rows);
+    assert!(!loader.cache_result(&icon_key(0), Some(icons::test_icon())));
+    assert!(!loader.cache_result(&icon_key(1), Some(icons::test_icon())));
+    let new_map_after = loader.icon_map(&new_rows);
+    assert!(
+        Rc::ptr_eq(&new_map_before, &new_map_after),
+        "caching icons for other rows invalidated the icon map"
+    );
+
+    let old_map = loader.icon_map(&old_rows);
+    assert!(old_map.contains_key("file:c:/synthetic/icon-0.exe"));
+    assert!(old_map.contains_key("file:c:/synthetic/icon-1.exe"));
+    assert!(
+        loader.take_jobs(&old_rows, &old_order).is_empty(),
+        "cached icons were requested again"
+    );
+}
+
+#[gpui::test]
 fn equal_async_view_model_does_not_repaint(cx: &mut TestAppContext) {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let (world, cx) = open_world(cx, Vec::new());

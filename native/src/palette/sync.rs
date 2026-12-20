@@ -491,12 +491,17 @@ impl Palette {
             return false;
         }
         let count = batch.len() as i64;
+        let mut used = false;
         for (key, icon) in batch {
-            self.icons.insert(&key, icon);
+            used |= self.icons.cache_result(&key, icon);
         }
         perf::mark(Mark::IconBatch, count, 0);
+        if used {
+            cx.notify();
+        }
+        // Results for rows the user already left were cached quietly; only
+        // keys used by displayed rows may repaint the palette.
         self.sync_icons(cx);
-        cx.notify();
         true
     }
 

@@ -24,10 +24,11 @@ use windows::Win32::{
             KEYEVENTF_KEYUP, SendInput, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT, VK_V,
         },
         WindowsAndMessaging::{
-            GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-            GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, IsWindowVisible, LWA_ALPHA, SW_HIDE,
-            SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-            SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, ShowWindow, WS_EX_LAYERED,
+            GWL_EXSTYLE, GetClassNameW, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
+            GetShellWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST,
+            IsWindow, IsWindowVisible, LWA_ALPHA, SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER,
+            SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongW,
+            SetWindowPos, ShowWindow, WS_EX_LAYERED,
         },
     },
 };
@@ -57,7 +58,7 @@ pub fn width_for_scale(scale: f64) -> i32 {
         .max(1.0) as i32
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Foreground {
     window: isize,
     process_id: u32,
@@ -287,6 +288,69 @@ fn hide_window(window_id: isize) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForegroundLocation {
+    None,
+    Desktop,
+    Window { window: isize, process_id: u32 },
+}
+
+/// Rollback restores the captured previous window only while the user has not
+/// moved focus to another application. The palette owning the foreground, the
+/// previous window still owning it, and the desktop/no foreground all qualify.
+fn rollback_should_restore(
+    palette_window: isize,
+    previous: Option<Foreground>,
+    current: ForegroundLocation,
+) -> bool {
+    let Some(previous) = previous else {
+        return false;
+    };
+    match current {
+        ForegroundLocation::None | ForegroundLocation::Desktop => true,
+        ForegroundLocation::Window { window, process_id } => {
+            window == palette_window
+                || (window == previous.window && process_id == previous.process_id)
+        }
+    }
+}
+
+fn is_desktop_window(window: HWND) -> bool {
+    unsafe {
+        if window.0.is_null() || window == GetDesktopWindow() || window == GetShellWindow() {
+            return true;
+        }
+        let mut class_name = [0u16; 32];
+        let len = GetClassNameW(window, &mut class_name).max(0) as usize;
+        if len == 0 {
+            return false;
+        }
+        let name = String::from_utf16_lossy(&class_name[..len.min(class_name.len())]);
+        name.eq_ignore_ascii_case("Progman") || name.eq_ignore_ascii_case("WorkerW")
+    }
+}
+
+fn current_foreground_location() -> ForegroundLocation {
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.0.is_null() {
+            return ForegroundLocation::None;
+        }
+        if is_desktop_window(window) {
+            return ForegroundLocation::Desktop;
+        }
+        let mut process_id = 0;
+        GetWindowThreadProcessId(window, Some(&mut process_id));
+        if process_id == 0 {
+            return ForegroundLocation::None;
+        }
+        ForegroundLocation::Window {
+            window: window.0 as isize,
+            process_id,
+        }
+    }
+}
+
 pub(crate) struct ShellOpen;
 
 impl NativeOpen for ShellOpen {
@@ -312,8 +376,10 @@ impl NativeOpen for ShellOpen {
     }
 
     fn rollback(&self, window_id: isize, previous: Option<Foreground>) {
+        let current = current_foreground_location();
+        let restore = rollback_should_restore(window_id, previous, current);
         hide_window(window_id);
-        if let Some(previous) = previous {
+        if restore && let Some(previous) = previous {
             previous.restore();
         }
     }
@@ -608,6 +674,57 @@ mod tests {
         assert!(transparency_needs_apply(true, None, 12));
         assert!(transparency_needs_apply(true, Some(13), 12));
         assert!(!transparency_needs_apply(true, Some(12), 12));
+    }
+
+    #[test]
+    fn rollback_restores_only_palette_previous_or_desktop() {
+        let previous = Some(Foreground {
+            window: 42,
+            process_id: 7,
+        });
+        let palette = 99;
+        let other = ForegroundLocation::Window {
+            window: 77,
+            process_id: 8,
+        };
+
+        assert!(rollback_should_restore(
+            palette,
+            previous,
+            ForegroundLocation::Window {
+                window: palette,
+                process_id: 9,
+            }
+        ));
+        assert!(rollback_should_restore(
+            palette,
+            previous,
+            ForegroundLocation::Window {
+                window: 42,
+                process_id: 7,
+            }
+        ));
+        // The previous HWND was recycled by another process.
+        assert!(!rollback_should_restore(
+            palette,
+            previous,
+            ForegroundLocation::Window {
+                window: 42,
+                process_id: 8,
+            }
+        ));
+        assert!(rollback_should_restore(
+            palette,
+            previous,
+            ForegroundLocation::None
+        ));
+        assert!(rollback_should_restore(
+            palette,
+            previous,
+            ForegroundLocation::Desktop
+        ));
+        assert!(!rollback_should_restore(palette, previous, other));
+        assert!(!rollback_should_restore(palette, None, other));
     }
 
     #[test]

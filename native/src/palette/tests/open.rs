@@ -301,6 +301,40 @@ fn hotkey_bridge_prepares_then_reveals_and_double_press_toggles(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn hotkey_bridge_off_thread_call_falls_back_and_shutdown_removes_it(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<crate::palette::open::HotkeyBridge>();
+
+    let fake = FakeOpen::new();
+    let (world, cx) = open_world_with_fake(cx, Vec::new(), &fake, |_| {});
+    fake.set_seed(cx.update(|window, _| window.mouse_position()));
+    let runtime = world.view(cx, |palette| Arc::clone(&palette.runtime));
+
+    let worker_runtime = Arc::clone(&runtime);
+    let off_thread = std::thread::spawn(move || worker_runtime.try_hotkey_toggle())
+        .join()
+        .unwrap();
+    assert!(!off_thread, "off-thread hotkey route must fall back");
+    assert!(!world.view(cx, |palette| palette.visible));
+    assert_eq!(fake.reveals(), 0);
+
+    assert!(runtime.try_hotkey_toggle());
+    assert!(world.view(cx, |palette| palette.visible));
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.hide_palette(window, cx, false);
+            palette.shutdown_resources();
+        });
+    });
+    assert!(
+        !runtime.try_hotkey_toggle(),
+        "shutdown must remove the hotkey bridge"
+    );
+    assert_eq!(fake.reveals(), 1);
+}
+
+#[gpui::test]
 fn typing_immediately_after_hotkey_keeps_characters_in_order_once(cx: &mut TestAppContext) {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let fake = FakeOpen::new();

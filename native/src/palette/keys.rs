@@ -136,6 +136,57 @@ impl Palette {
         self.dispatch_key_event(key_event, window, cx)
     }
 
+    /// Resolve the view model handed to the engine for a key event. Async
+    /// updates can advance `vm` (rows and `state.selected_index`) before the
+    /// next paint; keyboard activation and navigation must still start from
+    /// the row identity painted as selected in `shown_vm`.
+    fn keyboard_view_model(&mut self) -> Rc<ViewModel> {
+        if Rc::ptr_eq(&self.shown_vm, &self.vm) {
+            return Rc::clone(&self.shown_vm);
+        }
+        let shown = Rc::clone(&self.shown_vm);
+        let painted_id = shown
+            .selected_item
+            .as_ref()
+            .map(|item| item.id.clone())
+            .or_else(|| {
+                shown
+                    .rows
+                    .get(shown.selected_index)
+                    .map(|row| row.item.id.clone())
+            });
+        if let Some(id) = painted_id.as_ref()
+            && let Some(index) = self.vm.rows.iter().position(|row| row.item.id == *id)
+        {
+            if self.state.selected_index != index {
+                self.state.selected_index = index;
+                self.state.view_generation = self.state.view_generation.wrapping_add(1);
+            }
+            if self.vm.selected_index == index
+                && self
+                    .vm
+                    .selected_item
+                    .as_ref()
+                    .is_some_and(|item| item.id == *id)
+            {
+                return Rc::clone(&self.vm);
+            }
+            return Rc::new(self.engine.view_model(&self.state));
+        }
+        // The painted selection is no longer present in the current rows.
+        // Keep targeting the painted row at its painted index, which is the
+        // row list the engine receives through `shown`.
+        let painted_index = painted_id
+            .as_ref()
+            .and_then(|id| shown.rows.iter().position(|row| row.item.id == *id))
+            .unwrap_or_else(|| shown.selected_index.min(shown.rows.len().saturating_sub(1)));
+        if self.state.selected_index != painted_index {
+            self.state.selected_index = painted_index;
+            self.state.view_generation = self.state.view_generation.wrapping_add(1);
+        }
+        shown
+    }
+
     fn dispatch_key_event(
         &mut self,
         mut key_event: KeyEvent,
@@ -143,7 +194,7 @@ impl Palette {
         cx: &mut Context<Self>,
     ) -> bool {
         perf::mark(Mark::KeyInput, 0, 0);
-        let shown = Rc::clone(&self.shown_vm);
+        let shown = self.keyboard_view_model();
         if matches!(key_event.key, Key::PageUp | Key::PageDown) {
             let (page_size, grid_columns) = self.keyboard_page_size(&shown, window);
             key_event.page_size = page_size;

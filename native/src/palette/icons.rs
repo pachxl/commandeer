@@ -237,7 +237,8 @@ impl IconLoader {
         });
     }
 
-    pub fn insert(&mut self, key: &str, icon: Option<Icon>) {
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, key: &str, icon: Option<Icon>) {
         self.pending.remove(key);
         self.tick = self.tick.wrapping_add(1);
         self.cache.insert(
@@ -250,6 +251,29 @@ impl IconLoader {
         self.revision = self.revision.wrapping_add(1);
         self.map_cache = None;
         self.evict();
+    }
+
+    /// Cache an icon result from a background batch. Results for keys outside
+    /// the current rows are stored quietly so returning to those rows paints
+    /// them without another request; only keys used by current rows invalidate
+    /// the icon map. Returns whether the current rows use `key`.
+    pub(crate) fn cache_result(&mut self, key: &str, icon: Option<Icon>) -> bool {
+        self.pending.remove(key);
+        self.tick = self.tick.wrapping_add(1);
+        self.cache.insert(
+            key.to_owned(),
+            CacheEntry {
+                icon,
+                last_used: self.tick,
+            },
+        );
+        let used = self.visible_keys.contains(key);
+        if used {
+            self.revision = self.revision.wrapping_add(1);
+            self.map_cache = None;
+        }
+        self.evict();
+        used
     }
 
     fn evict(&mut self) {

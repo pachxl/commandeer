@@ -51,6 +51,17 @@ impl RuntimeShared {
         bridge.is_some_and(|bridge| bridge.try_route(OpenRoute::Toggle))
     }
 
+    pub(crate) fn uninstall_hotkey_bridge(&self) {
+        let bridge = self
+            .hotkey_bridge
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(bridge) = bridge {
+            bridge.shutdown();
+        }
+    }
+
     pub fn window_id(&self) -> isize {
         self.window_id.load(Ordering::SeqCst)
     }
