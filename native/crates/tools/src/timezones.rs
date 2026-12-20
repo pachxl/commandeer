@@ -6,6 +6,7 @@
 use jiff::tz::TimeZone;
 
 use crate::format::{is_js_whitespace, js_trim};
+use crate::model::{ToolEffect, ToolSearchCommand, ToolSource};
 use crate::timeutil::{self, ToolsContext, WallParts};
 
 // Abbreviation/city -> IANA zone. Ambiguous abbreviations pick the most common
@@ -273,9 +274,8 @@ pub struct TimeResult {
     pub copy: String,
 }
 
-/// Convert "…[time] [zone] to <zone>". Returns null when the input doesn't
-/// parse as a time conversion.
-pub fn try_time_conversion(input: &str, ctx: &ToolsContext) -> Option<TimeResult> {
+/// Lowercase and split on JS whitespace, mirroring the reference tokenizer.
+fn tokenize(input: &str) -> Vec<String> {
     let lowered = js_trim(input).to_lowercase();
     let mut tokens: Vec<String> = Vec::new();
     let mut current = String::new();
@@ -291,6 +291,13 @@ pub fn try_time_conversion(input: &str, ctx: &ToolsContext) -> Option<TimeResult
     if !current.is_empty() {
         tokens.push(current);
     }
+    tokens
+}
+
+/// Convert "…[time] [zone] to <zone>". Returns null when the input doesn't
+/// parse as a time conversion.
+pub fn try_time_conversion(input: &str, ctx: &ToolsContext) -> Option<TimeResult> {
+    let tokens = tokenize(input);
     let to_idx = tokens.iter().position(|token| token == "to")?;
     if to_idx == tokens.len() - 1 {
         return None;
@@ -353,6 +360,83 @@ pub fn try_time_conversion(input: &str, ctx: &ToolsContext) -> Option<TimeResult
     })
 }
 
+/// Allocation-free check for a standalone `to` token (any case, bounded by JS
+/// whitespace or the string edges). Runs on every keystroke before any
+/// parsing, so ordinary queries never allocate.
+fn has_to_token(query: &str) -> bool {
+    let mut previous: Option<char> = None;
+    let mut chars = query.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if (ch == 't' || ch == 'T')
+            && let Some(&next) = chars.peek()
+            && (next == 'o' || next == 'O')
+        {
+            let before_ok = previous.is_none_or(is_js_whitespace);
+            chars.next();
+            let after_ok = chars.peek().is_none_or(|&c| is_js_whitespace(c));
+            if before_ok && after_ok {
+                return true;
+            }
+            previous = Some('o');
+            continue;
+        }
+        previous = Some(ch);
+    }
+    false
+}
+
+/// Inline search row for a confident time-zone conversion ("4pm bst to est"),
+/// the same inline-answer pattern as the calculator's `125 * 1.2` → `150`.
+///
+/// Returns one row only when the query has an explicit time before `to` and
+/// [`try_time_conversion`] succeeds. Zone-only queries ("pst to gmt",
+/// "paris to london") still convert via `@time` and the Tools converter but
+/// produce no inline row, keeping ordinary searches uncluttered. The
+/// allocation-free [`has_to_token`] check runs first because this is
+/// evaluated on every keystroke.
+pub fn time_conversion_search(query: &str, ctx: &ToolsContext) -> Vec<ToolSearchCommand> {
+    if !has_to_token(query) {
+        return Vec::new();
+    }
+    let tokens = tokenize(query);
+    let Some(to_idx) = tokens.iter().position(|token| token == "to") else {
+        return Vec::new();
+    };
+    // Confident inline answer: the left side must start with an explicit
+    // time, not just zone names (those convert "now" and stay out of search).
+    if parse_time(&tokens[..to_idx]).is_none() {
+        return Vec::new();
+    }
+    let Some(result) = try_time_conversion(query, ctx) else {
+        return Vec::new();
+    };
+    let TimeResult {
+        label,
+        sublabel,
+        copy,
+    } = result;
+    vec![ToolSearchCommand {
+        id: "time:result".to_owned(),
+        label,
+        description: sublabel,
+        icon: "clock".to_owned(),
+        source: ToolSource::Calculator,
+        keywords: vec![query.to_owned()],
+        action: ToolEffect::copy_text(copy),
+    }]
+}
+
+/// Host-path variant of [`time_conversion_search`] using the system clock,
+/// zone and locale. The context (OS time/zone/locale lookups) is only built
+/// when the query contains a `to` token, so ordinary keystrokes stay
+/// allocation-free.
+pub fn time_conversion_search_system(query: &str) -> Vec<ToolSearchCommand> {
+    if !has_to_token(query) {
+        return Vec::new();
+    }
+    time_conversion_search(query, &ToolsContext::system())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,5 +495,68 @@ mod tests {
         assert!(try_time_conversion("25:00 utc to est", &ctx).is_none());
         assert!(try_time_conversion("4:60 utc to est", &ctx).is_none());
         assert!(try_time_conversion("4pm utc to mars", &ctx).is_none());
+    }
+
+    #[test]
+    fn inline_search_shows_confident_conversions() {
+        let ctx = ctx(1_797_681_600_000, "Europe/London");
+
+        let rows = time_conversion_search("4pm bst to est", &ctx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "time:result");
+        assert_eq!(rows[0].label, "11:00 AM EST");
+        assert_eq!(rows[0].description, "4:00 PM GMT → 11:00 AM EST");
+        assert_eq!(rows[0].icon, "clock");
+        assert_eq!(rows[0].source, ToolSource::Calculator);
+        assert_eq!(rows[0].keywords, vec!["4pm bst to est".to_owned()]);
+        assert_eq!(rows[0].action, ToolEffect::copy_text("11:00 AM EST"));
+
+        // No source zone: the local zone (Europe/London) is the source.
+        let rows = time_conversion_search("16:30 to tokyo", &ctx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "time:result");
+        assert_eq!(rows[0].label, "1:30 AM GMT+9");
+        assert_eq!(
+            rows[0].description,
+            "4:30 PM GMT → 1:30 AM GMT+9 (next day)"
+        );
+        assert_eq!(rows[0].action, ToolEffect::copy_text("1:30 AM GMT+9"));
+
+        let rows = time_conversion_search("9am pst to london", &ctx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "5:00 PM GMT");
+        assert_eq!(rows[0].description, "9:00 AM PST → 5:00 PM GMT");
+
+        // Case-insensitive, like `try_time_conversion`; keywords keep the
+        // raw query.
+        let rows = time_conversion_search("4PM BST TO EST", &ctx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "11:00 AM EST");
+        assert_eq!(rows[0].keywords, vec!["4PM BST TO EST".to_owned()]);
+    }
+
+    #[test]
+    fn inline_search_rejects_queries_without_explicit_time() {
+        let ctx = ctx(1_797_681_600_000, "Europe/London");
+        // Zone-only conversions still work via `@time`; they just must not
+        // produce an inline row.
+        assert!(try_time_conversion("pst to gmt", &ctx).is_some());
+        assert!(try_time_conversion("paris to london", &ctx).is_some());
+        for query in [
+            "pst to gmt",
+            "paris to london",
+            "path to file",
+            "back to work",
+            "4pm bst to",
+            "to est",
+            "est",
+            "time",
+            "",
+        ] {
+            assert!(
+                time_conversion_search(query, &ctx).is_empty(),
+                "expected no inline row for {query:?}"
+            );
+        }
     }
 }

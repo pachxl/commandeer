@@ -32,7 +32,10 @@ pub use rates::{
     today_day_from_unix_seconds,
 };
 pub use timeutil::ToolsContext;
-pub use timezones::{TimeResult, resolve_zone, try_time_conversion};
+pub use timezones::{
+    TimeResult, resolve_zone, time_conversion_search, time_conversion_search_system,
+    try_time_conversion,
+};
 pub use tools::{
     CALCULATOR_COMMAND, CALCULATOR_PROVIDER, CALCULATOR_STEP, TIMEZONES_COMMAND, TIMEZONES_STEP,
     TOOLS_PROVIDER, calc_preview, calculator_command, calculator_step_commit,
