@@ -313,7 +313,12 @@ pub fn search_providers_from_snapshot(
                 query,
             ),
             "calculator" => {
-                crate::calculator::calculator_search_commands_with_rates(query, context, rates)
+                let mut rows =
+                    crate::calculator::calculator_search_commands_with_rates(query, context, rates);
+                rows.extend(
+                    crate::calculator::time_conversion_search_commands_with_context(query, context),
+                );
+                rows
             }
             "bookmarks" => {
                 crate::bookmarks::bookmark_search_from(snapshot.bookmarks.unwrap_or(&[]), query)
@@ -397,6 +402,11 @@ pub fn search_provider_rows_from_prepared_snapshot(
                 {
                     rows.push(ProviderSearchRow::owned(command));
                 }
+                for command in
+                    crate::calculator::time_conversion_search_commands_with_context(query, context)
+                {
+                    rows.push(ProviderSearchRow::owned(command));
+                }
             }
             "bookmarks" => {
                 if let Some(bookmarks) = snapshot.bookmarks {
@@ -419,7 +429,12 @@ pub fn search_providers(query: &str, host: &mut dyn ProviderHost) -> Vec<Provide
     for provider in ordered_providers() {
         let result: Result<Vec<ProviderCommand>, String> = match provider.id {
             "processes" => crate::processes::process_search(query, host),
-            "calculator" => crate::calculator::calculator_search_commands(query, host),
+            "calculator" => {
+                crate::calculator::calculator_search_commands(query, host).map(|mut rows| {
+                    rows.extend(crate::calculator::time_conversion_search_commands(query));
+                    rows
+                })
+            }
             "bookmarks" => crate::bookmarks::bookmark_search(query, host),
             _ => Ok(Vec::new()),
         };
@@ -949,6 +964,8 @@ mod tests {
             "HT",
             "100 usd in eur",
             "6*7",
+            "4pm bst to est",
+            "pst to gmt",
             " a ",
         ] {
             let expected = search_providers_from_snapshot(query, &raw, Some(&rates), &context);
@@ -973,6 +990,70 @@ mod tests {
                 .collect();
             assert_eq!(actual_core, expected_core, "core rows differ for {query:?}");
         }
+    }
+
+    #[test]
+    fn prepared_snapshot_search_includes_inline_time_conversion_row() {
+        let context = ToolsContext::new(1_797_681_600_000, "Europe/London");
+        let snapshot = PreparedProviderSearchSnapshot::default();
+
+        let rows = search_provider_rows_from_prepared_snapshot(
+            "4pm bst to est",
+            &snapshot,
+            None,
+            &context,
+        );
+        let ids: Vec<&str> = rows
+            .iter()
+            .map(|row| row.provider_command().id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["time:result"]);
+        let command = rows[0].provider_command();
+        assert_eq!(command.label, "11:00 AM EST");
+        assert_eq!(
+            command.description.as_deref(),
+            Some("4:00 PM GMT → 11:00 AM EST")
+        );
+        assert_eq!(command.icon, "clock");
+        assert_eq!(command.source, Some(CommandSource::Calculator));
+        assert_eq!(command.keywords, vec!["4pm bst to est".to_owned()]);
+        assert_eq!(
+            command.action,
+            Some(CommandAction::CopyText {
+                text: "11:00 AM EST".to_owned(),
+                success_toast: None,
+            })
+        );
+
+        // Zone-only and non-conversion queries produce no inline time row.
+        for query in ["pst to gmt", "paris to london", "back to work", "est"] {
+            let rows =
+                search_provider_rows_from_prepared_snapshot(query, &snapshot, None, &context);
+            assert!(
+                !rows
+                    .iter()
+                    .any(|row| row.provider_command().id == "time:result"),
+                "unexpected time row for {query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_search_includes_inline_time_conversion_row() {
+        let mut host = crate::host::MemoryHost::new();
+        // Both zones are explicit, so the row id is stable regardless of the
+        // real clock the host path reads.
+        let rows = search_providers("4pm bst to est", &mut host);
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["time:result"]);
+        assert!(matches!(
+            rows[0].action,
+            Some(CommandAction::CopyText { .. })
+        ));
+
+        // Zone-only queries convert "now" and stay out of inline search.
+        let rows = search_providers("pst to gmt", &mut host);
+        assert!(!rows.iter().any(|row| row.id == "time:result"));
     }
 
     #[test]

@@ -95,6 +95,30 @@ pub fn calculator_search_commands(
     calculator_search_commands_with_context(query, &context, host)
 }
 
+/// Inline time-zone conversion rows ("4pm bst to est") over a supplied
+/// context, converted with [`tool_search_to_provider`]. Pure: no host calls;
+/// empty unless the query is a confident conversion (explicit time + `to` +
+/// resolvable zones).
+pub fn time_conversion_search_commands_with_context(
+    query: &str,
+    context: &ToolsContext,
+) -> Vec<ProviderCommand> {
+    commandeer_tools::time_conversion_search(query, context)
+        .into_iter()
+        .map(tool_search_to_provider)
+        .collect()
+}
+
+/// System-context variant for the host search path. The system context is
+/// only built when the query contains a `to` token, so ordinary keystrokes
+/// stay allocation-free.
+pub fn time_conversion_search_commands(query: &str) -> Vec<ProviderCommand> {
+    commandeer_tools::time_conversion_search_system(query)
+        .into_iter()
+        .map(tool_search_to_provider)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
