@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use commandeer_engine::{UiReply, UiRequest};
 use commandeer_providers::ToastTone;
-use gpui::{Context, Window};
+use gpui::{Context, Task, Window};
 
 use crate::{
     palette::{HudState, Palette, layout_calc},
@@ -16,6 +16,27 @@ use crate::{
 
 const TOAST_MS: u64 = 2000;
 const HUD_MS: u64 = 1000;
+
+fn schedule_toast_expiry<E: 'static>(
+    cx: &mut Context<E>,
+    is_visible: impl Fn(&E) -> bool + 'static,
+    expire: impl Fn(&mut E) -> bool + 'static,
+) -> Task<()> {
+    let timer = cx
+        .background_executor()
+        .timer(Duration::from_millis(TOAST_MS));
+    cx.spawn(async move |this, cx| {
+        timer.await;
+        let _ = this.update(cx, |this, cx| {
+            if !is_visible(this) {
+                return;
+            }
+            if expire(this) {
+                cx.notify();
+            }
+        });
+    })
+}
 
 impl Palette {
     pub(crate) fn apply_theme_colors(&mut self, theme: PaletteTheme, cx: &mut Context<Self>) {
@@ -40,18 +61,34 @@ impl Palette {
     ) {
         self.next_toast_id = self.next_toast_id.wrapping_add(1);
         let id = self.next_toast_id;
-        self.toasts.push(ToastMessage { id, message, kind });
-        let timer = cx
-            .background_executor()
-            .timer(Duration::from_millis(TOAST_MS));
-        let task = cx.spawn(async move |this, cx| {
-            timer.await;
-            let _ = this.update(cx, |palette, cx| {
-                palette.toasts.retain(|toast| toast.id != id);
-                cx.notify();
-            });
+        self.toasts.push(ToastMessage {
+            id,
+            message,
+            kind,
+            timer: None,
         });
-        task.detach();
+        if !self.visible {
+            return;
+        }
+        let task = schedule_toast_expiry(
+            cx,
+            |palette| palette.visible,
+            move |palette| {
+                let Some(index) = palette.toasts.iter().position(|toast| toast.id == id) else {
+                    return false;
+                };
+                let mut toast = palette.toasts.remove(index);
+                if let Some(timer) = toast.timer.take() {
+                    timer.detach();
+                }
+                true
+            },
+        );
+        if let Some(toast) = self.toasts.iter_mut().rev().find(|toast| toast.id == id) {
+            toast.timer = Some(task);
+        } else {
+            task.detach();
+        }
         cx.notify();
     }
 
@@ -222,7 +259,6 @@ impl Palette {
                     self.hide_palette(window, cx, restore);
                 } else {
                     self.reset_feedback(cx);
-                    cx.notify();
                 }
                 reply.send(());
             }
@@ -244,25 +280,36 @@ impl Palette {
                 icon,
                 reply,
             } => {
+                let changed = self
+                    .hud
+                    .as_ref()
+                    .is_none_or(|hud| hud.message != message || hud.icon != icon);
                 self.hud_generation = self.hud_generation.wrapping_add(1);
                 let generation = self.hud_generation;
                 self.hud = Some(HudState { message, icon });
-                let timer = cx
-                    .background_executor()
-                    .timer(Duration::from_millis(HUD_MS));
-                let task = cx.spawn(async move |this, cx| {
-                    timer.await;
-                    let _ = this.update_in(cx, |palette, window, cx| {
-                        if palette.hud_generation != generation {
-                            return;
-                        }
-                        palette.hud = None;
-                        palette.hide_palette(window, cx, false);
+                if self.visible {
+                    let timer = cx
+                        .background_executor()
+                        .timer(Duration::from_millis(HUD_MS));
+                    let task = cx.spawn(async move |this, cx| {
+                        timer.await;
+                        let _ = this.update_in(cx, |palette, window, cx| {
+                            if !palette.visible
+                                || palette.hud_generation != generation
+                                || palette.hud.is_none()
+                            {
+                                return;
+                            }
+                            palette.hud = None;
+                            palette.hide_palette(window, cx, false);
+                        });
                     });
-                });
-                task.detach();
+                    task.detach();
+                    if changed {
+                        cx.notify();
+                    }
+                }
                 reply.send(());
-                cx.notify();
             }
             UiRequest::StartScreenshot { delay_ms, reply } => {
                 self.start_screenshot(delay_ms, Some(reply), window, cx);
@@ -315,5 +362,115 @@ impl Palette {
                     .detach();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::Cell, rc::Rc, time::Duration};
+
+    use gpui::{App, AppContext, Context, Entity, TestAppContext};
+
+    use super::*;
+
+    struct ToastHost {
+        visible: bool,
+        toasts: Vec<ToastMessage>,
+    }
+
+    impl ToastHost {
+        fn push(&mut self, id: u64, cx: &mut Context<Self>) {
+            self.toasts.push(ToastMessage {
+                id,
+                message: "Saved".into(),
+                kind: ToastKind::Success,
+                timer: None,
+            });
+            if !self.visible {
+                return;
+            }
+            let task = schedule_toast_expiry(
+                cx,
+                |host| host.visible,
+                move |host| {
+                    let Some(index) = host.toasts.iter().position(|toast| toast.id == id) else {
+                        return false;
+                    };
+                    let mut toast = host.toasts.remove(index);
+                    if let Some(timer) = toast.timer.take() {
+                        timer.detach();
+                    }
+                    true
+                },
+            );
+            if let Some(toast) = self.toasts.iter_mut().find(|toast| toast.id == id) {
+                toast.timer = Some(task);
+            }
+            cx.notify();
+        }
+    }
+
+    fn notifications(cx: &mut TestAppContext, entity: &Entity<ToastHost>) -> Rc<Cell<u32>> {
+        let count = Rc::new(Cell::new(0));
+        let counter = count.clone();
+        cx.update(|cx: &mut App| {
+            cx.observe(entity, move |_, _| counter.set(counter.get() + 1))
+                .detach();
+        });
+        count
+    }
+
+    #[gpui::test]
+    fn toast_expiry_notifies_once_and_hidden_toasts_expire_silently(cx: &mut TestAppContext) {
+        let host = cx.update(|cx| {
+            cx.new(|_| ToastHost {
+                visible: true,
+                toasts: Vec::new(),
+            })
+        });
+        let notifies = notifications(cx, &host);
+        host.update(cx, |host, cx| host.push(1, cx));
+        assert_eq!(notifies.get(), 1);
+        notifies.set(0);
+
+        cx.executor().advance_clock(Duration::from_millis(1999));
+        cx.run_until_parked();
+        assert_eq!(cx.read(|app| host.read(app).toasts.len()), 1);
+        assert_eq!(notifies.get(), 0);
+
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(cx.read(|app| host.read(app).toasts.len()), 0);
+        assert_eq!(notifies.get(), 1);
+
+        host.update(cx, |host, cx| host.push(2, cx));
+        notifies.set(0);
+        host.update(cx, |host, _| {
+            host.visible = false;
+            host.toasts.clear();
+        });
+        cx.run_until_parked();
+        notifies.set(0);
+        cx.executor().advance_clock(Duration::from_secs(600));
+        cx.run_until_parked();
+        assert_eq!(notifies.get(), 0, "hidden/cancelled toast must do nothing");
+        assert_eq!(cx.read(|app| host.read(app).toasts.len()), 0);
+    }
+
+    #[gpui::test]
+    fn hidden_toast_push_schedules_no_timer(cx: &mut TestAppContext) {
+        let host = cx.update(|cx| {
+            cx.new(|_| ToastHost {
+                visible: false,
+                toasts: Vec::new(),
+            })
+        });
+        let notifies = notifications(cx, &host);
+        host.update(cx, |host, cx| host.push(3, cx));
+        assert_eq!(notifies.get(), 0);
+        cx.executor().advance_clock(Duration::from_secs(600));
+        cx.run_until_parked();
+        assert_eq!(notifies.get(), 0);
+        assert_eq!(cx.read(|app| host.read(app).toasts.len()), 1);
     }
 }

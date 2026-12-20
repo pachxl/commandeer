@@ -18,12 +18,15 @@ use commandeer_usage::{
 };
 use commandeer_windows::stats::SystemStats;
 use gpui::{
-    AnyView, App, Context, Div, FontWeight, Render, Rgba, Role, SharedString, Stateful, Task,
-    TimedTransformation, Transformation, Window, div, prelude::*, relative, svg,
+    AnyView, App, Context, Div, Entity, FontWeight, Render, Rgba, Role, SharedString, Stateful,
+    Task, TimedTransformation, Transformation, Window, div, prelude::*, relative, svg,
 };
 
 use crate::theme::{PaletteTheme, font_family_mono};
-use crate::views::layout::scaled_px as px;
+use crate::views::{
+    icons::{SPINNER_MAX_FPS, delayed_spinner},
+    layout::scaled_px as px,
+};
 
 const MONO_11_LINE: f32 = 13.0;
 const MONO_10_LINE: f32 = 12.0;
@@ -454,6 +457,44 @@ fn antigravity_height(view: &AntigravityView) -> f32 {
     panel_height(&children)
 }
 
+/// Paint-only display snapshot. It is rendered as a child entity so text/bar
+/// updates invalidate the window without notifying the parent palette's layout
+/// observer; `UsagePanels` only notifies its parent when the panel height
+/// changes.
+struct UsageContent {
+    views: Views,
+    theme: PaletteTheme,
+}
+
+impl Render for UsageContent {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let views = &self.views;
+        div()
+            .id("usage-panels")
+            .debug_selector(|| "usage-panels".into())
+            .flex()
+            .flex_col()
+            .w_full()
+            .font_family(font_family_mono())
+            .text_color(theme.foreground)
+            .children(views.claude.as_ref().map(|view| render_claude(view, theme)))
+            .children(views.codex.as_ref().map(|view| render_codex(view, theme)))
+            .children(
+                views
+                    .antigravity
+                    .as_ref()
+                    .map(|view| render_antigravity(view, theme)),
+            )
+            .children(
+                views
+                    .system_stats
+                    .as_ref()
+                    .map(|view| render_stats(view, theme)),
+            )
+    }
+}
+
 pub struct UsagePanels {
     session: UsageSession,
     stats_source: Arc<dyn Fn() -> SystemStats + Send + Sync>,
@@ -471,6 +512,7 @@ pub struct UsagePanels {
     codex_generation: u64,
     antigravity_generation: u64,
     stats_generation: u64,
+    clock_generation: u64,
     claude_task: Option<Task<()>>,
     codex_task: Option<Task<()>>,
     antigravity_task: Option<Task<()>>,
@@ -478,6 +520,7 @@ pub struct UsagePanels {
     clock_task: Option<Task<()>>,
     stats: Option<SystemStats>,
     last_views: Option<Views>,
+    content: Entity<UsageContent>,
     #[cfg(test)]
     test_claude: Option<ClaudeView>,
 }
@@ -492,7 +535,7 @@ impl UsagePanels {
     }
 
     pub fn new_with(
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
         session: UsageSession,
         stats_source: Arc<dyn Fn() -> SystemStats + Send + Sync>,
     ) -> Self {
@@ -517,6 +560,7 @@ impl UsagePanels {
             codex_generation: 0,
             antigravity_generation: 0,
             stats_generation: 0,
+            clock_generation: 0,
             claude_task: None,
             codex_task: None,
             antigravity_task: None,
@@ -524,10 +568,20 @@ impl UsagePanels {
             clock_task: None,
             stats: None,
             last_views: None,
+            content: cx.new(|_| UsageContent {
+                views: Views {
+                    claude: None,
+                    codex: None,
+                    antigravity: None,
+                    system_stats: None,
+                },
+                theme: PaletteTheme::default(),
+            }),
             #[cfg(test)]
             test_claude: None,
         };
         let initial = panels.views();
+        panels.publish_views(&initial, cx);
         panels.last_views = Some(initial);
         panels
     }
@@ -566,7 +620,7 @@ impl UsagePanels {
             self.activate_stats(cx);
         }
         if self.palette_visible {
-            self.ensure_clock(cx);
+            self.reschedule_clock(cx);
         }
         self.notify_if_changed(cx);
     }
@@ -590,31 +644,40 @@ impl UsagePanels {
             if self.visibility.system_stats {
                 self.activate_stats(cx);
             }
-            self.ensure_clock(cx);
         } else {
             self.deactivate_claude();
             self.deactivate_codex();
             self.deactivate_antigravity();
             self.deactivate_stats();
-            self.clock_task = None;
+            self.cancel_clock();
         }
         self.notify_if_changed(cx);
+        if visible {
+            self.reschedule_clock(cx);
+        }
     }
 
     /// Render synthetic system stats without spawning the polling worker.
     #[cfg(test)]
     pub(crate) fn set_test_system_stats(&mut self, stats: SystemStats, cx: &mut Context<Self>) {
+        let previous_height = self.height();
         self.visibility.system_stats = true;
         self.stats_generation = self.stats_generation.wrapping_add(1);
         self.stats = Some(stats);
-        self.last_views = None;
-        cx.notify();
+        let views = self.views();
+        let height = views_height(&views);
+        self.last_views = Some(views.clone());
+        self.publish_views(&views, cx);
+        if (height - previous_height).abs() > f32::EPSILON {
+            self.notify_parent(cx);
+        }
     }
 
     /// Render a synthetic Claude limit row (including its tooltip path)
     /// without reading credentials or starting a poll worker.
     #[cfg(test)]
     pub(crate) fn set_test_claude_limit(&mut self, cx: &mut Context<Self>) {
+        let previous_height = self.height();
         self.visibility.claude = true;
         self.test_claude = Some(ClaudeView {
             loading: false,
@@ -628,8 +691,13 @@ impl UsagePanels {
             rate_notice: None,
             error_notice: None,
         });
-        self.last_views = None;
-        cx.notify();
+        let views = self.views();
+        let height = views_height(&views);
+        self.last_views = Some(views.clone());
+        self.publish_views(&views, cx);
+        if (height - previous_height).abs() > f32::EPSILON {
+            self.notify_parent(cx);
+        }
     }
 
     pub fn set_theme(&mut self, theme: PaletteTheme, cx: &mut Context<Self>) {
@@ -643,25 +711,17 @@ impl UsagePanels {
             return;
         }
         self.theme = theme;
-        cx.notify();
+        let palette_visible = self.palette_visible;
+        self.content.update(cx, |content, cx| {
+            content.theme = theme;
+            if palette_visible {
+                cx.notify();
+            }
+        });
     }
 
     pub fn height(&self) -> f32 {
-        let views = self.views();
-        let mut height = 0.0;
-        if let Some(view) = &views.claude {
-            height += claude_height(view);
-        }
-        if let Some(view) = &views.codex {
-            height += codex_height(view);
-        }
-        if let Some(view) = &views.antigravity {
-            height += antigravity_height(view);
-        }
-        if views.system_stats.is_some() {
-            height += STATS_PANEL_H;
-        }
-        height
+        views_height(&self.views())
     }
 
     fn views(&self) -> Views {
@@ -779,12 +839,101 @@ impl UsagePanels {
         })
     }
 
-    fn notify_if_changed(&mut self, cx: &mut Context<Self>) {
-        let views = self.views();
-        if self.last_views.as_ref() != Some(&views) {
-            self.last_views = Some(views);
+    fn publish_views(&mut self, views: &Views, cx: &mut Context<Self>) {
+        let visible = self.palette_visible;
+        self.content.update(cx, |content, cx| {
+            if content.views != *views {
+                content.views = views.clone();
+                if visible {
+                    cx.notify();
+                }
+            }
+        });
+    }
+
+    fn notify_parent(&mut self, cx: &mut Context<Self>) {
+        if self.palette_visible {
             cx.notify();
         }
+    }
+
+    fn notify_if_changed(&mut self, cx: &mut Context<Self>) {
+        let views = self.views();
+        if self.last_views.as_ref() == Some(&views) {
+            return;
+        }
+        let previous_height = self
+            .last_views
+            .as_ref()
+            .map(views_height)
+            .unwrap_or_default();
+        let height = views_height(&views);
+        self.last_views = Some(views.clone());
+        self.publish_views(&views, cx);
+        if (height - previous_height).abs() > f32::EPSILON {
+            self.notify_parent(cx);
+        }
+    }
+
+    /// Next moment (Unix ms) at which a displayed reset countdown or rate-limit
+    /// notice changes text.
+    fn next_clock_wake_at(&self, now: u64) -> Option<u64> {
+        if !self.palette_visible {
+            return None;
+        }
+        let mut next = None;
+        if self.visibility.claude {
+            if let Some(cache) = self.session.claude_cache() {
+                for limit in &cache.limits {
+                    merge_deadline(
+                        &mut next,
+                        iso_reset_ms(&limit.resets_at)
+                            .and_then(|target| next_reset_change_at(target, now)),
+                    );
+                }
+            }
+            merge_deadline(
+                &mut next,
+                next_rate_notice_change_at(self.session.claude_rate_limited_until(), now),
+            );
+        }
+        if self.visibility.codex
+            && let Some(cache) = self.session.codex_cache()
+            && let Some(rate_limit) = &cache.data.rate_limit
+        {
+            for window in [&rate_limit.primary_window, &rate_limit.secondary_window]
+                .into_iter()
+                .flatten()
+            {
+                merge_deadline(
+                    &mut next,
+                    window
+                        .reset_at
+                        .filter(|seconds| *seconds != 0)
+                        .and_then(|seconds| next_reset_change_at(seconds as i128 * 1000, now)),
+                );
+            }
+        }
+        if self.visibility.codex {
+            merge_deadline(
+                &mut next,
+                next_rate_notice_change_at(self.session.codex_rate_limited_until(), now),
+            );
+        }
+        if self.visibility.antigravity
+            && let Some(cache) = self.session.antigravity_cache()
+        {
+            for group in &cache.groups {
+                for limit in &group.limits {
+                    merge_deadline(
+                        &mut next,
+                        iso_reset_ms(&limit.resets_at)
+                            .and_then(|target| next_reset_change_at(target, now)),
+                    );
+                }
+            }
+        }
+        next
     }
 
     fn activate_claude(&mut self, cx: &mut Context<Self>) {
@@ -839,6 +988,7 @@ impl UsagePanels {
         self.session.complete_claude(result);
         self.now = self.session.now_ms();
         self.notify_if_changed(cx);
+        self.reschedule_clock(cx);
     }
 
     fn activate_codex(&mut self, cx: &mut Context<Self>) {
@@ -893,6 +1043,7 @@ impl UsagePanels {
         self.session.complete_codex(result);
         self.now = self.session.now_ms();
         self.notify_if_changed(cx);
+        self.reschedule_clock(cx);
     }
 
     fn activate_antigravity(&mut self, cx: &mut Context<Self>) {
@@ -951,6 +1102,7 @@ impl UsagePanels {
         self.session.complete_antigravity(result);
         self.now = self.session.now_ms();
         self.notify_if_changed(cx);
+        self.reschedule_clock(cx);
     }
 
     fn activate_stats(&mut self, cx: &mut Context<Self>) {
@@ -959,26 +1111,31 @@ impl UsagePanels {
         self.stats_task = None;
         let source = self.stats_source.clone();
         let executor = cx.background_executor().clone();
+        let mut last_display = self.stats.as_ref().map(|stats| stat_cells(Some(stats)));
         let task = cx.spawn(async move |this, cx| {
             loop {
                 let source = source.clone();
                 let fetch = executor.spawn(async move { source() });
                 let sampled = fetch.await;
-                let keep = this
-                    .update(cx, |this, cx| {
-                        if this.stats_generation != generation
-                            || !this.palette_visible
-                            || !this.visibility.system_stats
-                        {
-                            return false;
-                        }
-                        this.stats = Some(sampled);
-                        this.notify_if_changed(cx);
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep {
-                    break;
+                let display = stat_cells(Some(&sampled));
+                if last_display.as_ref() != Some(&display) {
+                    last_display = Some(display);
+                    let keep = this
+                        .update(cx, |this, cx| {
+                            if this.stats_generation != generation
+                                || !this.palette_visible
+                                || !this.visibility.system_stats
+                            {
+                                return false;
+                            }
+                            this.stats = Some(sampled);
+                            this.notify_if_changed(cx);
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep {
+                        break;
+                    }
                 }
                 executor.timer(Duration::from_secs(1)).await;
             }
@@ -991,48 +1148,134 @@ impl UsagePanels {
         self.stats_task = None;
     }
 
-    fn ensure_clock(&mut self, cx: &mut Context<Self>) {
-        let needed = self.palette_visible
-            && (self.visibility.claude || self.visibility.codex || self.visibility.antigravity);
-        if needed && self.clock_task.is_none() {
-            let executor = cx.background_executor().clone();
-            let task = cx.spawn(async move |this, cx| {
-                loop {
-                    executor.timer(Duration::from_secs(1)).await;
-                    let keep = this
-                        .update(cx, |this, cx| {
-                            let still_active = this.palette_visible
-                                && (this.visibility.claude
-                                    || this.visibility.codex
-                                    || this.visibility.antigravity);
-                            if still_active {
-                                this.now = this.session.now_ms();
-                                this.notify_if_changed(cx);
-                            }
-                            still_active
-                        })
-                        .unwrap_or(false);
-                    if !keep {
-                        break;
-                    }
-                }
-            });
-            self.clock_task = Some(task);
-        } else if !needed {
-            self.clock_task = None;
+    fn cancel_clock(&mut self) {
+        self.clock_generation = self.clock_generation.wrapping_add(1);
+        self.clock_task = None;
+    }
+
+    fn reschedule_clock(&mut self, cx: &mut Context<Self>) {
+        self.cancel_clock();
+        if !self.palette_visible {
+            return;
         }
+        let now = self.session.now_ms();
+        let Some(deadline) = self.next_clock_wake_at(now) else {
+            return;
+        };
+        let generation = self.clock_generation;
+        let executor = cx.background_executor().clone();
+        let task = cx.spawn(async move |this, cx| {
+            let mut deadline = deadline;
+            let mut delay = Duration::from_millis(deadline.saturating_sub(now).max(1));
+            loop {
+                executor.timer(delay).await;
+                let wake_at = deadline;
+                let next = this
+                    .update(cx, |this, cx| {
+                        if this.clock_generation != generation || !this.palette_visible {
+                            return None;
+                        }
+                        let now = this.session.now_ms().max(wake_at);
+                        this.now = now;
+                        this.notify_if_changed(cx);
+                        this.next_clock_wake_at(now).map(|next| (next, now))
+                    })
+                    .ok()
+                    .flatten();
+                let Some((next_deadline, now)) = next else {
+                    break;
+                };
+                deadline = next_deadline;
+                delay = Duration::from_millis(deadline.saturating_sub(now).max(1));
+            }
+        });
+        self.clock_task = Some(task);
     }
 }
 
+fn merge_deadline(next: &mut Option<u64>, deadline: Option<u64>) {
+    if let Some(deadline) = deadline {
+        *next = Some(next.map_or(deadline, |current| current.min(deadline)));
+    }
+}
+
+fn iso_reset_ms(iso: &str) -> Option<i128> {
+    if iso.is_empty() {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(iso)
+        .ok()
+        .map(|parsed| parsed.timestamp_millis() as i128)
+}
+
+/// Next Unix ms at which `format_reset_iso` / `format_reset_epoch` changes
+/// text for a reset at `target_ms` while the clock reads `now`.
+fn next_reset_change_at(target_ms: i128, now: u64) -> Option<u64> {
+    const DAY_MS: i128 = 24 * 60 * 60 * 1000;
+    let diff = target_ms - now as i128;
+    if diff <= 0 {
+        return None;
+    }
+    let delta = if diff >= DAY_MS {
+        // Date-only label until the countdown crosses under 24 hours.
+        diff - (DAY_MS - 1)
+    } else {
+        // Ceiling-second countdown label; changes when `diff` crosses the next
+        // lower whole second.
+        let total_seconds = (diff + 999) / 1000;
+        diff - (total_seconds - 1) * 1000
+    };
+    Some(now.saturating_add(delta.max(1) as u64))
+}
+
+fn next_rate_notice_change_at(until: u64, now: u64) -> Option<u64> {
+    if until <= now {
+        return None;
+    }
+    let diff = until - now;
+    let total_seconds = diff.div_ceil(1000);
+    let delta = diff - total_seconds.saturating_sub(1) * 1000;
+    Some(now.saturating_add(delta.max(1)))
+}
+
+fn views_height(views: &Views) -> f32 {
+    let mut height = 0.0;
+    if let Some(view) = &views.claude {
+        height += claude_height(view);
+    }
+    if let Some(view) = &views.codex {
+        height += codex_height(view);
+    }
+    if let Some(view) = &views.antigravity {
+        height += antigravity_height(view);
+    }
+    if views.system_stats.is_some() {
+        height += STATS_PANEL_H;
+    }
+    height
+}
+
 fn spinner(theme: PaletteTheme) -> impl IntoElement {
-    svg()
-        .data(SPINNER_SVG)
-        .size(px(12.0))
-        .text_color(theme.foreground)
-        .with_timed_transformation(TimedTransformation::rotation(
-            Duration::from_secs(1),
-            Transformation::default(),
-        ))
+    delayed_spinner(
+        "usage-panel-spinner",
+        "usage-spinner",
+        12.0,
+        move || div().into_any_element(),
+        move || {
+            svg()
+                .data(SPINNER_SVG)
+                .size(px(12.0))
+                .text_color(theme.foreground)
+                .with_timed_transformation(
+                    TimedTransformation::rotation(
+                        Duration::from_secs(1),
+                        Transformation::default(),
+                    )
+                    .with_max_fps(SPINNER_MAX_FPS),
+                )
+                .into_any_element()
+        },
+    )
 }
 
 fn brand(brand: &'static str, theme: PaletteTheme) -> Div {
@@ -1432,30 +1675,7 @@ fn render_stats(view: &StatsView, theme: PaletteTheme) -> Stateful<Div> {
 
 impl Render for UsagePanels {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme;
-        let views = self.views();
-        div()
-            .id("usage-panels")
-            .debug_selector(|| "usage-panels".into())
-            .flex()
-            .flex_col()
-            .w_full()
-            .font_family(font_family_mono())
-            .text_color(theme.foreground)
-            .children(views.claude.as_ref().map(|view| render_claude(view, theme)))
-            .children(views.codex.as_ref().map(|view| render_codex(view, theme)))
-            .children(
-                views
-                    .antigravity
-                    .as_ref()
-                    .map(|view| render_antigravity(view, theme)),
-            )
-            .children(
-                views
-                    .system_stats
-                    .as_ref()
-                    .map(|view| render_stats(view, theme)),
-            )
+        self.content.clone()
     }
 }
 
@@ -1734,5 +1954,343 @@ mod tests {
         );
         assert_eq!(rate_notice(10_000, 10_000), None);
         assert_eq!(rate_notice(0, 100), None);
+    }
+
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    use commandeer_core::perf::{self, Mark};
+    use commandeer_usage::{
+        Clock, HttpClient, HttpRequest, HttpResponse, ProcessError, ProcessLauncher, ProcessOutput,
+        ProcessSpec, RandomSource, UsageContext, UsageEnvironment,
+    };
+    use gpui::{Context, Entity, Render, Subscription, TestAppContext, VisualTestContext, Window};
+
+    struct PanelsHost {
+        panels: Entity<UsagePanels>,
+        _observer: Subscription,
+    }
+
+    impl Render for PanelsHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            perf::mark(Mark::RenderStart, 0, 0);
+            div().size_full().child(self.panels.clone())
+        }
+    }
+
+    struct TestClock(Arc<AtomicU64>);
+    impl Clock for TestClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    struct FixedRandom(f64);
+    impl RandomSource for FixedRandom {
+        fn next_unit(&self) -> f64 {
+            self.0
+        }
+    }
+
+    struct NoHttp;
+    impl HttpClient for NoHttp {
+        fn get(&self, _: &HttpRequest) -> Result<HttpResponse, String> {
+            Err("not used".into())
+        }
+    }
+
+    struct NoProcess;
+    impl ProcessLauncher for NoProcess {
+        fn run(&self, _: &ProcessSpec) -> Result<ProcessOutput, ProcessError> {
+            Err(ProcessError::Failed("not used".into()))
+        }
+    }
+
+    fn test_session(now: Arc<AtomicU64>) -> UsageSession {
+        let clock: Arc<dyn Clock> = Arc::new(TestClock(now));
+        let context = UsageContext::new(
+            UsageEnvironment::default(),
+            std::path::PathBuf::new(),
+            clock,
+            Arc::new(FixedRandom(0.0)),
+            Arc::new(NoHttp),
+            Arc::new(NoProcess),
+        );
+        UsageSession::new(context, None)
+    }
+
+    fn add_host(
+        cx: &mut TestAppContext,
+        panels: Entity<UsagePanels>,
+    ) -> (Entity<PanelsHost>, &mut VisualTestContext) {
+        cx.add_window_view(move |window, cx| {
+            let observer = cx.observe_in(&panels, window, |_: &mut PanelsHost, _, _, cx| {
+                perf::mark(Mark::Layout, 0, 0);
+                cx.notify();
+            });
+            PanelsHost {
+                panels,
+                _observer: observer,
+            }
+        })
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn observe_count<T: 'static>(cx: &mut VisualTestContext, entity: &Entity<T>) -> Rc<Cell<u32>> {
+        let count = Rc::new(Cell::new(0));
+        let counter = count.clone();
+        cx.update(|_, cx| {
+            cx.observe(entity, move |_, _| counter.set(counter.get() + 1))
+                .detach();
+        });
+        count
+    }
+
+    #[gpui::test]
+    fn unchanged_stats_notify_nothing_and_changed_stats_notify_once(cx: &mut TestAppContext) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let current = Arc::new(Mutex::new(SystemStats {
+            cpu: 32.4,
+            mem_used: 12 * 1024 * 1024 * 1024,
+            mem_total: 16 * 1024 * 1024 * 1024,
+            mem_percent: 78.2,
+            gpu: Some(22.0),
+        }));
+        let source = {
+            let calls = calls.clone();
+            let current = current.clone();
+            Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                current.lock().unwrap().clone()
+            }) as Arc<dyn Fn() -> SystemStats + Send + Sync>
+        };
+        let session = test_session(Arc::new(AtomicU64::new(1_000_000)));
+        let panels =
+            cx.update(|cx| cx.new(|cx| UsagePanels::new_with(cx, session, source.clone())));
+        let (_, cx) = add_host(cx, panels.clone());
+        panels.update(cx, |panels, cx| {
+            panels.set_visible(
+                PanelVisibility {
+                    system_stats: true,
+                    ..PanelVisibility::default()
+                },
+                cx,
+            );
+            panels.set_palette_visible(true, cx);
+        });
+        for _ in 0..10 {
+            cx.run_until_parked();
+            if calls.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            cx.executor().advance_clock(Duration::from_millis(1));
+        }
+        draw(cx);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let content = cx.read(|app| panels.read(app).content.clone());
+        let outer_notifies = observe_count(cx, &panels);
+        let inner_notifies = observe_count(cx, &content);
+        let layout_before = perf::count(Mark::Layout);
+        let render_before = perf::count(Mark::RenderStart);
+        let calls_before = calls.load(Ordering::SeqCst);
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before + 1);
+        assert_eq!(outer_notifies.get(), 0);
+        assert_eq!(inner_notifies.get(), 0);
+        assert_eq!(perf::count(Mark::Layout), layout_before);
+        assert_eq!(perf::count(Mark::RenderStart), render_before);
+
+        current.lock().unwrap().cpu = 81.2;
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before + 2);
+        assert_eq!(
+            outer_notifies.get(),
+            0,
+            "text-only change must not re-layout"
+        );
+        assert_eq!(inner_notifies.get(), 1);
+        assert_eq!(perf::count(Mark::Layout), layout_before);
+        assert_eq!(perf::count(Mark::RenderStart), render_before + 1);
+    }
+
+    #[gpui::test]
+    fn clock_wakes_only_when_displayed_labels_change(cx: &mut TestAppContext) {
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let mut session = test_session(now.clone());
+        let reset = chrono::DateTime::from_timestamp_millis(1_003_500)
+            .unwrap()
+            .to_rfc3339();
+        session.complete_claude(Ok(ClaudeUsage {
+            limits: vec![ClaudeLimit {
+                kind: "session".into(),
+                percent: 42.0,
+                severity: "normal".into(),
+                resets_at: reset,
+                scope: None,
+            }],
+        }));
+        let source: Arc<dyn Fn() -> SystemStats + Send + Sync> = Arc::new(|| unreachable!());
+        let panels = cx.update(|cx| cx.new(|cx| UsagePanels::new_with(cx, session, source)));
+        let (_, cx) = add_host(cx, panels.clone());
+        panels.update(cx, |panels, cx| {
+            panels.set_visible(
+                PanelVisibility {
+                    claude: true,
+                    system_stats: false,
+                    ..PanelVisibility::default()
+                },
+                cx,
+            );
+            panels.set_palette_visible(true, cx);
+        });
+        draw(cx);
+        let content = cx.read(|app| panels.read(app).content.clone());
+        let outer_notifies = observe_count(cx, &panels);
+        let inner_notifies = observe_count(cx, &content);
+        let layout_before = perf::count(Mark::Layout);
+        let render_before = perf::count(Mark::RenderStart);
+
+        cx.executor().advance_clock(Duration::from_millis(499));
+        cx.run_until_parked();
+        assert_eq!(inner_notifies.get(), 0);
+        assert_eq!(outer_notifies.get(), 0);
+        assert_eq!(perf::count(Mark::Layout), layout_before);
+        assert_eq!(perf::count(Mark::RenderStart), render_before);
+
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(inner_notifies.get(), 1);
+        assert_eq!(outer_notifies.get(), 0, "label change must not re-layout");
+        assert_eq!(perf::count(Mark::Layout), layout_before);
+        assert_eq!(perf::count(Mark::RenderStart), render_before + 1);
+
+        cx.executor().advance_clock(Duration::from_millis(999));
+        cx.run_until_parked();
+        assert_eq!(inner_notifies.get(), 1);
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(inner_notifies.get(), 2);
+    }
+
+    #[gpui::test]
+    fn hidden_panels_do_no_work_and_reopen_with_current_values(cx: &mut TestAppContext) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let current = Arc::new(Mutex::new(SystemStats {
+            cpu: 20.0,
+            mem_used: 4 * 1024 * 1024 * 1024,
+            mem_total: 16 * 1024 * 1024 * 1024,
+            mem_percent: 25.0,
+            gpu: Some(10.0),
+        }));
+        let source = {
+            let calls = calls.clone();
+            let current = current.clone();
+            Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                current.lock().unwrap().clone()
+            }) as Arc<dyn Fn() -> SystemStats + Send + Sync>
+        };
+        let now = Arc::new(AtomicU64::new(1_000_000));
+        let mut session = test_session(now);
+        session.complete_claude(Ok(ClaudeUsage {
+            limits: vec![ClaudeLimit {
+                kind: "session".into(),
+                percent: 42.0,
+                severity: "normal".into(),
+                resets_at: chrono::DateTime::from_timestamp_millis(1_003_500)
+                    .unwrap()
+                    .to_rfc3339(),
+                scope: None,
+            }],
+        }));
+        let panels =
+            cx.update(|cx| cx.new(|cx| UsagePanels::new_with(cx, session, source.clone())));
+        let (_, cx) = add_host(cx, panels.clone());
+        panels.update(cx, |panels, cx| {
+            panels.set_visible(
+                PanelVisibility {
+                    claude: true,
+                    system_stats: true,
+                    ..PanelVisibility::default()
+                },
+                cx,
+            );
+            panels.set_palette_visible(true, cx);
+        });
+        for _ in 0..10 {
+            cx.run_until_parked();
+            if calls.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            cx.executor().advance_clock(Duration::from_millis(1));
+        }
+        draw(cx);
+        let calls_before_hide = calls.load(Ordering::SeqCst);
+        let content = cx.read(|app| panels.read(app).content.clone());
+        let outer_notifies = observe_count(cx, &panels);
+        let inner_notifies = observe_count(cx, &content);
+        panels.update(cx, |panels, cx| panels.set_palette_visible(false, cx));
+        cx.run_until_parked();
+        draw(cx);
+        outer_notifies.set(0);
+        inner_notifies.set(0);
+        let layout_before = perf::count(Mark::Layout);
+        let render_before = perf::count(Mark::RenderStart);
+
+        cx.executor().advance_clock(Duration::from_secs(600));
+        cx.run_until_parked();
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before_hide);
+        assert_eq!(outer_notifies.get(), 0);
+        assert_eq!(inner_notifies.get(), 0);
+        assert_eq!(perf::count(Mark::Layout), layout_before);
+        assert_eq!(perf::count(Mark::RenderStart), render_before);
+
+        current.lock().unwrap().cpu = 88.0;
+        panels.update(cx, |panels, cx| panels.set_palette_visible(true, cx));
+        let views_before_poll = panels.read_with(cx, |panels, _| panels.views());
+        assert_eq!(
+            views_before_poll
+                .system_stats
+                .as_ref()
+                .and_then(|view| view.cells.first())
+                .and_then(|cell| cell.percent),
+            Some(20),
+            "reopening must not flash an empty stats panel"
+        );
+        for _ in 0..10 {
+            cx.run_until_parked();
+            if calls.load(Ordering::SeqCst) > calls_before_hide {
+                break;
+            }
+            cx.executor().advance_clock(Duration::from_millis(1));
+        }
+        draw(cx);
+        let views_after_poll = panels.read_with(cx, |panels, _| panels.views());
+        assert_eq!(
+            views_after_poll
+                .system_stats
+                .as_ref()
+                .and_then(|view| view.cells.first())
+                .and_then(|cell| cell.percent),
+            Some(88)
+        );
+        assert!(calls.load(Ordering::SeqCst) > calls_before_hide);
     }
 }
