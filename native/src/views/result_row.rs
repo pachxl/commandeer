@@ -35,9 +35,46 @@ pub struct RowDisplay {
     pub accessory_texts: Vec<Option<SharedString>>,
     pub row_id: SharedString,
     pub grid_id: SharedString,
+    /// Accessible name (plain label without highlight ranges).
+    pub aria_label: SharedString,
+    /// Accessible description combining sublabel, accessories, running state
+    /// and folder navigation. Built once per row set, never per paint.
+    pub aria_description: SharedString,
 }
 
 pub type RowDisplays = Rc<Vec<RowDisplay>>;
+
+fn row_aria_description(item: &commandeer_core::palette::PaletteItem) -> SharedString {
+    let mut text = String::new();
+    let mut push = |part: &str| {
+        if part.is_empty() {
+            return;
+        }
+        if !text.is_empty() {
+            text.push_str(", ");
+        }
+        text.push_str(part);
+    };
+    if let Some(sublabel) = item.sublabel.as_deref() {
+        push(sublabel);
+    }
+    for accessory in &item.accessories {
+        if let Some(value) = accessory.text.as_deref() {
+            push(value);
+        }
+    }
+    if item.running {
+        push("Running");
+    }
+    if item.is_folder {
+        push("Folder");
+    }
+    if text.is_empty() {
+        SharedString::default()
+    } else {
+        SharedString::from(text)
+    }
+}
 
 pub fn row_displays(rows: &[ViewModelRow]) -> RowDisplays {
     Rc::new(
@@ -60,11 +97,13 @@ pub fn row_displays(rows: &[ViewModelRow]) -> RowDisplays {
                     .as_deref()
                     .map(SharedString::from)
                     .unwrap_or_else(|| SharedString::from(FONT_FAMILY));
-                let accessory_texts = item
+                let accessory_texts: Vec<Option<SharedString>> = item
                     .accessories
                     .iter()
                     .map(|accessory| accessory.text.as_deref().map(SharedString::from))
                     .collect();
+                let aria_label = highlight.text.clone();
+                let aria_description = row_aria_description(item);
                 RowDisplay {
                     highlight,
                     sublabel,
@@ -76,6 +115,8 @@ pub fn row_displays(rows: &[ViewModelRow]) -> RowDisplays {
                         "result-grid-cell-{index}-{}",
                         item.id.as_str()
                     )),
+                    aria_label,
+                    aria_description,
                 }
             })
             .collect(),
@@ -92,6 +133,7 @@ pub fn result_row(
     row: &ViewModelRow,
     display: &RowDisplay,
     index: usize,
+    total: usize,
     selected: bool,
     icon_image: Option<Arc<RenderImage>>,
     theme: &PaletteTheme,
@@ -190,8 +232,13 @@ pub fn result_row(
         .id(display.row_id.clone())
         .debug_selector(move || debug_row)
         .role(Role::ListBoxOption)
-        .aria_label(display.highlight.text.clone())
+        .aria_label(display.aria_label.clone())
+        .aria_position_in_set(index + 1)
+        .aria_size_of_set(total)
         .aria_selected(selected)
+        .when(!display.aria_description.is_empty(), |row| {
+            row.aria_description(display.aria_description.clone())
+        })
         .flex()
         .items_center()
         .w_full()

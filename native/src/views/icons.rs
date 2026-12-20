@@ -378,6 +378,7 @@ mod tests {
                         StateKind::Loading,
                         "Loading",
                         None,
+                        false,
                     ))
                     .child(search_spinner(
                         14.0,

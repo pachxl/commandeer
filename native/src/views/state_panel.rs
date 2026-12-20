@@ -2,12 +2,14 @@
 
 use std::time::Duration;
 
-use gpui::{AnyElement, FontWeight, Role, div, prelude::*};
+use gpui::{AnyElement, FontWeight, Role, SharedString, div, prelude::*};
 
 use crate::views::layout::scaled_px as px;
 use crate::{
     theme::{FONT_FAMILY, PaletteTheme},
-    views::{icons::icon, icons::spinning_icon, layout::STATE_PANEL_HEIGHT},
+    views::{
+        a11y::polite_live_region, icons::icon, icons::spinning_icon, layout::STATE_PANEL_HEIGHT,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +24,10 @@ pub fn state_panel(
     kind: StateKind,
     title: &str,
     message: Option<&str>,
+    a11y_active: bool,
 ) -> AnyElement {
+    let title = SharedString::from(title);
+    let message = message.map(SharedString::from);
     let icon_name = match kind {
         StateKind::Loading => "refresh",
         StateKind::Error => "x",
@@ -48,26 +53,29 @@ pub fn state_panel(
             } else {
                 theme.foreground
             })
-            .child(title.to_owned()),
+            .child(title.clone()),
     );
-    if let Some(message) = message {
+    if let Some(message) = &message {
         text_column = text_column.child(
             div()
                 .font_family(FONT_FAMILY)
                 .text_size(px(11.))
                 .line_height(px(11. * 1.4))
                 .text_color(theme.muted)
-                .child(message.to_owned()),
+                .child(message.clone()),
         );
     }
-    div()
+    let panel = div()
         .id("palette-state-panel")
         .role(if kind == StateKind::Error {
             Role::Alert
         } else {
             Role::Status
         })
-        .aria_label(title.to_owned())
+        .aria_label(title)
+        .when_some(message, |panel, message| {
+            panel.aria_description(message.clone())
+        })
         .flex()
         .items_center()
         .justify_center()
@@ -81,6 +89,6 @@ pub fn state_panel(
         .border_b_1()
         .border_color(theme.divider)
         .child(div().flex().flex_shrink_0().child(icon_element))
-        .child(text_column)
-        .into_any_element()
+        .child(text_column);
+    polite_live_region(panel, a11y_active).into_any_element()
 }

@@ -69,7 +69,7 @@ pub fn action_panel(
         .debug_selector(|| "palette-action-panel".into())
         .occlude()
         .role(Role::Menu)
-        .aria_label(title.unwrap_or("Actions").to_owned())
+        .aria_label(SharedString::from(title.unwrap_or("Actions")))
         .absolute()
         .top(px(0.))
         .right(px(0.))
@@ -88,6 +88,7 @@ pub fn action_panel(
 
     for (index, item) in items.iter().enumerate() {
         let selected = index == selected_index;
+        let label = SharedString::from(item.label.as_str());
         let fg = if selected {
             theme.action_row_selected_fg
         } else {
@@ -105,8 +106,16 @@ pub fn action_panel(
             )))
             .debug_selector(move || format!("action-row-{index}"))
             .role(Role::MenuItem)
-            .aria_label(SharedString::from(item.label.clone()))
+            .aria_label(label.clone())
+            .aria_position_in_set(index + 1)
+            .aria_size_of_set(items.len())
             .aria_selected(selected)
+            .when_some(item.shortcut.as_deref(), |row, shortcut| {
+                row.aria_keyshortcuts(SharedString::from(shortcut))
+            })
+            .when(!item.submenu.is_empty(), |row| {
+                row.aria_description(SharedString::new_static("Submenu"))
+            })
             .flex()
             .items_center()
             .flex_shrink_0()
@@ -146,7 +155,7 @@ pub fn action_panel(
                 .text_size(px(12.))
                 .line_height(px(ui_normal_line(12.)))
                 .text_color(fg)
-                .child(item.label.clone()),
+                .child(label),
         );
         if let Some(shortcut) = &item.shortcut {
             row = row.child(kbd_styled(

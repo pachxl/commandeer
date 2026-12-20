@@ -1,18 +1,28 @@
 //! Reference `HudOverlay.tsx` Default HUD pill.
 
-use gpui::{AnyElement, BoxShadow, div, prelude::*, rgba};
+use gpui::{AnyElement, BoxShadow, Role, SharedString, div, prelude::*, rgba};
 
 use crate::views::layout::scaled_px as px;
 use crate::{
     theme::{FONT_FAMILY, PaletteTheme},
     views::{
+        a11y::polite_live_region,
         icons::{has_icon, icon},
         layout::ui_normal_line,
     },
 };
 
-pub fn hud(theme: &PaletteTheme, message: &str, icon_name: Option<&str>) -> AnyElement {
+pub fn hud(
+    theme: &PaletteTheme,
+    message: &str,
+    icon_name: Option<&str>,
+    a11y_active: bool,
+) -> AnyElement {
+    let text = SharedString::from(message);
     let mut pill = div()
+        .id("palette-hud-message")
+        .role(Role::Status)
+        .aria_label(text.clone())
         .flex()
         .items_center()
         .gap(px(10.))
@@ -41,7 +51,7 @@ pub fn hud(theme: &PaletteTheme, message: &str, icon_name: Option<&str>) -> AnyE
                 .child(icon(icon_name, 18., theme.success)),
         );
     }
-    pill = pill.child(message.to_owned());
+    pill = pill.child(text);
     div()
         .id("palette-hud")
         .absolute()
@@ -53,6 +63,6 @@ pub fn hud(theme: &PaletteTheme, message: &str, icon_name: Option<&str>) -> AnyE
         .items_center()
         .justify_center()
         .bg(theme.overlay_backdrop())
-        .child(pill)
+        .child(polite_live_region(pill, a11y_active))
         .into_any_element()
 }

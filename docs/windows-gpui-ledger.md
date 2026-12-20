@@ -124,6 +124,17 @@ ranking, modes and navigation on synthetic data.
   panel makes the test fail because the row click closes the panel.
 - Release view-model benchmark with 5,000 synthetic commands (240 samples):
   median 6.550 ms, p95 11.369 ms, max 11.656 ms.
+- Accessibility slice covered by `palette::tests::accessibility`: rows, cells and
+  actions expose labels, descriptions (sublabel, accessories, running, folder),
+  selected state and set position/size from cached `RowDisplay` strings; the
+  focused search input carries the selected row/cell/action as an AccessKit
+  active descendant through GPUI's synthetic-children hook (GPUI's
+  `aria_active_descendant` only applies to a focused ancestor); dialog focus
+  moves inside and restores on close; slider exposes numeric value/min/max/step;
+  state panels, toasts and HUD set polite live regions; PageUp/PageDown page the
+  list and grid (grid keeps its column), Ctrl+Home/End jump to first/last and
+  plain Home/End remain text-caret keys. Headless tests cover the live
+  accessibility tree via `simulate_accessibility_activation`.
 
 ## File-search performance work
 

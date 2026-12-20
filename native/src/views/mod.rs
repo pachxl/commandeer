@@ -7,6 +7,7 @@
 #![allow(unused_imports)]
 #![allow(clippy::too_many_arguments)]
 
+pub mod a11y;
 pub mod action_panel;
 pub mod breadcrumb;
 pub mod confirm_overlay;
@@ -27,9 +28,10 @@ pub mod slider_input;
 pub mod state_panel;
 pub mod toasts;
 
+pub use a11y::ActiveDescendant;
 pub use action_panel::action_panel;
 pub use breadcrumb::breadcrumb;
-pub use confirm_overlay::{ResolveCallback, confirm_overlay};
+pub use confirm_overlay::{ConfirmFocusHandles, ResolveCallback, confirm_overlay};
 pub use detail_pane::{
     DetailContent, DetailFileInfo, detail_pane, detail_pane_height, format_bytes, is_image_path,
     is_markdown_path, is_text_path,

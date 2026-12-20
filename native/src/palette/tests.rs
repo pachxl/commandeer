@@ -1,5 +1,6 @@
 //! Headless GPUI palette tests.
 
+mod accessibility;
 mod flows;
 mod geometry;
 mod open;

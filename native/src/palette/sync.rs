@@ -4,16 +4,19 @@
 use std::{rc::Rc, sync::Arc};
 
 use commandeer_core::{
-    palette::{PaletteAction, StepKind},
+    palette::{ConfirmFocus, ConfirmationRequestId, PaletteAction, StepKind},
     perf::{self, Mark},
 };
 use commandeer_engine::{FooterViewModel, ViewModel, ViewModelRow};
-use gpui::{App, AppContext, Context, Focusable, Pixels, Point, SharedString, Window};
+use gpui::{
+    App, AppContext, Context, FocusHandle, Focusable, Pixels, Point, Role, SharedString, Window,
+};
 
 use crate::{
     palette::{ActiveStep, Palette, detail, icons, icons::IconResult},
     views::{
-        DetailContent, FormCancelled, FormSubmitted, FormView,
+        ActiveDescendant, ConfirmFocusHandles, DetailContent, FormCancelled, FormSubmitted,
+        FormView,
         layout::{
             GRID_CELL_MIN_HEIGHT, GRID_COLUMNS, RESULT_ROW_HEIGHT, RESULTS_LIST_PADDING_Y,
             palette_scale, results_list_height,
@@ -48,6 +51,10 @@ pub(crate) struct RedrawState {
     scroll: ScrollGate,
     display_cache: Option<(Arc<Vec<ViewModelRow>>, RowDisplays)>,
     footer: FooterStrings,
+    pub(crate) confirm_handles: Option<ConfirmFocusHandles>,
+    confirm_request: Option<ConfirmationRequestId>,
+    confirm_restore_focus: Option<FocusHandle>,
+    pub(crate) slider_label: SharedString,
 }
 
 /// Fast equality for async results: identical shared rows plus equal remaining
@@ -181,9 +188,119 @@ impl Palette {
             self.sync_detail(window, cx);
         }
         self.sync_window_height(window, cx);
+        self.sync_confirm_focus(window, cx);
+        self.sync_active_descendant(cx);
         if self.visible {
             cx.notify();
         }
+    }
+
+    fn sync_confirm_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = self
+            .state
+            .confirmation
+            .pending
+            .as_ref()
+            .map(|pending| (pending.request_id, pending.focus));
+        match pending {
+            Some((request_id, focus)) => {
+                if self.redraw.confirm_handles.is_none() {
+                    self.redraw.confirm_handles = Some(ConfirmFocusHandles {
+                        confirm: cx.focus_handle(),
+                        cancel: cx.focus_handle(),
+                    });
+                }
+                if self.redraw.confirm_request != Some(request_id) {
+                    if self.redraw.confirm_request.is_none() {
+                        self.redraw.confirm_restore_focus = window.focused(cx);
+                    }
+                    self.redraw.confirm_request = Some(request_id);
+                }
+                let handle = {
+                    let handles = self
+                        .redraw
+                        .confirm_handles
+                        .as_ref()
+                        .expect("confirmation focus handles");
+                    match focus {
+                        ConfirmFocus::Confirm => handles.confirm.clone(),
+                        ConfirmFocus::Cancel => handles.cancel.clone(),
+                    }
+                };
+                if !handle.is_focused(window) {
+                    window.focus(&handle, cx);
+                }
+            }
+            None => {
+                if self.redraw.confirm_request.take().is_some() {
+                    if let Some(previous) = self.redraw.confirm_restore_focus.take() {
+                        window.focus(&previous, cx);
+                    } else {
+                        self.focus_current_step(window, cx);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_active_descendant(&mut self, cx: &mut Context<Self>) {
+        let active = self.build_active_descendant();
+        let same = self.input.read(cx).active_descendant() == active.as_ref();
+        if !same {
+            self.input
+                .update(cx, |input, cx| input.set_active_descendant(active, cx));
+        }
+    }
+
+    fn build_active_descendant(&mut self) -> Option<ActiveDescendant> {
+        if !self.visible {
+            return None;
+        }
+        let vm = Rc::clone(&self.vm);
+        if vm.confirm.is_some() {
+            return None;
+        }
+        if let Some(panel) = vm.action_panel.as_ref() {
+            let index = panel
+                .effective_index
+                .min(panel.items.len().saturating_sub(1));
+            let item = panel.items.get(index)?;
+            return Some(ActiveDescendant {
+                key: SharedString::from(format!("action-row-{index}-{}", item.id)),
+                role: Role::MenuItem,
+                label: SharedString::from(item.label.as_str()),
+                description: (!item.submenu.is_empty())
+                    .then(|| SharedString::new_static("Submenu")),
+                position: index + 1,
+                size: panel.items.len(),
+                keyshortcuts: item.shortcut.as_deref().map(SharedString::from),
+            });
+        }
+        let show_results = !vm.is_input_step
+            && !vm.is_slider_step
+            && !vm.is_form_step
+            && !vm.is_volume_mixer_step
+            && !vm.rows.is_empty();
+        if !show_results {
+            return None;
+        }
+        let displays = self.row_displays(&vm.rows);
+        let index = vm.selected_index.min(vm.rows.len() - 1);
+        let display = displays.get(index)?;
+        Some(ActiveDescendant {
+            key: if vm.is_grid_step {
+                display.grid_id.clone()
+            } else {
+                display.row_id.clone()
+            },
+            role: Role::ListBoxOption,
+            label: display.aria_label.clone(),
+            description: (!display.aria_description.is_empty())
+                .then(|| display.aria_description.clone()),
+            position: index + 1,
+            size: vm.rows.len(),
+            keyshortcuts: None,
+        })
     }
 
     pub(crate) fn focus_current_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
