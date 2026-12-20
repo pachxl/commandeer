@@ -83,13 +83,21 @@ ranking, modes and navigation on synthetic data.
   synthetic script commands, all usage panels enabled with synthetic cached
   data, and synthetic services. It reports p50/p95/max for `prepare_open`,
   `finish_open`, each prepare/finish stage and the first `window.draw`.
-- Revealed open geometry is stable: the prepared session resolves the opening
-  selection's bounded detail preview before the first layout snapshot, while
-  usage panel layout heights are reserved from panel visibility so later
-  content updates never resize the window. Covered by
+- Revealed open geometry is stable without UI-thread content I/O: a 16-entry
+  detail cache keyed by item id + path is kept across hide and validated with
+  `std::fs::metadata` size+mtime only (no content/thumbnail reads), so a warm
+  reopen with the same selection needs no loader call. On a cache miss the
+  loader runs off the UI thread and `prepare_open` waits at most
+  `DETAIL_PRELOAD_BUDGET` (6 ms) before revealing; a slower result lands
+  afterwards as today. Usage panels reserve minimum two-limit heights from
+  visibility so loading -> loaded stays stable, while larger notices still
+  grow the panel without clipping. Covered by
   `palette::tests::open::open_with_default_synthetic_panels_reveals_at_final_height`,
+  `palette::tests::open::preload_detail_fast_load_reveals_at_final_height`,
+  `palette::tests::open::detail_cache_hit_reopen_reveals_at_final_height_without_reload`,
+  `palette::tests::open::preload_detail_slow_load_bounds_prepare_and_applies_late`,
   `palette::tests::open::usage_panel_content_update_keeps_opened_height` and
-  `usage_panels::tests::layout_height_tracks_visible_panels_only`.
+  `usage_panels::tests::layout_height_uses_reserved_minimums_and_grows_for_notices`.
 - The in-memory desktop capture passed two Escape/cancel cycles and showed a
   changed synthetic fixture on the second capture. The report includes DWM
   visibility and foreground observations. Displayed-frame timing, the saved

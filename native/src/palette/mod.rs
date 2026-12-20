@@ -123,6 +123,8 @@ pub struct Palette {
     icon_worker: Option<Task<()>>,
     redraw: sync::RedrawState,
     detail: DetailContent,
+    detail_cache: detail::DetailCache,
+    detail_loader: detail::DetailLoader,
     detail_item_id: Option<String>,
     detail_generation: u64,
     detail_task: Option<Task<()>>,

@@ -1,10 +1,14 @@
 //! Keeps the live GPUI entities (input, form, mixer, icons, detail pane and
 //! window size) in step with the engine state and view model.
 
-use std::{rc::Rc, sync::Arc};
+use std::{
+    rc::Rc,
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
+};
 
 use commandeer_core::{
-    palette::{ConfirmFocus, ConfirmationRequestId, PaletteAction, StepKind},
+    palette::{ConfirmFocus, ConfirmationRequestId, PaletteAction, PaletteItem, StepKind},
     perf::{self, Mark},
 };
 use commandeer_engine::{FooterViewModel, ViewModel, ViewModelRow};
@@ -24,6 +28,14 @@ use crate::{
         result_row::{RowDisplays, row_displays},
     },
 };
+
+/// Hard upper bound on the pre-reveal detail wait. Opening latency wins over
+/// presentation, so a miss that takes longer reveals immediately and lets the
+/// async result resize the window afterwards.
+pub(crate) const DETAIL_PRELOAD_BUDGET: Duration = Duration::from_millis(6);
+
+type LoadedDetail = (DetailContent, Option<detail::FileStamp>);
+type DetailSlot = Arc<Mutex<Option<LoadedDetail>>>;
 
 #[derive(Default)]
 struct ScrollGate {
@@ -599,12 +611,25 @@ impl Palette {
         self.redraw.footer.clone()
     }
 
+    fn apply_loaded_detail(
+        &mut self,
+        key: &detail::DetailCacheKey,
+        stamp: Option<detail::FileStamp>,
+        content: DetailContent,
+    ) {
+        self.detail_cache
+            .insert(key.clone(), stamp, content.clone());
+        self.detail = content;
+        self.detail_item_id = Some(key.item_id.clone());
+    }
+
     /// Resolve the opening selection's detail pane before the first layout
-    /// snapshot. Preview/file loads are normally asynchronous, but the pane
-    /// height is part of the window height: letting it arrive after reveal
-    /// grows the window visibly. The load stays bounded (one item, capped text
-    /// preview) so the prepared frame already carries the final geometry.
-    pub(crate) fn preload_detail_for_open(&mut self) {
+    /// snapshot. A warm cache entry (same item id + path, validated with
+    /// `std::fs::metadata` size+mtime only) is used without calling the loader.
+    /// On a miss the loader runs on a helper thread off the UI thread; the
+    /// prepared open waits at most [`DETAIL_PRELOAD_BUDGET`] and otherwise
+    /// reveals immediately while the normal late result lands afterwards.
+    pub(crate) fn preload_detail_for_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = self
             .vm
             .detail_visible
@@ -613,10 +638,101 @@ impl Palette {
         else {
             return;
         };
-        self.detail_item_id = Some(item.id.as_str().to_owned());
+        let key = detail::DetailCacheKey::for_item(&item);
+        self.detail_item_id = Some(key.item_id.clone());
         self.detail_generation = self.detail_generation.wrapping_add(1);
         self.detail_task = None;
-        self.detail = detail::load_detail(item);
+        let generation = self.detail_generation;
+        if let Some(content) = self.detail_cache.get(&key) {
+            self.detail = content;
+            return;
+        }
+        self.detail = detail::base_content(&item);
+
+        let fallback_item = item.clone();
+        let loader = Arc::clone(&self.detail_loader);
+        let path = key.path.clone();
+        let slot: DetailSlot = Arc::new(Mutex::new(None));
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+        let (late_tx, late_rx) = async_channel::bounded::<()>(1);
+        let thread_slot = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new()
+            .name("commandeer-detail-preload".into())
+            .spawn(move || {
+                let content = loader(item);
+                let stamp = path.as_deref().and_then(detail::FileStamp::read);
+                if let Ok(mut slot) = thread_slot.lock() {
+                    *slot = Some((content, stamp));
+                }
+                let _ = ready_tx.send(());
+                let _ = late_tx.try_send(());
+            });
+        if spawned.is_err() {
+            self.start_async_detail_load(fallback_item, key, generation, window, cx);
+            return;
+        }
+
+        match ready_rx.recv_timeout(DETAIL_PRELOAD_BUDGET) {
+            Ok(()) => {
+                let loaded = slot.lock().ok().and_then(|mut slot| slot.take());
+                if let Some((content, stamp)) = loaded {
+                    self.apply_loaded_detail(&key, stamp, content);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let slot = Arc::clone(&slot);
+                let task = cx.spawn_in(window, async move |this, cx| {
+                    if late_rx.recv().await.is_err() {
+                        return;
+                    }
+                    let loaded = slot.lock().ok().and_then(|mut slot| slot.take());
+                    let Some((content, stamp)) = loaded else {
+                        return;
+                    };
+                    let _ = this.update_in(cx, |palette, window, cx| {
+                        if palette.detail_generation != generation {
+                            perf::mark(Mark::StaleDrop, 1, 0);
+                            return;
+                        }
+                        palette.apply_loaded_detail(&key, stamp, content);
+                        palette.sync_window_height(window, cx);
+                        cx.notify();
+                    });
+                });
+                self.detail_task = Some(task);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        }
+    }
+
+    fn start_async_detail_load(
+        &mut self,
+        item: PaletteItem,
+        key: detail::DetailCacheKey,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let loader = Arc::clone(&self.detail_loader);
+        let path = key.path.clone();
+        let worker = cx.background_executor().spawn(async move {
+            let content = loader(item);
+            let stamp = path.as_deref().and_then(detail::FileStamp::read);
+            (content, stamp)
+        });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let (content, stamp) = worker.await;
+            let _ = this.update_in(cx, |palette, window, cx| {
+                if palette.detail_generation != generation {
+                    perf::mark(Mark::StaleDrop, 1, 0);
+                    return;
+                }
+                palette.apply_loaded_detail(&key, stamp, content);
+                palette.sync_window_height(window, cx);
+                cx.notify();
+            });
+        });
+        self.detail_task = Some(task);
     }
 
     fn sync_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -640,25 +756,11 @@ impl Palette {
         let Some(item) = self.vm.selected_item.clone() else {
             return;
         };
+        let key = detail::DetailCacheKey::for_item(&item);
         self.detail_item_id = Some(id.to_owned());
         self.detail_generation = self.detail_generation.wrapping_add(1);
         let generation = self.detail_generation;
         self.detail = detail::base_content(&item);
-        let worker = cx
-            .background_executor()
-            .spawn(async move { detail::load_detail(item) });
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let content = worker.await;
-            let _ = this.update_in(cx, |palette, window, cx| {
-                if palette.detail_generation != generation {
-                    perf::mark(Mark::StaleDrop, 1, 0);
-                    return;
-                }
-                palette.detail = content;
-                palette.sync_window_height(window, cx);
-                cx.notify();
-            });
-        });
-        self.detail_task = Some(task);
+        self.start_async_detail_load(item, key, generation, window, cx);
     }
 }
