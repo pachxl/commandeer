@@ -37,14 +37,13 @@ impl gpui::Render for Palette {
         }
         self.shown_vm = Rc::clone(&vm);
         self.rendered_vm = Rc::clone(&vm);
-        self.sync_window_height(window, cx);
 
         let theme = self.theme;
         // GPUI takes the window out of its slot while it dispatches an event, so
         // these listeners must use the window they are given, never `update_in`.
         let weak = cx.entity().downgrade();
-        let layout = self.compute_palette_layout(cx);
-        let results_height = layout.results.height();
+        let geometry = Rc::clone(&self.geometry);
+        let results_height = geometry.results_height();
 
         let mut root = div()
             .id("palette")
@@ -191,7 +190,7 @@ impl gpui::Render for Palette {
         }
 
         if vm.is_volume_mixer_step {
-            let mixer_height = self.mixer.read(cx).height();
+            let mixer_height = geometry.mixer_height();
             root = root.child(
                 div()
                     .w_full()
@@ -205,6 +204,18 @@ impl gpui::Render for Palette {
             && let Some(form) = self.form.clone()
         {
             root = root.child(form);
+        }
+
+        // During a shrink hold the window is taller than its content; keep the
+        // footer on the bottom edge with a flexible spacer above the panels.
+        if geometry.holding {
+            root = root.child(
+                div()
+                    .debug_selector(|| "palette-footer-spacer".into())
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(0.)),
+            );
         }
 
         // Usage panels render between the body and the footer.
