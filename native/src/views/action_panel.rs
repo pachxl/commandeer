@@ -36,6 +36,7 @@ pub fn action_panel(
     let clickable_header = title.is_some() && on_back.is_some();
     let mut header = div()
         .id("action-panel-header")
+        .debug_selector(|| "action-panel-header".into())
         .flex()
         .items_center()
         .flex_shrink_0()
@@ -65,6 +66,7 @@ pub fn action_panel(
 
     let mut panel = div()
         .id("palette-action-panel")
+        .debug_selector(|| "palette-action-panel".into())
         .occlude()
         .role(Role::Menu)
         .aria_label(title.unwrap_or("Actions").to_owned())
@@ -101,6 +103,7 @@ pub fn action_panel(
                 "action-row-{index}-{}",
                 item.id
             )))
+            .debug_selector(move || format!("action-row-{index}"))
             .role(Role::MenuItem)
             .aria_label(SharedString::from(item.label.clone()))
             .aria_selected(selected)

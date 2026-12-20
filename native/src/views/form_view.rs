@@ -472,6 +472,7 @@ impl FormView {
         match field.field_type {
             FormFieldType::Text | FormFieldType::Textarea => {
                 let multiline = field.field_type == FormFieldType::Textarea;
+                let debug_id = format!("form-text-{}", field.id);
                 let input = self.inputs[index].clone();
                 let (height, px_pad, py_pad, font_size, line_height) = if multiline {
                     (FORM_TEXTAREA_HEIGHT, 10.0, 8.0, 13.0, 13.0 * 1.45)
@@ -479,6 +480,7 @@ impl FormView {
                     (FORM_TEXT_INPUT_HEIGHT, 10.0, 6.0, 14.0, ui_normal_line(14.))
                 };
                 div()
+                    .debug_selector(move || debug_id)
                     .w_full()
                     .h(px(height))
                     .px(px(px_pad))
@@ -505,9 +507,11 @@ impl FormView {
                 let open = self.dropdown_open == Some(index);
                 let label = self.dropdown_text(index);
                 let options = field.options.clone();
+                let dropdown_debug = format!("form-dropdown-{}", field.id);
                 let mut stack = div().relative().w_full().child(
                     div()
                         .id(gpui::SharedString::from(format!("form-field-{}", field.id)))
+                        .debug_selector(move || dropdown_debug)
                         .role(Role::ComboBox)
                         .aria_label(field.label.clone())
                         .aria_expanded(open)
@@ -547,6 +551,8 @@ impl FormView {
                             "form-dropdown-menu-{}",
                             field.id
                         )))
+                        .debug_selector(|| "form-dropdown-menu".into())
+                        .occlude()
                         .role(Role::ListBox)
                         .aria_label(field.label.clone())
                         .absolute()
@@ -562,12 +568,14 @@ impl FormView {
                         .bg(theme.opaque_elevated());
                     for (option_index, option) in options.iter().enumerate() {
                         let selected = self.dropdowns.get(index).copied() == Some(option_index);
+                        let option_debug = format!("form-option-{}-{option_index}", field.id);
                         menu = menu.child(
                             div()
                                 .id(gpui::SharedString::from(format!(
                                     "form-option-{}-{option_index}",
                                     field.id
                                 )))
+                                .debug_selector(move || option_debug)
                                 .role(Role::ListBoxOption)
                                 .aria_label(option.label.clone())
                                 .aria_selected(selected)
@@ -588,7 +596,7 @@ impl FormView {
                                 .child(option.label.clone()),
                         );
                     }
-                    stack = stack.child(menu);
+                    stack = stack.child(gpui::deferred(menu));
                 }
                 stack.into_any_element()
             }
@@ -598,8 +606,10 @@ impl FormView {
                     .placeholder
                     .clone()
                     .unwrap_or_else(|| "Enable".to_owned());
+                let checkbox_debug = format!("form-checkbox-{}", field.id);
                 div()
                     .id(gpui::SharedString::from(format!("form-field-{}", field.id)))
+                    .debug_selector(move || checkbox_debug)
                     .role(Role::CheckBox)
                     .aria_label(label.clone())
                     .aria_toggled(if checked {
@@ -673,6 +683,7 @@ impl Render for FormView {
 
         let mut root = div()
             .id("palette-form")
+            .debug_selector(|| "palette-form".into())
             .role(Role::Group)
             .aria_label("Form")
             .flex()
@@ -728,6 +739,7 @@ impl Render for FormView {
 
         let submit = div()
             .id("form-submit")
+            .debug_selector(|| "form-submit".into())
             .role(Role::Button)
             .aria_label(submit_label.clone())
             .mt(px(FORM_SUBMIT_MARGIN_TOP))
@@ -786,6 +798,26 @@ pub fn bind_keys(cx: &mut App) {
 mod tests {
     use super::*;
     use commandeer_core::palette::FormFieldOption;
+    use gpui::{Modifiers, VisualTestContext};
+    use std::sync::{Arc, Mutex};
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn center(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Point<gpui::Pixels> {
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing debug bounds for {selector}"))
+            .center()
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let point = center(cx, selector);
+        cx.simulate_click(point, Modifiers::default());
+    }
 
     fn options() -> Vec<FormFieldOption> {
         vec![
@@ -919,6 +951,105 @@ mod tests {
         assert_eq!(submitted["roots"], FormValue::Text("C:\\A\nD:\\B".into()));
         assert_eq!(submitted["enabled"], FormValue::Bool(true));
         assert_eq!(submitted["mode"], FormValue::Text("2".into()));
+    }
+
+    #[gpui::test]
+    fn real_pointer_events_drive_fields_dropdown_checkbox_and_submit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fields = vec![
+            FormField {
+                id: "name".into(),
+                label: "Name".into(),
+                field_type: FormFieldType::Text,
+                placeholder: None,
+                description: None,
+                default_value: None,
+                options: Vec::new(),
+            },
+            FormField {
+                id: "notes".into(),
+                label: "Notes".into(),
+                field_type: FormFieldType::Textarea,
+                placeholder: None,
+                description: None,
+                default_value: None,
+                options: Vec::new(),
+            },
+            FormField {
+                id: "mode".into(),
+                label: "Mode".into(),
+                field_type: FormFieldType::Dropdown,
+                placeholder: None,
+                description: None,
+                default_value: None,
+                options: options(),
+            },
+            FormField {
+                id: "enabled".into(),
+                label: "Enabled".into(),
+                field_type: FormFieldType::Checkbox,
+                placeholder: Some("Enable feature".into()),
+                description: None,
+                default_value: None,
+                options: Vec::new(),
+            },
+        ];
+        let (form, cx) = cx.add_window_view(|_, cx| FormView::new(fields, Some("Save".into()), cx));
+        let submitted: Arc<Mutex<Option<BTreeMap<String, FormValue>>>> = Arc::new(Mutex::new(None));
+        let submitted_events = Arc::clone(&submitted);
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&form, move |_, event: &FormSubmitted, _| {
+                *submitted_events.lock().unwrap() = Some(event.0.clone());
+            })
+        });
+        draw(cx);
+
+        click(cx, "form-text-name");
+        cx.simulate_input("Alpha");
+        draw(cx);
+        assert_eq!(
+            cx.read(|app| form.read(app).values(app)["name"].clone()),
+            FormValue::Text("Alpha".into())
+        );
+
+        click(cx, "form-text-notes");
+        cx.simulate_input("Note");
+        draw(cx);
+        assert_eq!(
+            cx.read(|app| form.read(app).values(app)["notes"].clone()),
+            FormValue::Text("Note".into())
+        );
+
+        click(cx, "form-dropdown-mode");
+        draw(cx);
+        click(cx, "form-option-mode-1");
+        draw(cx);
+        assert_eq!(
+            cx.read(|app| form.read(app).values(app)["mode"].clone()),
+            FormValue::Text("2".into())
+        );
+        // The absolute dropdown menu overlays the checkbox below it; selecting
+        // an option must not also click the control behind the menu.
+        assert_eq!(
+            cx.read(|app| form.read(app).values(app)["enabled"].clone()),
+            FormValue::Bool(false)
+        );
+
+        click(cx, "form-checkbox-enabled");
+        draw(cx);
+        assert_eq!(
+            cx.read(|app| form.read(app).values(app)["enabled"].clone()),
+            FormValue::Bool(true)
+        );
+
+        click(cx, "form-submit");
+        cx.run_until_parked();
+        let values = submitted.lock().unwrap().clone().expect("form submitted");
+        assert_eq!(values["name"], FormValue::Text("Alpha".into()));
+        assert_eq!(values["notes"], FormValue::Text("Note".into()));
+        assert_eq!(values["mode"], FormValue::Text("2".into()));
+        assert_eq!(values["enabled"], FormValue::Bool(true));
     }
 
     #[test]

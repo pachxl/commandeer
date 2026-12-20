@@ -121,11 +121,13 @@ pub fn result_row(
         );
     }
 
+    let debug_row = format!("result-row-{index}");
     let mut row = div()
         .id(SharedString::from(format!(
             "result-row-{index}-{}",
             item.id.as_str()
         )))
+        .debug_selector(move || debug_row)
         .role(Role::ListBoxOption)
         .aria_label(SharedString::from(item.label.clone()))
         .aria_selected(selected)

@@ -71,6 +71,7 @@ pub fn slider_input(
     };
 
     let track = div()
+        .debug_selector(|| "palette-slider-track".into())
         .relative()
         .flex_1()
         .h(px(4.))

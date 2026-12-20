@@ -105,6 +105,7 @@ pub struct Palette {
     detail_task: Option<Task<()>>,
     last_placeholder: String,
     last_panel_visibility: PanelVisibility,
+    mixer_error: Option<String>,
     list_scroll: UniformListScrollHandle,
     grid_scroll: ScrollHandle,
     action_scroll: ScrollHandle,
@@ -133,7 +134,7 @@ impl Palette {
         });
         let mixer = self.mixer.clone();
         let mixer_obs = cx.observe_in(&mixer, window, |this, _, window, cx| {
-            this.on_child_layout_changed(window, cx);
+            this.on_mixer_changed(window, cx);
         });
         let mixer_closed =
             cx.subscribe_in(&mixer, window, |this, _, _: &mixer::Closed, window, cx| {
@@ -249,6 +250,20 @@ impl Palette {
     fn on_child_layout_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_window_height(window, cx);
         cx.notify();
+    }
+
+    fn on_mixer_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let error = self.mixer.read(cx).error().map(str::to_owned);
+        if error != self.mixer_error {
+            self.mixer_error = error.clone();
+            let vm = self.engine.apply_action(
+                &mut self.state,
+                commandeer_core::palette::PaletteAction::SetError { error },
+            );
+            self.adopt_async_vm(vm, window, cx);
+        } else {
+            self.on_child_layout_changed(window, cx);
+        }
     }
 
     fn on_mixer_closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
