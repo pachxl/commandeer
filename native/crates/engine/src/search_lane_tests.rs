@@ -9,18 +9,19 @@ use std::time::{Duration, Instant};
 
 use async_channel::Receiver;
 use commandeer_core::palette::{
-    Command, CommandSource, Effect, ItemPayload, PaletteAction, PaletteItem, PaletteState,
-    RequestId, initial_state,
+    CommandSource, Effect, ItemPayload, Key, KeyEvent, PaletteAction, PaletteItem, PaletteState,
+    RequestId, Step, StepKind, initial_state,
 };
+use commandeer_core::perf::{Mark, count};
 use commandeer_core::ranking::FrecencyStore;
 use commandeer_files::{Bookmark, FileIndex};
 use commandeer_providers::host::MemoryHost;
 use commandeer_providers::{
     AppInfo, AudioDevice, BOOKMARKS_PROVIDER, CALCULATOR_PROVIDER, ClipboardItem, FeatureFlags,
-    FeatureToggle, MonitorInputs, PROCESSES_PROVIDER, ProcessInfo, ProviderCommand,
-    ProviderSearchCost, ProviderSearchSnapshot, bookmark_search_from,
-    calculator_search_commands_with_rates, load_process_groups_from, process_search_from_groups,
-    search_providers, search_providers_from_snapshot,
+    FeatureToggle, MonitorInputs, PROCESSES_PROVIDER, ProcessInfo, ProviderSearchCost,
+    ProviderSearchSnapshot, bookmark_search_from, calculator_search_commands_with_rates,
+    load_process_groups_from, process_search_from_groups, search_providers,
+    search_providers_from_snapshot,
 };
 use commandeer_services::{
     AppConfig, AppPaths, CommandOverride, Note, Quicklink, ScriptInfo, Theme,
@@ -28,9 +29,7 @@ use commandeer_services::{
 use commandeer_tools::{CurrencyRates, ToolsContext};
 
 use crate::engine::{Engine, EngineEvent};
-use crate::search_lane::{
-    BOOKMARK_SNAPSHOT_MAX_AGE_MS, PROCESS_SNAPSHOT_MAX_AGE_MS, ProviderAdopt, ProviderSearchState,
-};
+use crate::search_lane::{BOOKMARK_SNAPSHOT_MAX_AGE_MS, PROCESS_SNAPSHOT_MAX_AGE_MS};
 use crate::services::*;
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -48,6 +47,7 @@ struct Gate {
 struct GateState {
     calls: usize,
     block_call: Option<usize>,
+    block_all: bool,
     entered: bool,
     released: bool,
 }
@@ -63,6 +63,15 @@ impl Gate {
     fn block_call(&self, call: usize) {
         let mut state = lock(&self.state);
         state.block_call = Some(call);
+        state.block_all = false;
+        state.entered = false;
+        state.released = false;
+    }
+
+    fn block_all(&self) {
+        let mut state = lock(&self.state);
+        state.block_all = true;
+        state.block_call = None;
         state.entered = false;
         state.released = false;
     }
@@ -71,7 +80,7 @@ impl Gate {
         let mut state = lock(&self.state);
         state.calls += 1;
         let call = state.calls;
-        if state.block_call == Some(call) {
+        if state.block_all || state.block_call == Some(call) {
             state.entered = true;
             self.cv.notify_all();
             while !state.released {
@@ -212,9 +221,12 @@ impl AppsBackend for TestApps {
     }
 }
 
-struct TestShell;
+struct TestShell {
+    opened_urls: Mutex<Vec<String>>,
+}
 impl ShellBackend for TestShell {
-    fn open_url(&self, _: &str) -> Result<(), String> {
+    fn open_url(&self, url: &str) -> Result<(), String> {
+        lock(&self.opened_urls).push(url.to_string());
         Ok(())
     }
     fn open_path(&self, _: &str) -> Result<(), String> {
@@ -263,7 +275,9 @@ impl ProcessBackend for TestProcesses {
     }
 }
 
-struct TestClipboard;
+struct TestClipboard {
+    copied: Mutex<Vec<String>>,
+}
 impl ClipboardBackend for TestClipboard {
     fn read_history(&self) -> Result<Vec<ClipboardItem>, String> {
         Ok(Vec::new())
@@ -271,7 +285,8 @@ impl ClipboardBackend for TestClipboard {
     fn clear_history(&self) -> Result<(), String> {
         Ok(())
     }
-    fn copy_text(&self, _: &str) -> Result<(), String> {
+    fn copy_text(&self, text: &str) -> Result<(), String> {
+        lock(&self.copied).push(text.to_string());
         Ok(())
     }
 }
@@ -412,6 +427,8 @@ struct World {
     clock: Arc<TestClock>,
     bookmarks: Arc<TestBookmarks>,
     processes: Arc<TestProcesses>,
+    clipboard: Arc<TestClipboard>,
+    shell: Arc<TestShell>,
     files: Arc<TestFiles>,
 }
 impl World {
@@ -433,6 +450,12 @@ impl World {
                 error: Mutex::new(None),
                 killed: Mutex::new(Vec::new()),
             }),
+            clipboard: Arc::new(TestClipboard {
+                copied: Mutex::new(Vec::new()),
+            }),
+            shell: Arc::new(TestShell {
+                opened_urls: Mutex::new(Vec::new()),
+            }),
             files: Arc::new(files),
         }
     }
@@ -453,9 +476,9 @@ impl World {
             preferences: Arc::new(TestPrefs(Mutex::new(FeatureFlags::default()))),
             autostart: Arc::new(TestAutostart),
             apps: Arc::new(TestApps),
-            shell: Arc::new(TestShell),
+            shell: self.shell.clone(),
             bookmarks: self.bookmarks.clone(),
-            clipboard: Arc::new(TestClipboard),
+            clipboard: self.clipboard.clone(),
             processes: self.processes.clone(),
             audio: Arc::new(TestAudio),
             monitors: Arc::new(TestMonitors),
@@ -468,10 +491,14 @@ impl World {
 }
 
 fn process(pid: u32, name: &str) -> ProcessInfo {
+    process_with_memory(pid, name, 1)
+}
+
+fn process_with_memory(pid: u32, name: &str, mb: u64) -> ProcessInfo {
     ProcessInfo {
         pid,
         name: name.to_string(),
-        memory_bytes: 1024 * 1024,
+        memory_bytes: mb * 1024 * 1024,
         exe_path: None,
     }
 }
@@ -549,17 +576,55 @@ impl Harness {
         while self.rx.try_recv().is_ok() {}
     }
 
-    fn provider_completions_now(&mut self) -> Vec<(RequestId, Result<Vec<Command>, String>)> {
-        let mut out = Vec::new();
-        while let Ok(event) = self.rx.try_recv() {
-            if let EngineEvent::Action(PaletteAction::CompleteProviderSearch { request, result }) =
-                event
-            {
-                out.push((request, result));
+    fn drain_actions(&mut self) -> Vec<PaletteAction> {
+        drain_actions_now(&self.rx)
+    }
+
+    fn assert_no_provider_completion_event(&mut self) {
+        let actions = self.drain_actions();
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, PaletteAction::CompleteProviderSearch { .. })),
+            "inline provider search must not emit a channel completion: {actions:?}"
+        );
+    }
+}
+
+fn drain_actions_now(rx: &Receiver<EngineEvent>) -> Vec<PaletteAction> {
+    let mut actions = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let EngineEvent::Action(action) = event {
+            actions.push(action);
+        }
+    }
+    actions
+}
+
+fn pump_refresh_action(rx: &Receiver<EngineEvent>, timeout: Duration) -> Vec<PaletteAction> {
+    let deadline = Instant::now() + timeout;
+    let mut actions = Vec::new();
+    loop {
+        while let Ok(event) = rx.try_recv() {
+            if let EngineEvent::Action(action) = event {
+                let refresh = matches!(action, PaletteAction::RefreshProviderSearch);
+                actions.push(action);
+                if refresh {
+                    actions.extend(drain_actions_now(rx));
+                    return actions;
+                }
             }
         }
-        out
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for RefreshProviderSearch"
+        );
+        thread::sleep(Duration::from_millis(1));
     }
+}
+
+fn row_ids(vm: &crate::view_model::ViewModel) -> Vec<&str> {
+    vm.rows.iter().map(|row| row.item.id.as_str()).collect()
 }
 
 fn global_completions_now(
@@ -606,50 +671,46 @@ fn calculator_and_bookmark_rows_are_available_without_delay() {
     *lock(&world.processes.processes) = vec![process(7, "demo")];
     let mut harness = Harness::new(world.services());
     harness.wait_snapshots();
+    harness.wait_catalog();
     harness.drain();
 
-    // The provider result is emitted synchronously during the keystroke
-    // dispatch: try_recv sees it immediately without any worker/timer wait.
-    harness.engine.apply_action(
+    // Provider rows are already in the view model returned by apply_action.
+    let vm = harness.engine.apply_action(
         &mut harness.state,
         PaletteAction::SetQuery {
             query: "2+2".into(),
         },
     );
-    let completions = harness.provider_completions_now();
-    assert_eq!(completions.len(), 1);
-    let rows = completions[0].1.as_ref().expect("calculator rows");
-    let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
-    assert_eq!(ids, vec!["calculator:result", "calculator:google"]);
-    assert_eq!(rows[0].label, "4");
+    let ids = row_ids(&vm);
+    assert!(ids.contains(&"calculator:result"));
+    assert!(ids.contains(&"calculator:google"));
+    let result_row = vm
+        .rows
+        .iter()
+        .find(|row| row.item.id.as_str() == "calculator:result")
+        .expect("calculator result row");
+    assert_eq!(result_row.item.label, "4");
+    harness.assert_no_provider_completion_event();
 
     // Bookmark, process and calculator sources arrive in one atomic result.
-    harness.engine.apply_action(
+    let vm = harness.engine.apply_action(
         &mut harness.state,
         PaletteAction::SetQuery {
             query: "kill demo".into(),
         },
     );
-    let completions = harness.provider_completions_now();
-    assert_eq!(completions.len(), 1);
-    let rows = completions[0].1.as_ref().expect("process + bookmark rows");
-    let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
-    assert_eq!(
-        ids,
-        vec!["process:kill:demo", "bookmark:https://demo.test/"]
-    );
+    let ids = row_ids(&vm);
+    assert!(ids.contains(&"process:kill:demo"));
+    assert!(ids.contains(&"bookmark:https://demo.test/"));
 
-    harness.engine.apply_action(
+    let vm = harness.engine.apply_action(
         &mut harness.state,
         PaletteAction::SetQuery {
             query: "rhino".into(),
         },
     );
-    let completions = harness.provider_completions_now();
-    assert_eq!(completions.len(), 1);
-    let rows = completions[0].1.as_ref().expect("bookmark row");
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].id.as_str(), "bookmark:https://rhino.test/");
+    assert!(row_ids(&vm).contains(&"bookmark:https://rhino.test/"));
+    harness.assert_no_provider_completion_event();
 
     // Provider cost classification matches the measured implementation.
     assert_eq!(
@@ -667,15 +728,186 @@ fn calculator_and_bookmark_rows_are_available_without_delay() {
 }
 
 #[test]
+fn one_set_query_ranks_once_and_contains_provider_rows() {
+    let world = World::new();
+    let mut harness = Harness::new(world.services());
+    harness.wait_snapshots();
+    harness.wait_catalog();
+    harness.drain();
+    harness.assert_no_provider_completion_event();
+    let rows_before = count(Mark::RowsBuilt);
+    let ranks_before = count(Mark::RankStart);
+
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "2+2".into(),
+        },
+    );
+    assert!(row_ids(&vm).contains(&"calculator:result"));
+    assert!(
+        vm.selected_item
+            .as_ref()
+            .is_some_and(|item| item.id.as_str().starts_with("calculator:"))
+    );
+    assert_eq!(count(Mark::RowsBuilt), rows_before + 1);
+    assert_eq!(count(Mark::RankStart), ranks_before + 1);
+    harness.assert_no_provider_completion_event();
+}
+
+#[test]
+fn rapid_same_row_queries_keep_rows_without_event_draining() {
+    let world = World::new();
+    *lock(&world.bookmarks.bookmarks) =
+        vec![bookmark("Kill Demo", "https://demo.test/", "Chrome")];
+    *lock(&world.processes.processes) = vec![process(7, "demo")];
+    let mut harness = Harness::new(world.services());
+    harness.wait_snapshots();
+    harness.wait_catalog();
+    harness.drain();
+
+    // No event draining between apply_action calls: each returned view model
+    // must already contain the same provider rows.
+    for query in ["kill demo", "kill demo ", "kill dem", "kill demo"] {
+        let vm = harness.engine.apply_action(
+            &mut harness.state,
+            PaletteAction::SetQuery {
+                query: query.into(),
+            },
+        );
+        let ids = row_ids(&vm);
+        assert!(
+            ids.contains(&"process:kill:demo"),
+            "query {query:?} lost process row: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"bookmark:https://demo.test/"),
+            "query {query:?} lost bookmark row: {ids:?}"
+        );
+    }
+    harness.assert_no_provider_completion_event();
+}
+
+#[test]
+fn clear_query_removes_rows_and_retyping_restores_them() {
+    let world = World::new();
+    *lock(&world.bookmarks.bookmarks) =
+        vec![bookmark("Rhino Docs", "https://rhino.test/", "Edge")];
+    let mut harness = Harness::new(world.services());
+    harness.wait_snapshots();
+    harness.wait_catalog();
+    harness.drain();
+
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "rhino".into(),
+        },
+    );
+    assert!(row_ids(&vm).contains(&"bookmark:https://rhino.test/"));
+
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery { query: "".into() },
+    );
+    assert!(!row_ids(&vm).contains(&"bookmark:https://rhino.test/"));
+    assert!(harness.state.provider_commands.is_empty());
+
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "rhino".into(),
+        },
+    );
+    assert!(row_ids(&vm).contains(&"bookmark:https://rhino.test/"));
+    assert!(!harness.state.provider_commands.is_empty());
+    harness.assert_no_provider_completion_event();
+}
+
+#[test]
+fn push_step_and_pop_restore_provider_rows() {
+    let world = World::new();
+    *lock(&world.bookmarks.bookmarks) =
+        vec![bookmark("Rhino Docs", "https://rhino.test/", "Edge")];
+    let mut harness = Harness::new(world.services());
+    harness.wait_snapshots();
+    harness.wait_catalog();
+    harness.drain();
+
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "rhino".into(),
+        },
+    );
+    assert!(row_ids(&vm).contains(&"bookmark:https://rhino.test/"));
+
+    let step = Step::new("test-step", "Test Step", "", StepKind::List);
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::PushStep { step },
+    );
+    assert!(harness.state.provider_commands.is_empty());
+    assert!(!row_ids(&vm).contains(&"bookmark:https://rhino.test/"));
+
+    let vm = harness.engine.apply_action(&mut harness.state, PaletteAction::PopStep);
+    assert_eq!(harness.state.query, "rhino");
+    assert!(!harness.state.provider_commands.is_empty());
+    let ids = row_ids(&vm);
+    assert!(
+        ids.contains(&"bookmark:https://rhino.test/"),
+        "provider row missing after pop: {ids:?}"
+    );
+}
+
+#[test]
+fn enter_immediately_after_typing_activates_provider_row() {
+    let world = World::new();
+    let shell = world.shell.clone();
+    let mut harness = Harness::new(world.services());
+    harness.wait_snapshots();
+    harness.wait_catalog();
+    harness.drain();
+
+    let shown = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "2+2".into(),
+        },
+    );
+    let selected_id = shown
+        .selected_item
+        .as_ref()
+        .map(|item| item.id.as_str().to_owned())
+        .expect("provider row selected");
+    assert!(selected_id.starts_with("calculator:"));
+    let result = harness
+        .engine
+        .handle_key(&mut harness.state, KeyEvent::new(Key::Enter), &shown);
+    assert!(result.handled);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if !lock(&shell.opened_urls).is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "provider row activation never ran");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let url = lock(&shell.opened_urls)[0].clone();
+    assert_eq!(selected_id, "calculator:google");
+    assert!(url.starts_with("https://www.google.com/search?q="), "{url}");
+}
+
+#[test]
 fn stalled_provider_refresh_does_not_delay_search_and_failure_keeps_snapshot() {
     let world = World::new();
     *lock(&world.processes.processes) = vec![process(7, "demo")];
-    world.processes.gate.block_call(2);
     let mut harness = Harness::new(world.services());
     harness.wait_snapshots();
     harness.wait_catalog();
     harness.drain();
     let revision = harness.engine.shared.snapshots.revision();
+    world.processes.gate.block_call(2);
 
     world.clock.advance(PROCESS_SNAPSHOT_MAX_AGE_MS + 1);
     harness.engine.shared.snapshots.set_visible(true);
@@ -684,17 +916,13 @@ fn stalled_provider_refresh_does_not_delay_search_and_failure_keeps_snapshot() {
 
     // The snapshot backend is stalled, but the query still returns rows from
     // the warmed snapshot immediately.
-    harness.engine.apply_action(
+    let vm = harness.engine.apply_action(
         &mut harness.state,
         PaletteAction::SetQuery {
             query: "kill demo".into(),
         },
     );
-    let completions = harness.provider_completions_now();
-    assert_eq!(completions.len(), 1);
-    let rows = completions[0].1.as_ref().expect("snapshot rows");
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].id.as_str(), "process:kill:demo");
+    assert!(row_ids(&vm).contains(&"process:kill:demo"));
 
     // A failed refresh keeps the previous snapshot and emits no event.
     *lock(&world.processes.error) = Some("enumeration failed".into());
@@ -715,7 +943,13 @@ fn stalled_provider_refresh_does_not_delay_search_and_failure_keeps_snapshot() {
             .wait_processes_idle(Duration::from_secs(2))
     );
     assert_eq!(harness.engine.shared.snapshots.revision(), revision);
-    assert!(harness.provider_completions_now().is_empty());
+    let actions = harness.drain_actions();
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, PaletteAction::RefreshProviderSearch)),
+        "failed refresh must emit no correction event: {actions:?}"
+    );
     let groups = harness
         .engine
         .shared
@@ -726,7 +960,7 @@ fn stalled_provider_refresh_does_not_delay_search_and_failure_keeps_snapshot() {
 }
 
 #[test]
-fn unchanged_snapshot_and_provider_result_emit_nothing() {
+fn unchanged_snapshot_emits_nothing_and_immutable_dispatch_always_publishes() {
     let world = World::new();
     *lock(&world.processes.processes) = vec![process(7, "demo.exe")];
     *lock(&world.bookmarks.bookmarks) =
@@ -764,64 +998,266 @@ fn unchanged_snapshot_and_provider_result_emit_nothing() {
         "unchanged snapshot refresh must emit no event"
     );
 
+    // Immutable-state dispatch keeps the channel fallback and always publishes
+    // (core deduplicates identical commands).
     let session = harness.state.session_id;
     harness.state.query = "2+2".into();
-    harness.engine.dispatch(
-        vec![Effect::SearchProviders {
-            request: RequestId::new(40),
-            session,
-            query: "2+2".into(),
-        }],
-        &harness.state,
+    for request in [40u64, 41u64] {
+        harness.engine.dispatch(
+            vec![Effect::SearchProviders {
+                request: RequestId::new(request),
+                session,
+                query: "2+2".into(),
+            }],
+            &harness.state,
+        );
+        let actions = drain_actions_now(&harness.rx);
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            PaletteAction::CompleteProviderSearch { request: id, result: Ok(rows) }
+                if *id == RequestId::new(request) && rows.len() == 2
+        )));
+    }
+}
+
+#[test]
+fn changed_process_snapshot_corrects_visible_kill_rows_and_preserves_selection() {
+    let world = World::new();
+    *lock(&world.processes.processes) = vec![
+        process_with_memory(2, "demo-2", 20),
+        process_with_memory(1, "demo-1", 10),
+    ];
+    world.processes.gate.block_call(2);
+    let mut harness = Harness::new(world.services());
+    harness.wait_snapshots();
+    harness.wait_catalog();
+    harness.drain();
+
+    // Opening the palette starts a background process refresh (call 2).
+    harness.engine.palette_shown(None);
+    world.processes.gate.wait_entered(Duration::from_secs(2));
+
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "kill demo".into(),
+        },
     );
-    let first = harness.provider_completions_now();
-    assert_eq!(first.len(), 1);
-    harness.engine.dispatch(
-        vec![Effect::SearchProviders {
-            request: RequestId::new(41),
-            session,
-            query: "2+2".into(),
-        }],
-        &harness.state,
+    assert_eq!(
+        row_ids(&vm),
+        vec!["process:kill:demo-2", "process:kill:demo-1"]
     );
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetSelection { index: 1 },
+    );
+    assert_eq!(
+        vm.selected_item.as_ref().map(|item| item.id.as_str()),
+        Some("process:kill:demo-1")
+    );
+
+    *lock(&world.processes.processes) = vec![
+        process_with_memory(11, "demo-1", 50),
+        process_with_memory(2, "demo-2", 20),
+    ];
+    world.processes.gate.release();
     assert!(
-        harness.provider_completions_now().is_empty(),
-        "identical provider result must emit no event"
+        harness
+            .engine
+            .shared
+            .search_lanes
+            .process_refresh
+            .wait_idle(Duration::from_secs(2))
+    );
+    let actions = pump_refresh_action(&harness.rx, Duration::from_secs(2));
+    let refreshes = actions
+        .iter()
+        .filter(|action| matches!(action, PaletteAction::RefreshProviderSearch))
+        .count();
+    assert_eq!(refreshes, 1, "expected one correction event: {actions:?}");
+
+    let vm = harness
+        .engine
+        .apply_action(&mut harness.state, PaletteAction::RefreshProviderSearch);
+    assert_eq!(
+        row_ids(&vm),
+        vec!["process:kill:demo-1", "process:kill:demo-2"]
+    );
+    assert_eq!(
+        vm.selected_item.as_ref().map(|item| item.id.as_str()),
+        Some("process:kill:demo-1"),
+        "selection must follow the item by identity"
+    );
+    assert_eq!(vm.rows[0].item.sublabel.as_deref(), Some("50 MB"));
+}
+
+#[test]
+fn changed_process_snapshot_with_unchanged_rows_emits_nothing() {
+    let world = World::new();
+    *lock(&world.processes.processes) = vec![
+        process_with_memory(1, "demo", 10),
+        process_with_memory(2, "other", 100),
+    ];
+    world.processes.gate.block_call(2);
+    let mut harness = Harness::new(world.services());
+    harness.wait_snapshots();
+    harness.wait_catalog();
+    harness.drain();
+
+    harness.engine.palette_shown(None);
+    world.processes.gate.wait_entered(Duration::from_secs(2));
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "kill demo".into(),
+        },
+    );
+    assert_eq!(row_ids(&vm), vec!["process:kill:demo"]);
+    assert_eq!(vm.rows[0].item.sublabel.as_deref(), Some("10 MB"));
+
+    // Overall snapshot changed (other.exe memory), but rows for "kill demo"
+    // are identical, so no correction event may be emitted.
+    *lock(&world.processes.processes) = vec![
+        process_with_memory(1, "demo", 10),
+        process_with_memory(2, "other", 500),
+    ];
+    world.processes.gate.release();
+    assert!(
+        harness
+            .engine
+            .shared
+            .search_lanes
+            .process_refresh
+            .wait_idle(Duration::from_secs(2))
+    );
+    let actions = drain_actions_now(&harness.rx);
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, PaletteAction::RefreshProviderSearch)),
+        "unchanged visible rows must emit no correction event: {actions:?}"
     );
 }
 
 #[test]
-fn reversed_provider_completions_and_late_errors_are_stale() {
-    let mut state = ProviderSearchState::new();
-    let g1 = state.begin();
-    let g2 = state.begin();
-    let row = |id: &str| ProviderCommand::new(id, id, "icon");
-    let mut published = Vec::new();
-    match state.adopt(g2, Ok(vec![row("new")])) {
-        ProviderAdopt::Publish(Ok(commands)) => published.push(commands[0].id.as_str().to_owned()),
-        other => panic!("expected publish, got {other:?}"),
-    }
-    assert!(matches!(
-        state.adopt(g1, Ok(vec![row("old")])),
-        ProviderAdopt::Stale
-    ));
-    assert!(matches!(
-        state.adopt(g1, Err("late error".into())),
-        ProviderAdopt::Stale
-    ));
-    assert_eq!(
-        state
-            .results()
-            .iter()
-            .map(|command| command.id.as_str().to_owned())
-            .collect::<Vec<_>>(),
-        vec!["new"]
+fn unrelated_query_does_not_list_processes_but_kill_query_refreshes() {
+    let world = World::new();
+    *lock(&world.processes.processes) = vec![process(7, "demo")];
+    let mut harness = Harness::new(world.services());
+    harness.wait_snapshots();
+    harness.wait_catalog();
+    harness.drain();
+
+    harness.engine.palette_shown(None);
+    assert!(
+        harness
+            .engine
+            .shared
+            .search_lanes
+            .process_refresh
+            .wait_idle(Duration::from_secs(2))
     );
-    assert_eq!(published, vec!["new"]);
-    assert!(matches!(
-        state.adopt(g2, Ok(vec![row("new")])),
-        ProviderAdopt::Unchanged
-    ));
+    assert!(
+        harness
+            .engine
+            .shared
+            .snapshots
+            .wait_processes_idle(Duration::from_secs(2))
+    );
+    let calls_after_open = world.processes.gate.calls();
+
+    world.clock.advance(PROCESS_SNAPSHOT_MAX_AGE_MS + 1);
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "2+2".into(),
+        },
+    );
+    assert!(row_ids(&vm).contains(&"calculator:result"));
+    assert!(
+        harness
+            .engine
+            .shared
+            .search_lanes
+            .process_refresh
+            .wait_idle(Duration::from_secs(2))
+    );
+    assert_eq!(
+        world.processes.gate.calls(),
+        calls_after_open,
+        "ordinary typing must not enumerate processes"
+    );
+
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "kill demo".into(),
+        },
+    );
+    assert!(row_ids(&vm).contains(&"process:kill:demo"));
+    assert!(
+        harness
+            .engine
+            .shared
+            .search_lanes
+            .process_refresh
+            .wait_idle(Duration::from_secs(2))
+    );
+    assert_eq!(
+        world.processes.gate.calls(),
+        calls_after_open + 1,
+        "kill query should refresh a stale process snapshot"
+    );
+}
+
+#[test]
+fn first_bookmark_snapshot_corrects_rows_after_typing() {
+    let world = World::new();
+    *lock(&world.bookmarks.bookmarks) =
+        vec![bookmark("Rhino Docs", "https://rhino.test/", "Edge")];
+    world.bookmarks.gate.block_all();
+    let mut harness = Harness::new(world.services());
+    assert!(
+        harness
+            .engine
+            .shared
+            .snapshots
+            .wait_processes_ready(Duration::from_secs(3))
+    );
+    world.bookmarks.gate.wait_entered(Duration::from_secs(2));
+
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "rhino".into(),
+        },
+    );
+    assert!(!row_ids(&vm).contains(&"bookmark:https://rhino.test/"));
+
+    world.bookmarks.gate.release();
+    assert!(
+        harness
+            .engine
+            .shared
+            .search_lanes
+            .bookmark_refresh
+            .wait_idle(Duration::from_secs(2))
+    );
+    let actions = pump_refresh_action(&harness.rx, Duration::from_secs(2));
+    let refreshes = actions
+        .iter()
+        .filter(|action| matches!(action, PaletteAction::RefreshProviderSearch))
+        .count();
+    assert_eq!(refreshes, 1, "expected one bookmark correction event: {actions:?}");
+
+    let vm = harness
+        .engine
+        .apply_action(&mut harness.state, PaletteAction::RefreshProviderSearch);
+    assert!(
+        row_ids(&vm).contains(&"bookmark:https://rhino.test/"),
+        "first bookmark snapshot should correct visible rows: {:?}",
+        row_ids(&vm)
+    );
 }
 
 #[test]
@@ -1037,13 +1473,13 @@ fn hide_reopen_refreshes_snapshots_only_while_visible_and_discards_hidden_result
         .advance(PROCESS_SNAPSHOT_MAX_AGE_MS + BOOKMARK_SNAPSHOT_MAX_AGE_MS + 10);
     harness.engine.palette_hidden();
     assert!(!harness.engine.shared.snapshots.is_visible());
-    harness.engine.apply_action(
+    let vm = harness.engine.apply_action(
         &mut harness.state,
         PaletteAction::SetQuery {
             query: "kill first".into(),
         },
     );
-    let _ = harness.provider_completions_now();
+    assert!(row_ids(&vm).contains(&"process:kill:first.exe"));
     assert_eq!(world.processes.gate.calls(), 1);
     assert_eq!(world.bookmarks.gate.calls(), bookmark_calls_hidden);
 
@@ -1071,38 +1507,20 @@ fn hide_reopen_refreshes_snapshots_only_while_visible_and_discards_hidden_result
     assert_eq!(world.processes.gate.calls(), 2);
     assert!(world.bookmarks.gate.calls() > bookmark_calls_hidden);
     assert!(harness.engine.shared.snapshots.revision() > initial_revision);
-    harness.engine.apply_action(
+    let vm = harness.engine.apply_action(
         &mut harness.state,
         PaletteAction::SetQuery {
             query: "kill second".into(),
         },
     );
-    let completions = harness.provider_completions_now();
-    assert_eq!(completions.len(), 1);
-    let ids: Vec<&str> = completions[0]
-        .1
-        .as_ref()
-        .unwrap()
-        .iter()
-        .map(|row| row.id.as_str())
-        .collect();
-    assert!(ids.contains(&"process:kill:second.exe"));
-    harness.engine.apply_action(
+    assert!(row_ids(&vm).contains(&"process:kill:second.exe"));
+    let vm = harness.engine.apply_action(
         &mut harness.state,
         PaletteAction::SetQuery {
             query: "new".into(),
         },
     );
-    let completions = harness.provider_completions_now();
-    assert_eq!(completions.len(), 1);
-    let ids: Vec<&str> = completions[0]
-        .1
-        .as_ref()
-        .unwrap()
-        .iter()
-        .map(|row| row.id.as_str())
-        .collect();
-    assert!(ids.contains(&"bookmark:https://new.test/"));
+    assert!(row_ids(&vm).contains(&"bookmark:https://new.test/"));
 
     // A refresh already running when the palette hides is discarded.
     let before_hidden = harness.engine.shared.snapshots.revision();
@@ -1126,18 +1544,16 @@ fn hide_reopen_refreshes_snapshots_only_while_visible_and_discards_hidden_result
         before_hidden,
         "refresh finishing after hide must not replace the snapshot"
     );
-    harness.engine.apply_action(
+    let vm = harness.engine.apply_action(
         &mut harness.state,
         PaletteAction::SetQuery {
             query: "kill third".into(),
         },
     );
-    let completions = harness.provider_completions_now();
     assert!(
-        completions
-            .iter()
-            .all(|(_, result)| result.as_ref().is_ok_and(|rows| rows.is_empty())),
-        "discarded hidden refresh must not surface third.exe: {completions:?}"
+        !row_ids(&vm).contains(&"process:kill:third.exe"),
+        "discarded hidden refresh must not surface third.exe: {:?}",
+        row_ids(&vm)
     );
 }
 
@@ -1330,38 +1746,16 @@ fn bench_search_latency_before_after() {
     let session = harness.state.session_id;
     for query in &queries {
         let start = Instant::now();
-        harness.engine.apply_action(
+        let vm = harness.engine.apply_action(
             &mut harness.state,
             PaletteAction::SetQuery {
                 query: query.clone(),
             },
         );
-        let expected = harness
-            .state
-            .requests
-            .provider_search
-            .as_ref()
-            .map(|active| active.id)
-            .expect("provider search request");
-        let mut got = None;
-        while got.is_none() {
-            while let Ok(event) = harness.rx.try_recv() {
-                if let EngineEvent::Action(PaletteAction::CompleteProviderSearch {
-                    request,
-                    result,
-                }) = event
-                    && request == expected
-                {
-                    got = Some(result);
-                    break;
-                }
-            }
-            if got.is_none() {
-                thread::yield_now();
-            }
-        }
-        let got = got.unwrap();
-        let count = got.as_ref().map(Vec::len).unwrap_or(0);
+        let count = row_ids(&vm)
+            .iter()
+            .filter(|id| id.starts_with("process:kill:") || id.starts_with("bookmark:"))
+            .count();
         assert!(count > 0, "provider result should have rows for {query}");
         let elapsed = start.elapsed();
         let _ = std::hint::black_box(count);

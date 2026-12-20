@@ -27,7 +27,7 @@ use commandeer_services::CommandOverride as StoreCommandOverride;
 
 use crate::catalog::Catalog;
 use crate::host::{NativeHost, UiReply, UiRequest};
-use crate::search_lane::{ProviderSearchState, ProviderSnapshots, SearchLanes};
+use crate::search_lane::{ProviderSnapshots, SearchContext, SearchLanes};
 use crate::services::HostServices;
 use crate::view_model::{
     ViewModel, ViewModelCache, ViewModelInput, compute, flat_cache_items, root_cache_items,
@@ -446,7 +446,8 @@ pub(crate) struct EngineShared {
     interaction: InteractionLane,
     steps: Mutex<HashMap<StepInstanceId, ProviderStep>>,
     pending_steps: Mutex<HashMap<String, ProviderStep>>,
-    pub(crate) provider_search: Mutex<ProviderSearchState>,
+    pub(crate) provider_results: RwLock<Arc<Vec<ProviderCommand>>>,
+    pub(crate) search_context: Mutex<SearchContext>,
     pub(crate) snapshots: ProviderSnapshots,
     pub(crate) search_lanes: SearchLanes,
     request_state: Mutex<RequestState>,
@@ -554,7 +555,8 @@ impl Engine {
             interaction: InteractionLane::new(),
             steps: Mutex::new(HashMap::new()),
             pending_steps: Mutex::new(HashMap::new()),
-            provider_search: Mutex::new(ProviderSearchState::new()),
+            provider_results: RwLock::new(Arc::new(Vec::new())),
+            search_context: Mutex::new(SearchContext::default()),
             snapshots: ProviderSnapshots::new(),
             search_lanes: SearchLanes::new(),
             request_state: Mutex::new(RequestState::default()),
@@ -646,7 +648,7 @@ impl Engine {
         self.shared.services.files.capture_folder(foreground_hwnd);
         self.shared.inline_poller.set_visible(true);
         self.shared.snapshots.set_visible(true);
-        self.shared.refresh_snapshots_if_needed(false);
+        self.shared.refresh_snapshots_on_show();
         self.shared.request_rates_refresh();
         self.shared.request_catalog_refresh();
     }
@@ -658,8 +660,18 @@ impl Engine {
     }
 
     pub fn apply_action(&self, state: &mut PaletteState, action: PaletteAction) -> ViewModel {
+        let refresh_provider = matches!(action, PaletteAction::RefreshProviderSearch);
+        let preserve_selection_id = refresh_provider
+            .then(|| self.shared.selected_item_id())
+            .flatten();
         let effects = state.apply(action);
-        self.shared.dispatch_effects(effects, state)
+        let vm = self
+            .shared
+            .dispatch_effects_mut(effects, state, preserve_selection_id);
+        if refresh_provider {
+            self.shared.clear_refresh_pending();
+        }
+        vm
     }
 
     pub fn dispatch(&self, effects: Vec<Effect>, state: &PaletteState) -> ViewModel {
@@ -702,7 +714,9 @@ impl Engine {
             view = view.with_live_preview(preview);
         }
         let outcome = state.handle_key(event, &view);
-        let view_model = self.shared.dispatch_effects(outcome.effects, state);
+        let view_model = self
+            .shared
+            .dispatch_effects_mut(outcome.effects, state, None);
         KeyResult {
             handled: outcome.handled,
             view_model,
@@ -1236,11 +1250,7 @@ impl EngineShared {
         {
             return Some(command);
         }
-        let results = self
-            .provider_search
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .results();
+        let results = self.provider_results();
         results.iter().find(|command| command.id == id).cloned()
     }
 
@@ -1365,11 +1375,73 @@ impl EngineShared {
     }
 
     fn dispatch_effects(self: &Arc<Self>, effects: Vec<Effect>, state: &PaletteState) -> ViewModel {
-        let vm = self.view_model(state);
         for effect in effects {
-            self.handle_effect(effect, state, &vm);
+            self.handle_effect(effect, state);
         }
+        let vm = self.view_model(state);
         self.observe_with_vm(state, vm)
+    }
+
+    fn dispatch_effects_mut(
+        self: &Arc<Self>,
+        effects: Vec<Effect>,
+        state: &mut PaletteState,
+        preserve_selection_id: Option<ItemId>,
+    ) -> ViewModel {
+        let mut queue: VecDeque<Effect> = effects.into();
+        let mut searched_query: Option<String> = None;
+        while let Some(effect) = queue.pop_front() {
+            match effect {
+                Effect::SearchProviders {
+                    request,
+                    session: _,
+                    query,
+                } => {
+                    let result = self.compute_provider_search(&query);
+                    let follow_up = state.apply(PaletteAction::CompleteProviderSearch {
+                        request,
+                        result,
+                    });
+                    let root_query = if state.current_step().is_none()
+                        && state.at_mode().at_raw.is_none()
+                        && !js_trim(&state.query).is_empty()
+                    {
+                        Some(state.query.clone())
+                    } else {
+                        None
+                    };
+                    let selected_item_id = self.selected_item_id();
+                    self.update_search_context(
+                        root_query,
+                        &state.provider_commands,
+                        selected_item_id,
+                    );
+                    searched_query = Some(query);
+                    for effect in follow_up.into_iter().rev() {
+                        queue.push_front(effect);
+                    }
+                }
+                other => self.handle_effect(other, state),
+            }
+        }
+        let mut vm = self.view_model(state);
+        if let Some(anchor) = preserve_selection_id
+            && !vm
+                .selected_item
+                .as_ref()
+                .is_some_and(|item| item.id == anchor)
+            && let Some(index) = vm.rows.iter().position(|row| row.item.id == anchor)
+            && state.selected_index != index
+        {
+            state.selected_index = index;
+            state.view_generation = state.view_generation.wrapping_add(1);
+            vm = self.view_model(state);
+        }
+        let vm = self.observe_with_vm(state, vm);
+        if let Some(query) = searched_query {
+            self.refresh_after_provider_query(&query);
+        }
+        vm
     }
 
     fn observe_state(self: &Arc<Self>, state: &PaletteState) -> ViewModel {
@@ -1387,11 +1459,13 @@ impl EngineShared {
             && state.at_mode().at_raw.is_none()
             && !js_trim(&state.query).is_empty();
         if state.provider_commands.is_empty() && !root_provider_mode {
-            self.provider_search
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear_results();
+            self.clear_provider_results();
         }
+        self.update_search_context(
+            root_provider_mode.then(|| state.query.clone()),
+            &state.provider_commands,
+            vm.selected_item.as_ref().map(|item| item.id.clone()),
+        );
         if vm.selection_needs_reconcile {
             let _ = self.emit_action(PaletteAction::ReconcileSelection {
                 visible_len: vm.rows.len(),
@@ -1438,7 +1512,7 @@ impl EngineShared {
         vm
     }
 
-    fn handle_effect(self: &Arc<Self>, effect: Effect, state: &PaletteState, vm: &ViewModel) {
+    fn handle_effect(self: &Arc<Self>, effect: Effect, state: &PaletteState) {
         match effect {
             Effect::HidePalette => {
                 self.inline_poller.set_visible(false);
@@ -1515,7 +1589,9 @@ impl EngineShared {
                 session: _,
                 query,
             } => {
-                self.search_providers_now(request, &query);
+                let result = self.compute_provider_search(&query);
+                let _ = self.emit_action(PaletteAction::CompleteProviderSearch { request, result });
+                self.refresh_after_provider_query(&query);
             }
             Effect::LoadSliderValue {
                 request,
@@ -1858,6 +1934,7 @@ impl EngineShared {
                 menu_path,
             } => {
                 let selected = selected_item_id.as_ref().and_then(|id| {
+                    let vm = self.view_model(state);
                     vm.selected_item
                         .as_ref()
                         .filter(|item| item.id == *id)

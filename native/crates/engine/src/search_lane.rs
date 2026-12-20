@@ -14,11 +14,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
-use commandeer_core::palette::{Command, FIND_DEBOUNCE_MS, PaletteAction, RequestId, RequestLane};
+use commandeer_core::palette::{
+    Command, FIND_DEBOUNCE_MS, ItemId, PaletteAction, RequestId, RequestLane,
+};
 use commandeer_files::Bookmark;
 use commandeer_providers::{
     ProcessGroup, ProviderCommand, ProviderSearchSnapshot, load_process_groups_from,
-    search_providers_from_snapshot,
+    parse_kill_query, search_providers_from_snapshot,
 };
 use commandeer_tools::ToolsContext;
 
@@ -621,9 +623,13 @@ fn run_snapshot_job(
                 return;
             }
             let now = shared.services.clock.now_ms();
-            let _ = shared
+            if shared
                 .snapshots
-                .finish_bookmark_refresh(job.generation, result, now);
+                .finish_bookmark_refresh(job.generation, result, now)
+                == SnapshotFinish::Changed
+            {
+                shared.maybe_emit_provider_refresh(SnapshotSource::Bookmarks);
+            }
         }
         SnapshotSource::Processes => {
             let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -645,9 +651,13 @@ fn run_snapshot_job(
                 return;
             }
             let now = shared.services.clock.now_ms();
-            let _ = shared
+            if shared
                 .snapshots
-                .finish_process_refresh(job.generation, result, now);
+                .finish_process_refresh(job.generation, result, now)
+                == SnapshotFinish::Changed
+            {
+                shared.maybe_emit_provider_refresh(SnapshotSource::Processes);
+            }
         }
     }
 }
@@ -703,78 +713,22 @@ fn run_global_find_job(
 
 // ── Provider result publication ─────────────────────────────────────────────
 
-#[derive(Debug)]
-pub(crate) enum ProviderAdopt {
-    Stale,
-    Unchanged,
-    Publish(Result<Vec<Command>, String>),
+/// Latest observed provider context, used by snapshot refresh workers to
+/// decide whether a changed snapshot would actually change visible rows.
+pub(crate) struct SearchContext {
+    pub(crate) query: Option<String>,
+    pub(crate) provider_commands: Vec<Command>,
+    pub(crate) selected_item_id: Option<ItemId>,
+    refresh_pending: bool,
 }
 
-pub(crate) struct ProviderSearchState {
-    generation: u64,
-    results: Arc<Vec<ProviderCommand>>,
-    last_core: Option<Vec<Command>>,
-    last_error: Option<String>,
-}
-
-impl ProviderSearchState {
-    pub(crate) fn new() -> Self {
+impl Default for SearchContext {
+    fn default() -> Self {
         Self {
-            generation: 0,
-            results: Arc::new(Vec::new()),
-            last_core: None,
-            last_error: None,
-        }
-    }
-
-    pub(crate) fn begin(&mut self) -> u64 {
-        self.generation += 1;
-        self.generation
-    }
-
-    pub(crate) fn results(&self) -> Arc<Vec<ProviderCommand>> {
-        Arc::clone(&self.results)
-    }
-
-    pub(crate) fn clear_results(&mut self) {
-        self.results = Arc::new(Vec::new());
-        self.last_core = None;
-        self.last_error = None;
-    }
-
-    /// Adopt a result only when its generation is still current. Identical
-    /// successful results and repeated identical errors emit no event.
-    pub(crate) fn adopt(
-        &mut self,
-        generation: u64,
-        result: Result<Vec<ProviderCommand>, String>,
-    ) -> ProviderAdopt {
-        if generation != self.generation {
-            return ProviderAdopt::Stale;
-        }
-        match result {
-            Ok(commands) => {
-                let core_commands: Vec<Command> = commands
-                    .iter()
-                    .map(ProviderCommand::to_core_command)
-                    .collect();
-                self.results = Arc::new(commands);
-                self.last_error = None;
-                if self.last_core.as_ref() == Some(&core_commands) {
-                    ProviderAdopt::Unchanged
-                } else {
-                    self.last_core = Some(core_commands.clone());
-                    ProviderAdopt::Publish(Ok(core_commands))
-                }
-            }
-            Err(error) => {
-                if self.last_error.as_deref() == Some(error.as_str()) {
-                    ProviderAdopt::Unchanged
-                } else {
-                    self.last_error = Some(error.clone());
-                    ProviderAdopt::Publish(Err(error))
-                }
-            }
+            query: None,
+            provider_commands: Vec::new(),
+            selected_item_id: None,
+            refresh_pending: false,
         }
     }
 }
@@ -791,13 +745,36 @@ fn calculator_context(now_ms: u64) -> ToolsContext {
 }
 
 impl EngineShared {
-    /// Schedule background snapshot refreshes when visible (or for the one-time
-    /// startup warm). Never blocks; stale rows are served until the refresh
-    /// lands and are picked up by a later query.
+    /// Schedule both snapshot refreshes when stale (or forced for the one-time
+    /// startup warm). Never blocks.
     pub(crate) fn refresh_snapshots_if_needed(&self, force: bool) {
         if !force && !self.snapshots.is_visible() {
             return;
         }
+        self.refresh_bookmarks_if_needed(force);
+        self.refresh_process_if_needed(force);
+    }
+
+    /// Opening the palette refreshes process rows in the background; bookmarks
+    /// keep their 60 s bound.
+    pub(crate) fn refresh_snapshots_on_show(&self) {
+        self.refresh_bookmarks_if_needed(false);
+        self.refresh_process_if_needed(true);
+    }
+
+    /// Typing may refresh bookmarks on their bound, but process enumeration is
+    /// only considered for `kill <name>` queries.
+    pub(crate) fn refresh_after_provider_query(&self, query: &str) {
+        if !self.snapshots.is_visible() {
+            return;
+        }
+        self.refresh_bookmarks_if_needed(false);
+        if parse_kill_query(query).is_some() {
+            self.refresh_process_if_needed(false);
+        }
+    }
+
+    fn refresh_bookmarks_if_needed(&self, force: bool) {
         let now = self.services.clock.now_ms();
         if let Some((generation, cancel)) = self.snapshots.begin_bookmark_refresh(now, force)
             && !self
@@ -808,6 +785,10 @@ impl EngineShared {
             self.snapshots
                 .cancel_generation(SnapshotSource::Bookmarks, generation);
         }
+    }
+
+    fn refresh_process_if_needed(&self, force: bool) {
+        let now = self.services.clock.now_ms();
         if let Some((generation, cancel)) = self.snapshots.begin_process_refresh(now, force)
             && !self
                 .search_lanes
@@ -825,11 +806,12 @@ impl EngineShared {
         self.search_lanes.process_refresh.cancel_all();
     }
 
-    /// Synchronous provider search over the in-memory snapshots and rates. It
-    /// never touches disk or process enumeration and emits one atomic result.
-    pub(crate) fn search_providers_now(&self, request: RequestId, query: &str) {
-        let cancel = self.request_flag(request, RequestLane::ProviderSearch);
-        let generation = lock(&self.provider_search).begin();
+    /// Pure in-memory provider search over the warmed snapshots and rates. No
+    /// disk or process enumeration happens here; panics stay isolated.
+    pub(crate) fn search_provider_commands(
+        &self,
+        query: &str,
+    ) -> Result<Vec<ProviderCommand>, String> {
         let groups = self.snapshots.process_groups();
         let bookmarks = self.snapshots.bookmarks();
         let rates = self
@@ -849,28 +831,109 @@ impl EngineShared {
                 &context,
             )
         }));
-        let result = match result {
+        match result {
             Ok(commands) => Ok(commands),
             Err(payload) => Err(format!(
                 "Provider panicked: {}",
                 panic_text(payload.as_ref())
             )),
-        };
-        if cancel.load(Ordering::SeqCst) {
-            self.finish_request(request, RequestLane::ProviderSearch);
-        } else {
-            let outcome = lock(&self.provider_search).adopt(generation, result);
-            self.finish_request(request, RequestLane::ProviderSearch);
-            match outcome {
-                ProviderAdopt::Stale | ProviderAdopt::Unchanged => {}
-                ProviderAdopt::Publish(result) => {
-                    let _ =
-                        self.emit_action(PaletteAction::CompleteProviderSearch { request, result });
-                }
-            }
         }
-        if self.snapshots.is_visible() {
-            self.refresh_snapshots_if_needed(false);
+    }
+
+    /// Compute one atomic provider result and remember the full commands for
+    /// activation lookups by id.
+    pub(crate) fn compute_provider_search(&self, query: &str) -> Result<Vec<Command>, String> {
+        let commands = self.search_provider_commands(query)?;
+        let core_commands: Vec<Command> = commands
+            .iter()
+            .map(ProviderCommand::to_core_command)
+            .collect();
+        *self
+            .provider_results
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Arc::new(commands);
+        Ok(core_commands)
+    }
+
+    pub(crate) fn clear_provider_results(&self) {
+        *self
+            .provider_results
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Arc::new(Vec::new());
+    }
+
+    pub(crate) fn provider_results(&self) -> Arc<Vec<ProviderCommand>> {
+        Arc::clone(
+            &self
+                .provider_results
+                .read()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+
+    pub(crate) fn update_search_context(
+        &self,
+        query: Option<String>,
+        provider_commands: &[Command],
+        selected_item_id: Option<ItemId>,
+    ) {
+        let mut context = lock(&self.search_context);
+        if context.query != query {
+            context.refresh_pending = false;
+            context.query = query;
+        }
+        if context.provider_commands.as_slice() != provider_commands {
+            context.provider_commands = provider_commands.to_vec();
+        }
+        context.selected_item_id = selected_item_id;
+    }
+
+    pub(crate) fn selected_item_id(&self) -> Option<ItemId> {
+        lock(&self.search_context).selected_item_id.clone()
+    }
+
+    pub(crate) fn clear_refresh_pending(&self) {
+        lock(&self.search_context).refresh_pending = false;
+    }
+
+    /// When a changed snapshot lands, emit one light refresh action only if the
+    /// currently visible root query would actually render different rows.
+    pub(crate) fn maybe_emit_provider_refresh(&self, source: SnapshotSource) {
+        let (query, current_commands) = {
+            let context = lock(&self.search_context);
+            if context.refresh_pending {
+                return;
+            }
+            let Some(query) = context.query.clone() else {
+                return;
+            };
+            if matches!(source, SnapshotSource::Processes) && parse_kill_query(&query).is_none() {
+                return;
+            }
+            (query, context.provider_commands.clone())
+        };
+        let Ok(commands) = self.search_provider_commands(&query) else {
+            return;
+        };
+        let candidate: Vec<Command> = commands
+            .iter()
+            .map(ProviderCommand::to_core_command)
+            .collect();
+        if candidate == current_commands {
+            return;
+        }
+        {
+            let mut context = lock(&self.search_context);
+            if context.refresh_pending
+                || context.query.as_deref() != Some(query.as_str())
+                || context.provider_commands != current_commands
+            {
+                return;
+            }
+            context.refresh_pending = true;
+        }
+        if !self.emit_action(PaletteAction::RefreshProviderSearch) {
+            self.clear_refresh_pending();
         }
     }
 }
