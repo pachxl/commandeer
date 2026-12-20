@@ -1,17 +1,19 @@
 //! Native palette visibility and positioning. This adapter owns the HWND operations.
 
-use crate::palette::resize::{
-    NativeResize, PhysicalBounds, PhysicalSize, ResizeOutcome, logical_to_physical,
+use crate::palette::{
+    open::NativeOpen,
+    resize::{NativeResize, PhysicalBounds, PhysicalSize, ResizeOutcome, logical_to_physical},
 };
-use gpui::Window;
+use gpui::{Pixels, Point, Window, point, px};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::sync::Mutex;
 use windows::Win32::{
     Foundation::{COLORREF, HWND, POINT, RECT},
     Graphics::{
         Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
         Gdi::{
-            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
-            MonitorFromWindow,
+            GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+            MonitorFromPoint, MonitorFromWindow, ScreenToClient,
         },
     },
     System::Threading::{AttachThreadInput, GetCurrentThreadId},
@@ -62,7 +64,15 @@ pub struct Foreground {
 }
 
 impl Foreground {
-    fn capture() -> Option<Self> {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            window: 0,
+            process_id: 0,
+        }
+    }
+
+    pub(crate) fn capture() -> Option<Self> {
         let window = unsafe { GetForegroundWindow() };
         let mut process_id = 0;
         unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
@@ -147,50 +157,28 @@ fn key(key: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
-/// Show the palette using a palette-scale-aware width (0.5x–1.5x).
-pub fn show_scaled(
-    window: isize,
-    height: i32,
-    scale: f64,
-) -> anyhow::Result<(Option<Foreground>, ResizeOutcome)> {
-    let previous = Foreground::capture();
-    let outcome = place(window, width_for_scale(scale), height, true)?;
-    let window = HWND(window as *mut _);
-    unsafe {
-        if GetForegroundWindow() != window {
-            set_foreground(window);
-        }
-        if GetForegroundWindow() == window {
-            let _ = SetFocus(Some(window));
-        } else {
-            let _ = ShowWindow(window, SW_HIDE);
-            anyhow::bail!("Windows did not give Commandeer foreground focus");
-        }
-    }
-    Ok((previous, outcome))
-}
-
 /// Position and size the hidden palette using a palette-scale-aware width.
 pub fn prepare_scaled(window: isize, height: i32, scale: f64) -> anyhow::Result<ResizeOutcome> {
-    place(window, width_for_scale(scale), height, false)
+    place_hidden(window, width_for_scale(scale), height)
 }
 
-fn rect_bounds(rect: RECT) -> PhysicalBounds {
+fn rect_bounds(rect: RECT, monitor: isize) -> PhysicalBounds {
     PhysicalBounds {
         x: rect.left,
         y: rect.top,
         width: rect.right - rect.left,
         height: rect.bottom - rect.top,
+        monitor,
     }
 }
 
-fn place(
-    window: isize,
-    logical_width: i32,
-    height: i32,
-    reveal: bool,
-) -> anyhow::Result<ResizeOutcome> {
-    let window = HWND(window as *mut _);
+fn monitor_for_window(handle: HWND) -> isize {
+    unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST).0 as isize }
+}
+
+/// Position and size the hidden window on the cursor's monitor. Never shows it.
+fn place_hidden(window: isize, logical_width: i32, height: i32) -> anyhow::Result<ResizeOutcome> {
+    let handle = HWND(window as *mut _);
     unsafe {
         let mut pointer = POINT::default();
         GetCursorPos(&mut pointer)?;
@@ -217,40 +205,132 @@ fn place(
             bottom: y + height,
         };
         let mut current = RECT::default();
-        GetWindowRect(window, &mut current)?;
+        GetWindowRect(handle, &mut current)?;
         if current != target {
-            let flags = if reveal {
-                SWP_NOACTIVATE | SWP_SHOWWINDOW
-            } else {
-                SWP_NOACTIVATE
-            };
-            SetWindowPos(window, Some(HWND_TOPMOST), x, y, width, height, flags)?;
+            SetWindowPos(
+                handle,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE,
+            )?;
             // A monitor change can replace the bounds during WM_DPICHANGED.
-            GetWindowRect(window, &mut current)?;
+            GetWindowRect(handle, &mut current)?;
             if current != target {
-                SetWindowPos(window, Some(HWND_TOPMOST), x, y, width, height, flags)?;
-                GetWindowRect(window, &mut current)?;
-            }
-            Ok(ResizeOutcome::Applied(rect_bounds(current)))
-        } else if reveal {
-            if IsWindowVisible(window).as_bool() {
-                Ok(ResizeOutcome::Unchanged)
-            } else {
                 SetWindowPos(
-                    window,
+                    handle,
                     Some(HWND_TOPMOST),
                     x,
                     y,
                     width,
                     height,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE,
                 )?;
-                GetWindowRect(window, &mut current)?;
-                Ok(ResizeOutcome::Applied(rect_bounds(current)))
+                GetWindowRect(handle, &mut current)?;
             }
+            Ok(ResizeOutcome::Applied(rect_bounds(
+                current,
+                monitor_for_window(handle),
+            )))
         } else {
             Ok(ResizeOutcome::Unchanged)
         }
+    }
+}
+
+/// Reveal the already positioned hidden window in one visibility-only call so
+/// WM_SHOWWINDOW paints the prepared frame synchronously.
+fn reveal_hidden(window_id: isize) -> anyhow::Result<()> {
+    let handle = HWND(window_id as *mut _);
+    unsafe {
+        if IsWindowVisible(handle).as_bool() {
+            return Ok(());
+        }
+        let mut rect = RECT::default();
+        GetWindowRect(handle, &mut rect)?;
+        SetWindowPos(
+            handle,
+            Some(HWND_TOPMOST),
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )?;
+    }
+    Ok(())
+}
+
+fn focus_window(window_id: isize) -> anyhow::Result<()> {
+    let handle = HWND(window_id as *mut _);
+    unsafe {
+        if GetForegroundWindow() != handle {
+            set_foreground(handle);
+        }
+        if GetForegroundWindow() == handle {
+            let _ = SetFocus(Some(handle));
+            Ok(())
+        } else {
+            anyhow::bail!("Windows did not give Commandeer foreground focus")
+        }
+    }
+}
+
+fn hide_window(window_id: isize) {
+    if window_id == 0 {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindow(HWND(window_id as *mut _), SW_HIDE);
+    }
+}
+
+pub(crate) struct ShellOpen;
+
+impl NativeOpen for ShellOpen {
+    fn capture_foreground(&self) -> Option<Foreground> {
+        Foreground::capture()
+    }
+
+    fn prepare_show(&self, window_id: isize, height: i32, scale: f64) -> anyhow::Result<()> {
+        place_hidden(window_id, width_for_scale(scale), height)?;
+        Ok(())
+    }
+
+    fn cursor_window_position(&self, window_id: isize) -> Option<Point<Pixels>> {
+        cursor_window_position(window_id)
+    }
+
+    fn reveal(&self, window_id: isize) -> anyhow::Result<()> {
+        reveal_hidden(window_id)
+    }
+
+    fn focus(&self, window_id: isize) -> anyhow::Result<()> {
+        focus_window(window_id)
+    }
+
+    fn rollback(&self, window_id: isize, previous: Option<Foreground>) {
+        hide_window(window_id);
+        if let Some(previous) = previous {
+            previous.restore();
+        }
+    }
+
+    fn hide(&self, window_id: isize, restore_previous: Option<Foreground>) {
+        hide_window(window_id);
+        if let Some(previous) = restore_previous {
+            previous.restore();
+        }
+    }
+
+    fn is_visible(&self, window_id: isize) -> bool {
+        window_id != 0 && is_visible(window_id)
+    }
+
+    fn is_foreground(&self, window_id: isize) -> bool {
+        window_id != 0 && is_foreground(window_id)
     }
 }
 
@@ -264,7 +344,41 @@ pub(crate) fn physical_bounds(window: &Window) -> Option<PhysicalBounds> {
     let handle = hwnd(window).ok()?;
     let mut rect = RECT::default();
     unsafe { GetWindowRect(handle, &mut rect).ok()? };
-    Some(rect_bounds(rect))
+    Some(rect_bounds(rect, monitor_for_window(handle)))
+}
+
+/// GPUI's Windows mouse conversion: client pixels divided by the window's
+/// DPI scale factor.
+pub(crate) fn logical_window_point(x: f32, y: f32, dpi: u32) -> Point<Pixels> {
+    let dpi = if dpi == 0 { 96 } else { dpi } as f32;
+    let scale_factor = dpi / 96.0;
+    point(px(x / scale_factor), px(y / scale_factor))
+}
+
+pub(crate) fn cursor_window_position(window_id: isize) -> Option<Point<Pixels>> {
+    if window_id == 0 {
+        return None;
+    }
+    let handle = HWND(window_id as *mut _);
+    unsafe {
+        let mut point = POINT::default();
+        GetCursorPos(&mut point).ok()?;
+        if !ScreenToClient(handle, &mut point).as_bool() {
+            return None;
+        }
+        let dpi = GetDpiForWindow(handle);
+        Some(logical_window_point(point.x as f32, point.y as f32, dpi))
+    }
+}
+
+pub fn request_paint(window_id: isize) {
+    if window_id == 0 {
+        return;
+    }
+    let handle = HWND(window_id as *mut _);
+    unsafe {
+        let _ = InvalidateRect(Some(handle), None, false);
+    }
 }
 
 pub(crate) struct ShellResizer {
@@ -295,7 +409,8 @@ fn resize_window_physical(window: isize, target: PhysicalSize) -> ResizeOutcome 
             eprintln!("Palette resize: {error:#}");
             return ResizeOutcome::Failed;
         }
-        let current = rect_bounds(rect);
+        let monitor = monitor_for_window(handle);
+        let current = rect_bounds(rect, monitor);
         let width_changed = current.width != target.width;
         let height_changed = (current.height - target.height).abs() >= 2;
         if !width_changed && !height_changed {
@@ -332,9 +447,10 @@ fn resize_window_physical(window: isize, target: PhysicalSize) -> ResizeOutcome 
                 y: current.y,
                 width: target.width,
                 height: target.height,
+                monitor: monitor_for_window(handle),
             });
         }
-        ResizeOutcome::Applied(rect_bounds(actual))
+        ResizeOutcome::Applied(rect_bounds(actual, monitor_for_window(handle)))
     }
 }
 
@@ -365,6 +481,12 @@ pub fn is_foreground(window: isize) -> bool {
 /// window (a D3D11 composition-swapchain probe measured exact alpha blending),
 /// so the reference mechanism is visually equivalent and no fallback is
 /// needed.
+static TRANSPARENCY_CACHE: Mutex<Vec<(isize, u8)>> = Mutex::new(Vec::new());
+
+fn transparency_needs_apply(layered: bool, cached: Option<u8>, alpha: u8) -> bool {
+    !layered || cached != Some(alpha)
+}
+
 pub fn set_transparency(window: isize, transparency: f64) -> anyhow::Result<()> {
     let handle = HWND(window as *mut _);
     anyhow::ensure!(
@@ -380,12 +502,36 @@ pub fn set_transparency(window: isize, transparency: f64) -> anyhow::Result<()> 
     let alpha = ((1.0 - transparency) * 255.0) as u8;
     unsafe {
         let style = GetWindowLongW(handle, GWL_EXSTYLE);
-        let layered = WS_EX_LAYERED.0 as i32;
-        if style & layered == 0 {
-            let _ = SetWindowLongW(handle, GWL_EXSTYLE, style | layered);
+        let layered_bit = WS_EX_LAYERED.0 as i32;
+        let layered = style & layered_bit != 0;
+        let cached = {
+            let cache = TRANSPARENCY_CACHE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            cache
+                .iter()
+                .find_map(|&(id, alpha)| (id == window).then_some(alpha))
+        };
+        if !transparency_needs_apply(layered, cached, alpha) {
+            return Ok(());
+        }
+        if !layered {
+            let _ = SetWindowLongW(handle, GWL_EXSTYLE, style | layered_bit);
+        }
+        {
+            let mut cache = TRANSPARENCY_CACHE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            cache.retain(|&(id, _)| id != window);
         }
         SetLayeredWindowAttributes(handle, COLORREF(0), alpha, LWA_ALPHA)
             .map_err(|error| anyhow::anyhow!("Failed to set window transparency: {error}"))?;
+        {
+            let mut cache = TRANSPARENCY_CACHE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            cache.push((window, alpha));
+        }
     }
     Ok(())
 }
@@ -443,6 +589,26 @@ pub(crate) fn set_foreground(window: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_window_point_matches_gpui_dpi_conversion() {
+        let p = logical_window_point(120.0, 60.0, 96);
+        assert_eq!(p, point(px(120.0), px(60.0)));
+        let p = logical_window_point(150.0, 75.0, 120);
+        assert_eq!(p, point(px(120.0), px(60.0)));
+        let p = logical_window_point(300.0, 150.0, 192);
+        assert_eq!(p, point(px(150.0), px(75.0)));
+        let p = logical_window_point(10.0, 20.0, 0);
+        assert_eq!(p, point(px(10.0), px(20.0)));
+    }
+
+    #[test]
+    fn transparency_cache_reapplies_on_style_or_value_change() {
+        assert!(transparency_needs_apply(false, Some(12), 12));
+        assert!(transparency_needs_apply(true, None, 12));
+        assert!(transparency_needs_apply(true, Some(13), 12));
+        assert!(!transparency_needs_apply(true, Some(12), 12));
+    }
 
     #[test]
     fn palette_width_tracks_scale_and_clamps_to_reference_bounds() {

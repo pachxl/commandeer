@@ -20,16 +20,27 @@ impl Palette {
     /// Input entity notifications also fire for caret moves and selection
     /// changes; only a changed query should reach the engine.
     pub(crate) fn on_input_observed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (query, composing) = {
+            let input = self.input.read(cx);
+            (input.query().to_owned(), input.composing())
+        };
         if !self.visible {
+            self.last_input_query = query;
             return;
         }
-        let query = {
-            let input = self.input.read(cx);
-            if input.composing() || input.query() == self.state.query {
-                return;
+        if composing {
+            self.last_input_query = query;
+            self.request_paint(window, cx);
+            return;
+        }
+        if query == self.state.query {
+            let observed = self.last_input_query == query;
+            self.last_input_query = query;
+            if observed {
+                self.request_paint(window, cx);
             }
-            input.query().to_owned()
-        };
+            return;
+        }
         self.on_query_changed(query, false, window, cx);
     }
 
@@ -40,11 +51,27 @@ impl Palette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if composing || !self.visible || self.state.query == query {
+        if !self.visible {
+            self.last_input_query = query;
+            return;
+        }
+        if composing {
+            self.last_input_query = query;
+            self.request_paint(window, cx);
+            return;
+        }
+        let changed = self.state.query != query;
+        let observed = self.last_input_query == query;
+        self.last_input_query = query.clone();
+        if !changed {
+            if observed {
+                self.request_paint(window, cx);
+            }
             return;
         }
         perf::mark(Mark::QueryInput, query.encode_utf16().count() as i64, 0);
         self.apply_user_action_local(PaletteAction::SetQuery { query }, window, cx);
+        self.request_paint(window, cx);
     }
 
     pub(crate) fn on_engine_event(
@@ -129,6 +156,7 @@ impl Palette {
         cx: &mut Context<Self>,
     ) {
         self.apply_user_action_local(action, window, cx);
+        self.request_paint(window, cx);
     }
 
     fn apply_user_action_local(
@@ -160,6 +188,7 @@ impl Palette {
         }
         self.vm = Rc::new(vm);
         self.sync_ui(window, cx);
+        self.request_paint(window, cx);
     }
 
     pub(crate) fn sync_panel_visibility(&mut self, features: FeatureFlags, cx: &mut Context<Self>) {

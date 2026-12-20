@@ -361,6 +361,14 @@ pub(super) fn open_world(
     cx: &mut TestAppContext,
     scripts_list: Vec<ScriptInfo>,
 ) -> (World, &mut VisualTestContext) {
+    open_world_with(cx, scripts_list, |_| {})
+}
+
+pub(super) fn open_world_with(
+    cx: &mut TestAppContext,
+    scripts_list: Vec<ScriptInfo>,
+    configure: impl FnOnce(&mut PaletteInit),
+) -> (World, &mut VisualTestContext) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         views::bind_keys(cx);
@@ -395,7 +403,7 @@ pub(super) fn open_world(
     let (engine, engine_events) = Engine::new(services);
     let (intents, intent_rx) = async_channel::unbounded();
     let scale = 1.0;
-    let init = PaletteInit {
+    let mut init = PaletteInit {
         usage_session,
         engine,
         engine_events,
@@ -414,7 +422,9 @@ pub(super) fn open_world(
         enable_icons: false,
         os_shell: false,
         auto_hide: AutoHidePolicy::Enabled,
+        native_open: None,
     };
+    configure(&mut init);
     let (palette, vcx) = cx.add_window_view(move |window, cx| Palette::new(window, init, cx));
     let world = World {
         _dir: dir,

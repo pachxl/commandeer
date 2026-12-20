@@ -12,6 +12,7 @@ mod icons;
 mod keys;
 mod layout_calc;
 mod lifecycle;
+pub(crate) mod open;
 mod render;
 pub(crate) mod resize;
 mod startup;
@@ -92,6 +93,14 @@ pub struct Palette {
     resizer: Box<dyn resize::NativeResize>,
     resize_task: Option<Task<()>>,
     resize_task_token: Option<resize::ResizeToken>,
+    native_open: Arc<dyn open::NativeOpen>,
+    opening: Option<open::OpeningState>,
+    next_open_token: u64,
+    last_input_query: String,
+    refresh_catalog_on_focus: bool,
+    paint_request_queued: bool,
+    #[cfg(test)]
+    catalog_refresh_calls: usize,
     startup_notice: Option<String>,
     toasts: Vec<ToastMessage>,
     next_toast_id: u64,
@@ -185,8 +194,28 @@ impl Palette {
                 }
             }
         });
+        let native_open = Arc::clone(&self.native_open);
         let intent_task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(intent) = intent_rx.recv().await {
+                let route = match &intent {
+                    PaletteIntent::Toggle => Some(open::OpenRoute::Toggle),
+                    PaletteIntent::Open => Some(open::OpenRoute::Open),
+                    PaletteIntent::NavigateCommand(command_id) => {
+                        Some(open::OpenRoute::NavigateCommand(command_id.clone()))
+                    }
+                    PaletteIntent::CommandHotkey(command_id) => {
+                        Some(open::OpenRoute::CommandHotkey(command_id.clone()))
+                    }
+                    PaletteIntent::Shown(previous) => Some(open::OpenRoute::Shown(*previous)),
+                    _ => None,
+                };
+                if let Some(route) = route {
+                    let outcome = open::run_open_action(cx, &this, &native_open, route);
+                    if outcome == open::OpenRunOutcome::Fallback {
+                        eprintln!("Palette open deferred because GPUI was busy");
+                    }
+                    continue;
+                }
                 if this
                     .update_in(cx, |palette, window, cx| {
                         palette.on_intent(intent, window, cx);
@@ -219,8 +248,8 @@ impl Palette {
         if !self.visible {
             return;
         }
-        let focused = if self.os_shell {
-            self.window_id != 0 && shell::is_foreground(self.window_id)
+        let focused = if self.os_shell || self.window_id != 0 {
+            self.window_id != 0 && self.native_open.is_foreground(self.window_id)
         } else {
             true
         };
@@ -234,9 +263,14 @@ impl Palette {
             {
                 let _ = shell::set_transparency(self.window_id, transparency);
             }
-            self.engine.refresh_catalog();
+            if self.refresh_catalog_on_focus {
+                self.request_catalog_refresh();
+            } else {
+                self.refresh_catalog_on_focus = true;
+            }
             return;
         }
+        self.refresh_catalog_on_focus = true;
         let Some(generation) = self.click_away.visible_generation() else {
             return;
         };
@@ -247,8 +281,25 @@ impl Palette {
         }
     }
 
+    fn request_catalog_refresh(&mut self) {
+        #[cfg(test)]
+        {
+            self.catalog_refresh_calls += 1;
+        }
+        self.engine.refresh_catalog();
+    }
+
+    fn show_palette_engine(&mut self, previous: Option<Foreground>) {
+        #[cfg(test)]
+        {
+            self.catalog_refresh_calls += 1;
+        }
+        self.engine.palette_shown(previous.and_then(Foreground::id));
+    }
+
     fn on_child_layout_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sync_window_height(window, cx) {
+        let changed = self.sync_window_height(window, cx);
+        if changed && self.visible {
             cx.notify();
         }
     }

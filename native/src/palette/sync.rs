@@ -181,7 +181,9 @@ impl Palette {
             self.sync_detail(window, cx);
         }
         self.sync_window_height(window, cx);
-        cx.notify();
+        if self.visible {
+            cx.notify();
+        }
     }
 
     pub(crate) fn focus_current_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {

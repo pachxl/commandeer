@@ -54,6 +54,8 @@ pub enum Mark {
     StaleDrop,
     /// Command activated from the palette.
     Activate,
+    /// An immediate paint was requested after user input. `a`: always 0.
+    PaintRequest,
     /// First frame callback after a render.
     Frame,
 }

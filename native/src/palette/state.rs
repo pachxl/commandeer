@@ -15,6 +15,7 @@ use gpui::WindowHandle;
 use crate::{
     autostart::Autostart,
     capture::Overlay,
+    palette::open::{HotkeyBridge, OpenRoute},
     residents::Residents,
     shell::Foreground,
     theme::{PaletteTheme, ThemeChoices},
@@ -26,6 +27,7 @@ pub(crate) struct RuntimeShared {
     height: AtomicI32,
     scale_bits: AtomicU32,
     pending_show: Mutex<Option<Option<Foreground>>>,
+    hotkey_bridge: Mutex<Option<Arc<HotkeyBridge>>>,
 }
 
 impl RuntimeShared {
@@ -35,7 +37,24 @@ impl RuntimeShared {
             height: AtomicI32::new(200),
             scale_bits: AtomicU32::new((scale as f32).to_bits()),
             pending_show: Mutex::new(None),
+            hotkey_bridge: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn install_hotkey_bridge(&self, bridge: Arc<HotkeyBridge>) {
+        *self
+            .hotkey_bridge
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(bridge);
+    }
+
+    pub(crate) fn try_hotkey_toggle(&self) -> bool {
+        let bridge = self
+            .hotkey_bridge
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        bridge.is_some_and(|bridge| bridge.try_route(OpenRoute::Toggle))
     }
 
     pub fn window_id(&self) -> isize {
@@ -46,16 +65,8 @@ impl RuntimeShared {
         self.window_id.store(id, Ordering::SeqCst);
     }
 
-    pub fn height(&self) -> i32 {
-        self.height.load(Ordering::SeqCst)
-    }
-
     pub fn set_height(&self, height: i32) {
         self.height.store(height, Ordering::SeqCst);
-    }
-
-    pub fn scale(&self) -> f64 {
-        f64::from(f32::from_bits(self.scale_bits.load(Ordering::SeqCst)))
     }
 
     pub fn set_scale(&self, scale: f64) {
@@ -63,6 +74,7 @@ impl RuntimeShared {
             .store((scale as f32).to_bits(), Ordering::SeqCst);
     }
 
+    #[allow(dead_code)] // legacy Shown/pre-typing safety net and tests
     pub fn set_pending_show(&self, previous: Option<Foreground>) {
         *self
             .pending_show
@@ -85,8 +97,9 @@ pub(crate) enum PaletteIntent {
     NavigateCommand(String),
     Screenshot(Option<u64>),
     CommandHotkey(String),
-    /// The palette window was already shown and focused synchronously from the
-    /// hotkey callback so the very first keystrokes reach the input.
+    /// Compatibility route for callers/tests that report a pre-shown window;
+    /// the shared open flow still prepares state before finishing.
+    #[allow(dead_code)]
     Shown(Option<Foreground>),
     TraySetAutostart(bool),
     Quit,
@@ -126,6 +139,7 @@ pub(crate) struct PaletteInit {
     pub enable_icons: bool,
     pub os_shell: bool,
     pub auto_hide: AutoHidePolicy,
+    pub native_open: Option<Arc<dyn crate::palette::open::NativeOpen>>,
 }
 
 #[derive(Clone)]

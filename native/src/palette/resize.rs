@@ -26,6 +26,16 @@ pub(crate) struct PhysicalBounds {
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    pub monitor: isize,
+}
+
+impl PhysicalBounds {
+    fn size(self) -> PhysicalSize {
+        PhysicalSize {
+            width: self.width,
+            height: self.height,
+        }
+    }
 }
 
 impl LogicalSize {
@@ -117,6 +127,26 @@ struct Pending {
     kind: PendingKind,
 }
 
+/// A target the OS clamped to a different physical size. Do not retry it until
+/// the target, DPI, monitor, or actual bounds change.
+#[derive(Clone, Copy, Debug)]
+struct Adjusted {
+    requested: PhysicalSize,
+    delivered: PhysicalSize,
+    dpi: u32,
+    monitor: isize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FailedTarget {
+    target: PhysicalSize,
+    dpi: u32,
+    monitor: isize,
+    attempts: u32,
+}
+
+const MAX_WRITE_ATTEMPTS: u32 = 3;
+
 pub(crate) struct ResizeController {
     hold: Duration,
     desired_logical: LogicalSize,
@@ -124,6 +154,8 @@ pub(crate) struct ResizeController {
     confirmed: PhysicalBounds,
     confirmed_known: bool,
     pending: Option<Pending>,
+    adjusted: Option<Adjusted>,
+    failed: Option<FailedTarget>,
     visible: bool,
     session: u64,
     generation: u64,
@@ -138,6 +170,8 @@ impl ResizeController {
             confirmed: PhysicalBounds::default(),
             confirmed_known: false,
             pending: None,
+            adjusted: None,
+            failed: None,
             visible: false,
             session: 1,
             generation: 0,
@@ -189,6 +223,35 @@ impl ResizeController {
         target.width != self.confirmed.width || (target.height - self.confirmed.height).abs() >= 2
     }
 
+    fn monitor(&self) -> isize {
+        if self.confirmed_known {
+            self.confirmed.monitor
+        } else {
+            0
+        }
+    }
+
+    fn is_adjusted_to(&self, target: PhysicalSize) -> bool {
+        let Some(adjusted) = self.adjusted else {
+            return false;
+        };
+        self.confirmed_known
+            && adjusted.requested == target
+            && adjusted.dpi == self.dpi
+            && adjusted.monitor == self.confirmed.monitor
+            && adjusted.delivered == self.confirmed.size()
+    }
+
+    fn is_exhausted_for(&self, target: PhysicalSize) -> bool {
+        let Some(failed) = self.failed else {
+            return false;
+        };
+        failed.target == target
+            && failed.dpi == self.dpi
+            && failed.monitor == self.monitor()
+            && failed.attempts >= MAX_WRITE_ATTEMPTS
+    }
+
     fn cancel_pending(&mut self) {
         if self.pending.take().is_some() {
             self.generation = self.generation.wrapping_add(1);
@@ -218,6 +281,10 @@ impl ResizeController {
     fn reconcile(&mut self, immediate: bool, now: Instant) -> ResizeDecision {
         let target = self.physical_target();
         if !self.needs_write(target) {
+            self.cancel_pending();
+            return ResizeDecision::Nothing;
+        }
+        if self.is_adjusted_to(target) || self.is_exhausted_for(target) {
             self.cancel_pending();
             return ResizeDecision::Nothing;
         }
@@ -330,6 +397,18 @@ impl ResizeController {
         if dpi_changed {
             self.dpi = dpi;
         }
+        if let Some(adjusted) = self.adjusted
+            && (dpi_changed
+                || bounds.monitor != adjusted.monitor
+                || bounds.size() != adjusted.delivered)
+        {
+            self.adjusted = None;
+        }
+        if let Some(failed) = self.failed
+            && (dpi_changed || bounds.monitor != failed.monitor)
+        {
+            self.failed = None;
+        }
         self.confirmed = bounds;
         self.confirmed_known = true;
         if !self.visible {
@@ -371,8 +450,16 @@ impl ResizeController {
     ) -> ResizeDecision {
         match outcome {
             ResizeOutcome::Applied(bounds) => {
+                let delivered = bounds.size();
                 self.confirmed = bounds;
                 self.confirmed_known = true;
+                self.failed = None;
+                self.adjusted = (delivered != target).then_some(Adjusted {
+                    requested: target,
+                    delivered,
+                    dpi: self.dpi,
+                    monitor: bounds.monitor,
+                });
                 self.cancel_pending();
                 ResizeDecision::Nothing
             }
@@ -380,10 +467,13 @@ impl ResizeController {
                 if !self.confirmed_known {
                     self.confirmed.x = 0;
                     self.confirmed.y = 0;
+                    self.confirmed.monitor = 0;
                 }
                 self.confirmed.width = target.width;
                 self.confirmed.height = target.height;
                 self.confirmed_known = true;
+                self.adjusted = None;
+                self.failed = None;
                 self.cancel_pending();
                 ResizeDecision::Nothing
             }
@@ -392,8 +482,28 @@ impl ResizeController {
                     self.cancel_pending();
                     return ResizeDecision::Nothing;
                 }
-                let deadline = now + self.hold.max(Duration::from_millis(1));
                 let retry_target = self.physical_target();
+                let attempts = match self.failed {
+                    Some(failed)
+                        if failed.target == retry_target
+                            && failed.dpi == self.dpi
+                            && failed.monitor == self.monitor() =>
+                    {
+                        failed.attempts.saturating_add(1)
+                    }
+                    _ => 1,
+                };
+                self.failed = Some(FailedTarget {
+                    target: retry_target,
+                    dpi: self.dpi,
+                    monitor: self.monitor(),
+                    attempts,
+                });
+                if attempts >= MAX_WRITE_ATTEMPTS {
+                    self.cancel_pending();
+                    return ResizeDecision::Nothing;
+                }
+                let deadline = now + self.hold.max(Duration::from_millis(1));
                 self.schedule_pending(retry_target, deadline, PendingKind::Retry)
             }
         }
@@ -416,6 +526,7 @@ mod tests {
             y: 50,
             width,
             height,
+            monitor: 0,
         }
     }
 
@@ -424,6 +535,7 @@ mod tests {
         writes: Vec<PhysicalBounds>,
         attempts: usize,
         fail_next: usize,
+        clamp_height: Option<i32>,
     }
 
     impl FakeNative {
@@ -433,6 +545,7 @@ mod tests {
                 writes: Vec::new(),
                 attempts: 0,
                 fail_next: 0,
+                clamp_height: None,
             }
         }
 
@@ -468,11 +581,15 @@ mod tests {
                 return ResizeOutcome::Unchanged;
             }
             let origin = self.bounds.unwrap_or_default();
+            let delivered_height = self
+                .clamp_height
+                .map_or(target.height, |max| target.height.min(max));
             let next = PhysicalBounds {
                 x: origin.x,
                 y: origin.y,
                 width: target.width,
-                height: target.height,
+                height: delivered_height,
+                monitor: origin.monitor,
             };
             self.bounds = Some(next);
             self.writes.push(next);
@@ -933,6 +1050,109 @@ mod tests {
             controller.deadline_reached(token, at(base, 100)),
             ResizeDecision::Nothing
         );
+    }
+
+    #[test]
+    fn clamped_target_is_not_retried_until_target_dpi_or_monitor_changes() {
+        let (mut controller, mut native, base) = setup(180, 96);
+        native.clamp_height = Some(300);
+        let decision = controller.set_target(logical(360), base);
+        let ResizeDecision::ApplyNow(target) = decision else {
+            panic!("expected apply");
+        };
+        assert_eq!(target.height, 360);
+        assert_eq!(
+            native.pump(&mut controller, decision, base),
+            ResizeDecision::Nothing
+        );
+        assert_eq!(native.writes.len(), 1);
+        assert_eq!(native.writes[0].height, 300);
+        assert_eq!(controller.confirmed_bounds().unwrap().height, 300);
+
+        let clamped = PhysicalBounds {
+            width: 669,
+            height: 300,
+            ..bounds(669, 300)
+        };
+        for ms in (8..=80).step_by(8) {
+            assert_eq!(
+                controller.set_target(logical(360), at(base, ms)),
+                ResizeDecision::Nothing
+            );
+            assert_eq!(
+                controller.external_resize(clamped, 96, at(base, ms)),
+                ResizeDecision::Nothing
+            );
+        }
+        assert_eq!(native.writes.len(), 1);
+        assert_eq!(native.attempts, 1);
+
+        let moved_monitor = PhysicalBounds {
+            monitor: 7,
+            ..clamped
+        };
+        native.bounds = Some(moved_monitor);
+        let decision = controller.external_resize(moved_monitor, 96, at(base, 90));
+        assert!(matches!(decision, ResizeDecision::ApplyNow(_)));
+        native.pump(&mut controller, decision, at(base, 90));
+        assert_eq!(native.writes.len(), 2);
+        assert_eq!(native.writes[1].monitor, 7);
+
+        let scaled = LogicalSize {
+            width: 669,
+            height: 360,
+        };
+        let decision = controller.scale_dpi_changed(scaled, 120, at(base, 100));
+        assert!(matches!(decision, ResizeDecision::ApplyNow(_)));
+        native.pump(&mut controller, decision, at(base, 100));
+        assert_eq!(native.writes.len(), 3);
+    }
+
+    #[test]
+    fn persistent_native_failures_stop_after_bounded_attempts_per_target() {
+        let (mut controller, mut native, base) = setup(180, 96);
+        native.fail_next = 20;
+        let decision = controller.set_target(logical(360), base);
+        let ResizeDecision::WaitUntil { deadline, token } =
+            native.pump(&mut controller, decision, base)
+        else {
+            panic!("expected retry after first failure");
+        };
+        assert_eq!(native.attempts, 1);
+        let decision = controller.deadline_reached(token, deadline);
+        let ResizeDecision::WaitUntil { deadline, token } =
+            native.pump(&mut controller, decision, deadline)
+        else {
+            panic!("expected retry after second failure");
+        };
+        assert_eq!(native.attempts, 2);
+        let decision = controller.deadline_reached(token, deadline);
+        assert_eq!(
+            native.pump(&mut controller, decision, deadline),
+            ResizeDecision::Nothing
+        );
+        assert_eq!(native.attempts, 3);
+        assert!(native.writes.is_empty());
+        for ms in [300, 400, 500] {
+            assert_eq!(
+                controller.set_target(logical(360), at(base, ms)),
+                ResizeDecision::Nothing
+            );
+            assert_eq!(
+                controller.external_resize(bounds(669, 180), 96, at(base, ms)),
+                ResizeDecision::Nothing
+            );
+        }
+        assert_eq!(native.attempts, 3);
+        assert!(!controller.token_is_current(token));
+
+        native.fail_next = 0;
+        let decision = controller.set_target(logical(380), at(base, 600));
+        assert!(matches!(decision, ResizeDecision::ApplyNow(_)));
+        native.pump(&mut controller, decision, at(base, 600));
+        assert_eq!(native.attempts, 4);
+        assert_eq!(native.writes.len(), 1);
+        assert_eq!(native.writes[0].height, 380);
     }
 
     #[test]

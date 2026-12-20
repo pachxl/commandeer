@@ -2,6 +2,7 @@
 
 mod flows;
 mod geometry;
+mod open;
 mod pointer;
 mod redraw;
 mod requests;
