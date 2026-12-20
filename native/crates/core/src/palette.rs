@@ -584,6 +584,12 @@ pub struct ActionPanelState {
     pub root_items: Vec<ActionItem>,
     /// Parents whose submenu is currently open; the last entry is active.
     pub menu_stack: Vec<ActionItem>,
+    /// The row the panel was opened for, captured as painted when Ctrl+K ran.
+    /// Panel activations always target this snapshot rather than whichever row
+    /// is selected after an async refresh. If the row disappears from the
+    /// current list, the engine still runs the painted target/command, matching
+    /// the Enter rule ("what you see is what you run").
+    pub target_item: Option<PaletteItem>,
 }
 
 impl ActionPanelState {
@@ -2139,6 +2145,7 @@ impl PaletteState {
                     selected_index: 0,
                     root_items: items,
                     menu_stack: Vec::new(),
+                    target_item: None,
                 };
             }
             PaletteAction::CloseActionPanel => {
@@ -2181,6 +2188,12 @@ impl PaletteState {
                     .map(|parent| parent.id.clone())
                     .collect();
                 let action_id = item.id.clone();
+                let selected_item_id = self
+                    .action_panel
+                    .target_item
+                    .as_ref()
+                    .map(|target| target.id.clone())
+                    .or(selected_item_id);
                 self.close_action_panel();
                 if let Some(item_id) = selected_item_id.clone() {
                     effects.push(Effect::RecordUse { item_id });
@@ -2757,9 +2770,13 @@ impl PaletteState {
                     step.is_input_step() || step.is_slider_step() || step.is_form_step()
                 });
                 if has_selected && !view.action_items.is_empty() && !suppress_actions {
+                    let target_item = view.selected_item(self).cloned();
                     effects.extend(self.apply(PaletteAction::OpenActionPanel {
                         items: view.action_items.to_vec(),
                     }));
+                    if self.action_panel.open {
+                        self.action_panel.target_item = target_item;
+                    }
                 }
                 return KeyOutcome {
                     handled: true,
@@ -3005,6 +3022,14 @@ impl PaletteState {
         }
     }
 
+    fn action_panel_target_id(&self, view: &PaletteView<'_>) -> Option<ItemId> {
+        self.action_panel
+            .target_item
+            .as_ref()
+            .map(|target| target.id.clone())
+            .or_else(|| view.selected_item(self).map(|item| item.id.clone()))
+    }
+
     fn handle_action_panel_key(&mut self, event: KeyEvent, view: &PaletteView<'_>) -> KeyOutcome {
         match event.key {
             Key::Escape => {
@@ -3054,7 +3079,7 @@ impl PaletteState {
                 let index = self.effective_action_index();
                 let mut effects = Vec::new();
                 if menu_len > 0 {
-                    let selected_item_id = view.selected_item(self).map(|item| item.id.clone());
+                    let selected_item_id = self.action_panel_target_id(view);
                     effects.extend(self.apply(PaletteAction::ActivateAction {
                         index,
                         selected_item_id,
@@ -3073,8 +3098,7 @@ impl PaletteState {
                         let index = digit as usize - 1;
                         let menu_len = self.current_action_menu().len();
                         if index < menu_len {
-                            let selected_item_id =
-                                view.selected_item(self).map(|item| item.id.clone());
+                            let selected_item_id = self.action_panel_target_id(view);
                             let effects = self.apply(PaletteAction::ActivateAction {
                                 index,
                                 selected_item_id,
@@ -3099,7 +3123,7 @@ impl PaletteState {
                             .is_some_and(|shortcut| shortcut.to_lowercase() == lower)
                     });
                     if let Some(index) = found {
-                        let selected_item_id = view.selected_item(self).map(|item| item.id.clone());
+                        let selected_item_id = self.action_panel_target_id(view);
                         let effects = self.apply(PaletteAction::ActivateAction {
                             index,
                             selected_item_id,
@@ -5716,6 +5740,45 @@ mod tests {
         assert!(!state.action_panel.open);
     }
 
+    #[test]
+    fn action_panel_keeps_its_painted_target_when_rows_and_selection_change() {
+        let mut state = initial_state();
+        let a = item("a", "A");
+        let b = item("b", "B");
+        let actions = vec![ActionItem {
+            id: "run".into(),
+            label: "Run".into(),
+            has_handler: true,
+            ..ActionItem::default()
+        }];
+        let painted = [a.clone(), b.clone()];
+        let painted_view = mk_view(&painted, &actions, &[]);
+        state.handle_key(KeyEvent::ctrl(Key::Character('k')), &painted_view);
+        assert!(state.action_panel.open);
+        assert_eq!(
+            state
+                .action_panel
+                .target_item
+                .as_ref()
+                .map(|item| item.id.clone()),
+            Some(a.id.clone())
+        );
+
+        // A refresh removes A and leaves B selected at index 0. Activating the
+        // panel must still target painted A, not B.
+        let refreshed = [b.clone()];
+        let refreshed_view = mk_view(&refreshed, &actions, &[]);
+        let outcome = state.handle_key(KeyEvent::new(Key::Enter), &refreshed_view);
+        assert!(outcome.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::InvokeActionHandler {
+                selected_item_id: Some(id),
+                action_id,
+                ..
+            } if id.as_str() == "a" && action_id == "run"
+        )));
+    }
+
     // ── Confirmation lifetime ───────────────────────────────────────────────
 
     #[test]
@@ -6248,6 +6311,7 @@ mod tests {
                 ..ActionItem::default()
             }],
             menu_stack: Vec::new(),
+            target_item: None,
         };
         assert_eq!(state.action_panel.effective_index(), 0);
         assert_eq!(state.effective_action_index(), 0);

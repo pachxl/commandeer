@@ -957,6 +957,16 @@ pub(crate) struct ProviderSearchComputation {
     pub(crate) revisions: ProviderSnapshotRevisions,
 }
 
+/// Equal provider results keep their existing `Arc` so view models built from
+/// the same content compare equal and skip repaints.
+fn same_provider_results(left: &[Arc<ProviderCommand>], right: &[Arc<ProviderCommand>]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| Arc::ptr_eq(left, right) || left.as_ref() == right.as_ref())
+}
+
 /// Cached local zone/locale for the calculator context; only the current time
 /// comes from the engine clock, so typing never re-queries the OS zone/locale.
 fn calculator_context(now_ms: u64) -> ToolsContext {
@@ -1099,20 +1109,26 @@ impl EngineShared {
                 provider_commands.push(provider);
                 core_commands.push(core);
             }
-            *self
+            let mut current = self
                 .provider_results
                 .write()
-                .unwrap_or_else(|error| error.into_inner()) = Arc::new(provider_commands);
+                .unwrap_or_else(|error| error.into_inner());
+            if !same_provider_results(current.as_slice(), &provider_commands) {
+                *current = Arc::new(provider_commands);
+            }
             core_commands
         });
         ProviderSearchComputation { result, revisions }
     }
 
     pub(crate) fn clear_provider_results(&self) {
-        *self
+        let mut current = self
             .provider_results
             .write()
-            .unwrap_or_else(|error| error.into_inner()) = Arc::new(Vec::new());
+            .unwrap_or_else(|error| error.into_inner());
+        if !current.is_empty() {
+            *current = Arc::new(Vec::new());
+        }
     }
 
     pub(crate) fn provider_results(&self) -> Arc<Vec<Arc<ProviderCommand>>> {

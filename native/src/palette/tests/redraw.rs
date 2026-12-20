@@ -7,7 +7,8 @@ use commandeer_core::{
     perf::{self, Mark},
     ranking::HighlightSegment,
 };
-use commandeer_engine::ViewModelRow;
+use commandeer_engine::{EngineEvent, ViewModel, ViewModelRow};
+use commandeer_providers::{CommandAction, ProcessInfo};
 use gpui::{
     Bounds, EntityInputHandler, InputPreference, Keystroke, KeystrokeEvent, Modifiers, Pixels,
     ScrollDelta, ScrollEvent, ScrollSource, TestAppContext, TouchPhase, VisualTestContext, point,
@@ -47,6 +48,25 @@ fn icon_batch(indices: impl Iterator<Item = usize>) -> Vec<(String, Option<icons
     indices
         .map(|index| (icon_key(index), Some(icons::test_icon())))
         .collect()
+}
+
+fn process(pid: u32, name: &str) -> ProcessInfo {
+    ProcessInfo {
+        pid,
+        name: name.to_string(),
+        memory_bytes: 1024 * 1024,
+        exe_path: None,
+    }
+}
+
+fn process_kill_pids(vm: &ViewModel) -> Option<Vec<u32>> {
+    vm.provider_results
+        .iter()
+        .find(|command| command.id == "process:kill:demo")
+        .and_then(|command| match &command.action {
+            Some(CommandAction::KillProcess { pids, .. }) => Some(pids.clone()),
+            _ => None,
+        })
 }
 
 fn view_rows(items: Vec<PaletteItem>) -> Arc<Vec<ViewModelRow>> {
@@ -692,6 +712,117 @@ fn icon_result_cache_is_quiet_for_other_rows_and_prevents_new_jobs() {
         loader.take_jobs(&old_rows, &old_order).is_empty(),
         "cached icons were requested again"
     );
+}
+
+#[gpui::test]
+fn identical_provider_refresh_and_same_query_do_not_adopt_or_repaint(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.processes.set(vec![process(1, "demo")]);
+    world.show(cx);
+    cx.simulate_input("kill demo");
+    world.wait_until(cx, |palette| {
+        process_kill_pids(&palette.vm) == Some(vec![1]) && !palette.vm.rows.is_empty()
+    });
+    world.settle(cx);
+    world.draw(cx);
+
+    let notifications = Rc::new(std::cell::Cell::new(0usize));
+    let counter = Rc::clone(&notifications);
+    cx.update(|_, cx| {
+        cx.observe(&world.palette, move |_, _| {
+            counter.set(counter.get() + 1);
+        })
+        .detach();
+    });
+
+    // An identical provider refresh must reuse the published results snapshot.
+    let results_before = world.view(cx, |palette| Arc::clone(&palette.vm.provider_results));
+    let before = (count(Mark::Adopt), count(Mark::RenderStart));
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.on_engine_event(
+                EngineEvent::Action(PaletteAction::RefreshProviderSearch),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(count(Mark::Adopt), before.0, "identical refresh adopted");
+    assert_eq!(
+        count(Mark::RenderStart),
+        before.1,
+        "identical refresh repainted"
+    );
+    assert_eq!(notifications.get(), 0, "identical refresh notified");
+    assert!(Arc::ptr_eq(
+        &results_before,
+        &world.view(cx, |palette| Arc::clone(&palette.vm.provider_results))
+    ));
+
+    // Re-running the search for the same query from a scratch state also has
+    // identical results and must not replace the Arc or repaint the palette.
+    let same_query_before = (count(Mark::Adopt), count(Mark::RenderStart));
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            let mut scratch = commandeer_core::palette::initial_state();
+            let _ = palette.engine.apply_action(
+                &mut scratch,
+                PaletteAction::SetQuery {
+                    query: "kill demo".into(),
+                },
+            );
+            let vm = palette.engine.view_model(&palette.state);
+            palette.adopt_async_vm(vm, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        count(Mark::Adopt),
+        same_query_before.0,
+        "same query adopted"
+    );
+    assert_eq!(
+        count(Mark::RenderStart),
+        same_query_before.1,
+        "same query repainted"
+    );
+    assert_eq!(notifications.get(), 0, "same query notified");
+
+    // Clearing the query empties provider results once; further observes while
+    // already empty reuse that Arc and do not repaint.
+    apply(
+        &world,
+        cx,
+        PaletteAction::SetQuery {
+            query: String::new(),
+        },
+    );
+    world.settle(cx);
+    world.draw(cx);
+    let empty_results = world.view(cx, |palette| Arc::clone(&palette.vm.provider_results));
+    assert!(empty_results.is_empty());
+    let cleared_before = (count(Mark::Adopt), count(Mark::RenderStart));
+    notifications.set(0);
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            let vm = palette.engine.observe(&palette.state);
+            palette.adopt_async_vm(vm, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(count(Mark::Adopt), cleared_before.0, "empty clear adopted");
+    assert_eq!(
+        count(Mark::RenderStart),
+        cleared_before.1,
+        "empty clear repainted"
+    );
+    assert_eq!(notifications.get(), 0, "empty clear notified");
+    assert!(Arc::ptr_eq(
+        &empty_results,
+        &world.view(cx, |palette| Arc::clone(&palette.vm.provider_results))
+    ));
 }
 
 #[gpui::test]
