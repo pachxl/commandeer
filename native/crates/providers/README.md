@@ -12,23 +12,23 @@ step described below.
 
 Ported from the current reference sources:
 
-| Family                                                                         | Reference source                                                                             | Ported module           |
-| ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | ----------------------- |
-| Scripts, folders, metadata, inline live output, web search                     | `src/commands/index.ts`, `src-tauri/src/commands/fs.rs` (via `commandeer-services::scripts`) | `src/scripts.rs`        |
-| Quick Links, `{query}` templates, add/remove flows                             | `src/providers/quicklinks.ts`                                                                | `src/quicklinks.rs`     |
-| Notes, add/remove navigation, copy/detail Markdown                             | `src/providers/notes.ts`                                                                     | `src/notes.rs`          |
-| Windows System commands and confirmations                                      | `src/providers/system.ts`                                                                    | `src/system.rs`         |
-| Settings root/sub-steps, forms, paths, hotkeys, themes, sliders, feature gates | `src/commands/settings.ts`, `src/lib/configPaths.ts`, `src/lib/themes.ts`                    | `src/settings.rs`       |
-| Applications, running dots and launch actions                                  | `src/providers/appLauncher.ts`                                                               | `src/apps.rs`           |
-| Region screenshot trigger                                                      | `src/providers/screenshot.ts`                                                                | `src/screenshot.rs`     |
-| Volume mixer, output-device sliders, mute toggle                               | `src/providers/volume.ts`                                                                    | `src/volume.rs`         |
-| Monitor input commands, browse step and direct switches                        | `src/providers/monitorInput.ts`                                                              | `src/monitor_input.rs`  |
-| Clipboard history, paste/copy and clear confirmation                           | `src/providers/clipboard.ts`                                                                 | `src/clipboard.rs`      |
-| Kill Process step, grouping, `kill <name>` inline search                       | `src/providers/processes.ts`                                                                 | `src/processes.rs`      |
+| Family                                                                         | Reference source                                                                             | Ported module                       |
+| ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | ----------------------------------- |
+| Scripts, folders, metadata, inline live output, web search                     | `src/commands/index.ts`, `src-tauri/src/commands/fs.rs` (via `commandeer-services::scripts`) | `src/scripts.rs`                    |
+| Quick Links, `{query}` templates, add/remove flows                             | `src/providers/quicklinks.ts`                                                                | `src/quicklinks.rs`                 |
+| Notes, add/remove navigation, copy/detail Markdown                             | `src/providers/notes.ts`                                                                     | `src/notes.rs`                      |
+| Windows System commands and confirmations                                      | `src/providers/system.ts`                                                                    | `src/system.rs`                     |
+| Settings root/sub-steps, forms, paths, hotkeys, themes, sliders, feature gates | `src/commands/settings.ts`, `src/lib/configPaths.ts`, `src/lib/themes.ts`                    | `src/settings.rs`                   |
+| Applications, running dots and launch actions                                  | `src/providers/appLauncher.ts`                                                               | `src/apps.rs`                       |
+| Region screenshot trigger                                                      | `src/providers/screenshot.ts`                                                                | `src/screenshot.rs`                 |
+| Volume mixer, output-device sliders, mute toggle                               | `src/providers/volume.ts`                                                                    | `src/volume.rs`                     |
+| Monitor input commands, browse step and direct switches                        | `src/providers/monitorInput.ts`                                                              | `src/monitor_input.rs`              |
+| Clipboard history, paste/copy and clear confirmation                           | `src/providers/clipboard.ts`                                                                 | `src/clipboard.rs`                  |
+| Kill Process step, grouping, `kill <name>` inline search                       | `src/providers/processes.ts`                                                                 | `src/processes.rs`                  |
 | Calculator/Time Zone input steps, live preview and inline calculator search    | `src/providers/tools.ts`, `src/providers/calculator.ts`                                      | `src/tools.rs`, `src/calculator.rs` |
-| Browser bookmarks list and search                                              | `src/providers/bookmarks.ts`                                                                 | `src/bookmarks.rs`      |
-| Ctrl+K item actions, override steps, destructive confirmations                 | `src/lib/paletteActions.ts`                                                                  | `src/actions.rs`        |
-| Provider registry, priority/search ordering, complete root catalog assembly    | `src/providers/index.ts`, `src/App.tsx`                                                      | `src/registry.rs`       |
+| Browser bookmarks list and search                                              | `src/providers/bookmarks.ts`                                                                 | `src/bookmarks.rs`                  |
+| Ctrl+K item actions, override steps, destructive confirmations                 | `src/lib/paletteActions.ts`                                                                  | `src/actions.rs`                    |
+| Provider registry, priority/search ordering, complete root catalog assembly    | `src/providers/index.ts`, `src/App.tsx`                                                      | `src/registry.rs`                   |
 
 Windows-only migration decisions applied:
 
@@ -94,23 +94,36 @@ Entry points re-exported from `src/lib.rs`:
     `build_root_catalog(scripts, quicklinks, notes, features, external)`,
     `load_root_catalog(scripts, host, external)`,
     `search_providers(query, host)`.
+  - Measured search classification via `ProviderSpec::search_cost()`
+    (`ProviderSearchCost::Pure` for calculator, `Snapshot` for bookmarks and
+    processes), plus the host-free
+    `search_providers_from_snapshot(query, ProviderSearchSnapshot, rates, context)`
+    path used by the palette's synchronous immediate provider search.
+    `bookmark_search_from` and `process_search_from_groups` are the pure row
+    builders behind it.
 - **Provider helpers**
   - `apps::{AppInfo, app_command, app_commands, load_app_commands}`.
   - `volume::{AudioDevice, VOLUME_MIXER_COMMAND_ID, volume_commands}`.
   - `monitor_input::{MonitorInput, MonitorInputs, monitor_names,
-    monitor_input_commands, load_monitor_input_commands}`.
+monitor_input_commands, load_monitor_input_commands}`.
   - `clipboard::{ClipboardItem, clipboard_type, clipboard_metadata,
-    clipboard_item_to_palette, clipboard_item_from_item,
-    clear_clipboard_confirm_options}`.
+clipboard_item_to_palette, clipboard_item_from_item,
+clear_clipboard_confirm_options}`.
   - `processes::{ProcessInfo, ProcessGroup, format_memory, group_sublabel,
-    load_process_groups_from, process_group_to_item, process_search, kill_all,
-    parse_kill_query}`.
+load_process_groups_from, process_group_to_item, process_search,
+process_search_from_groups, kill_all, kill_all_verified, parse_kill_query}`.
+    Process kill actions carry the expected image name; activation re-lists
+    processes, skips exited/reused PIDs and sends `KillProcessNamed`
+    (`host.kill_process_named`) so the Windows adapter checks the image on the
+    same process handle before terminating it.
   - `tools::{tools_commands, calculator_live_preview, timezones_live_preview,
-    commit_calculator_query(_with_context), commit_timezones_query(_with_context)}`.
-  - `calculator::{calculator_search_commands(_with_context)}`; currency rates
-    use `ProviderHost::get_rates` (daily-cached `RatesService` host mapping).
-  - `bookmarks::{bookmark_command, bookmark_commands, bookmark_search}` using
-    `commandeer_files::Bookmark`.
+commit_calculator_query(_with_context), commit_timezones_query(_with_context)}`.
+  - `calculator::{calculator_search_commands(_with_context),
+calculator_search_commands_with_rates}`; host searches use
+    `ProviderHost::get_rates`, while the palette feeds its in-memory rates
+    snapshot through `_with_rates`.
+  - `bookmarks::{bookmark_command, bookmark_commands, bookmark_search,
+bookmark_search_from}` using `commandeer_files::Bookmark`.
 - **Commands**
   - `ProviderCommand` carries all legacy `Command` metadata (`id`, `label`,
     `description`, `icon`, `source`, `folder_name`, `is_folder`, `keywords`,
@@ -223,42 +236,42 @@ does not claim these steps are complete:
 4. **Implement `ProviderHost` in the composition root**
    - `handle(request)` is the single mapping point:
 
-| `HostRequest`                                                     | Suggested mapping to current APIs                                                                                                                                                    |
-| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `ReadQuicklinks` / `WriteQuicklinks`                              | `StoreService::read_quicklinks` / `write_quicklinks`                                                                                                                                 |
-| `ReadNotes` / `WriteNotes`                                        | `StoreService::read_notes` / `write_notes`                                                                                                                                           |
-| `ReadConfig` / `WriteConfig`                                      | `ConfigService::read_config` / `write_config` (atomic, preserves unknown fields and `ui_style`)                                                                                      |
-| `ReadFeatures` / `SetFeature`                                     | native preference state (`commandeer-preferences` visibility + game mode); applying game mode also re-registers the base/game hotkey; `WebSearch` toggles also refresh root commands |
-| `NewId`                                                           | UUID v4 (`uuid` already used by services)                                                                                                                                            |
-| `Confirm`                                                         | palette confirmation overlay with remembered keys (`delete-note`, `delete-quicklink`, `clear-clipboard-history`)                                                                     |
-| `ReadThemes`                                                      | `StoreService::read_themes` merged with built-in theme names via `theme_catalog_from_store` / `theme_catalog_names` (or native `assets/themes.json`)                                 |
-| `GetAutostart` / `SetAutostart`                                   | composition root's autostart adapter (registry-backed)                                                                                                                               |
-| `SetWindowDrag`                                                   | `commandeer_windows::window_drag::set_window_drag` on a worker; persist config only after success                                                                                    |
-| `SetPerMonitorAltTab`                                             | `commandeer_windows::alt_tab::set_per_monitor_alt_tab` on a worker; persist config only after success                                                                                |
-| `SetGlobalHotkey` / `SetScreenshotHotkey`                         | native validation, registration and persistence (reference `set_global_hotkey` / `set_screenshot_hotkey` semantics, collision check + rollback, update shared config)                |
-| `RunScript` / `RunScriptCapture`                                  | `commandeer_services::scripts::run_script` / `run_script_capture` on a worker (capture keeps the shared single-flight/last-good-output rules)                                        |
-| `OpenUrl`                                                         | native URL opener (`apps::open_url` / `ShellExecuteW`), never in provider code                                                                                                       |
-| `OpenPath`                                                        | native shell open for the configured scripts/data/search-root path                                                                                                                   |
-| `CopyText`                                                        | `commandeer_services::clipboard::write_clipboard_text` on a worker                                                                                                                   |
-| `SystemAction`                                                    | `action.to_windows_action()` then `commandeer_windows::system::system_action` **on the GPUI foreground thread**                                                                      |
-| `SetDarkMode`                                                     | `commandeer_windows::appearance::set_dark_mode` on a worker                                                                                                                          |
-| `SetWindowTransparency`                                           | latest-value coalesced window alpha (`set_window_transparency` equivalent)                                                                                                           |
-| `SetPaletteScale`                                                 | live palette scale application; persistence is separate                                                                                                                              |
-| `ScheduleConfigWrite` / `FlushConfigWrites`                       | stage shared config immediately, use `DebouncedConfigWriter` + serialized `ConfigService::write_config` worker; flush trailing value on step exit/dismiss                            |
-| `PreviewTheme` / `ApplyTheme` / `ApplyThemeByName` / `ApplyStyle` | theme resolver (`native/src/theme.rs` + user themes; legacy `dark`/`light` names; fallback Tokyo Night) and Default-only style (missing/Default/Onix/unknown -> Default)             |
-| `DataDir`                                                         | `AppPaths::data_dir_string` (creates the data dir through the service), then `OpenPath`                                                                                              |
-| `Toast` / `RefreshCommands`                                       | palette toast surface / rebuild root command catalog                                                                                                                                 |
-| `ListApps` / `RunningAppPaths` / `RunApp`                         | app catalog adapter (`native/src/apps.rs`) / running-process match (`Windows` name normalization) / `apps::launch` on a worker; host owns TTL/cache                      |
-| `ListBookmarks`                                                   | `commandeer_files::BookmarkService::list_bookmarks` on a worker                                                                                                                      |
-| `ReadClipboardHistory` / `ClearClipboardHistory` / `PasteToPrevious` | `ClipboardDb::read_all` / `ClipboardDb::clear` / paste-to-previous flow (hides palette, writes clipboard, refocuses prior window, sends Ctrl+V; returns delivered bool) on a worker |
-| `RevealPath`                                                      | `commandeer_services::reveal_path`                                                                                                                                                   |
-| `ListProcesses` / `KillProcess`                                   | `commandeer_windows::process::{list_processes, kill_process}` on a worker                                                                                                            |
-| `ListAudioDevices` / `GetVolume` / `SetVolume` / `ToggleMute`     | `commandeer_windows::audio::{list_audio_devices, get_volume, set_volume, toggle_mute}` on a worker; mixer page uses `list_audio_sessions`/session setters                          |
-| `CachedMonitorInputs` / `ListMonitorInputs` / `SetMonitorInput`   | `commandeer_windows::monitor_input::{cached_monitor_inputs, list_monitor_inputs, set_monitor_input}` on a worker                                                                     |
-| `StartScreenshot`                                                 | native screenshot overlay start (`delay_ms` or 0), same flow as the Insert hotkey                                                                                                    |
-| `HidePalette` / `ShowHud`                                         | hide the palette window / show the HUD pill with icon (then dismiss after the reference 1 s delay)                                                                                   |
+| `HostRequest`                                                                 | Suggested mapping to current APIs                                                                                                                                                                       |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ReadQuicklinks` / `WriteQuicklinks`                                          | `StoreService::read_quicklinks` / `write_quicklinks`                                                                                                                                                    |
+| `ReadNotes` / `WriteNotes`                                                    | `StoreService::read_notes` / `write_notes`                                                                                                                                                              |
+| `ReadConfig` / `WriteConfig`                                                  | `ConfigService::read_config` / `write_config` (atomic, preserves unknown fields and `ui_style`)                                                                                                         |
+| `ReadFeatures` / `SetFeature`                                                 | native preference state (`commandeer-preferences` visibility + game mode); applying game mode also re-registers the base/game hotkey; `WebSearch` toggles also refresh root commands                    |
+| `NewId`                                                                       | UUID v4 (`uuid` already used by services)                                                                                                                                                               |
+| `Confirm`                                                                     | palette confirmation overlay with remembered keys (`delete-note`, `delete-quicklink`, `clear-clipboard-history`)                                                                                        |
+| `ReadThemes`                                                                  | `StoreService::read_themes` merged with built-in theme names via `theme_catalog_from_store` / `theme_catalog_names` (or native `assets/themes.json`)                                                    |
+| `GetAutostart` / `SetAutostart`                                               | composition root's autostart adapter (registry-backed)                                                                                                                                                  |
+| `SetWindowDrag`                                                               | `commandeer_windows::window_drag::set_window_drag` on a worker; persist config only after success                                                                                                       |
+| `SetPerMonitorAltTab`                                                         | `commandeer_windows::alt_tab::set_per_monitor_alt_tab` on a worker; persist config only after success                                                                                                   |
+| `SetGlobalHotkey` / `SetScreenshotHotkey`                                     | native validation, registration and persistence (reference `set_global_hotkey` / `set_screenshot_hotkey` semantics, collision check + rollback, update shared config)                                   |
+| `RunScript` / `RunScriptCapture`                                              | `commandeer_services::scripts::run_script` / `run_script_capture` on a worker (capture keeps the shared single-flight/last-good-output rules)                                                           |
+| `OpenUrl`                                                                     | native URL opener (`apps::open_url` / `ShellExecuteW`), never in provider code                                                                                                                          |
+| `OpenPath`                                                                    | native shell open for the configured scripts/data/search-root path                                                                                                                                      |
+| `CopyText`                                                                    | `commandeer_services::clipboard::write_clipboard_text` on a worker                                                                                                                                      |
+| `SystemAction`                                                                | `action.to_windows_action()` then `commandeer_windows::system::system_action` **on the GPUI foreground thread**                                                                                         |
+| `SetDarkMode`                                                                 | `commandeer_windows::appearance::set_dark_mode` on a worker                                                                                                                                             |
+| `SetWindowTransparency`                                                       | latest-value coalesced window alpha (`set_window_transparency` equivalent)                                                                                                                              |
+| `SetPaletteScale`                                                             | live palette scale application; persistence is separate                                                                                                                                                 |
+| `ScheduleConfigWrite` / `FlushConfigWrites`                                   | stage shared config immediately, use `DebouncedConfigWriter` + serialized `ConfigService::write_config` worker; flush trailing value on step exit/dismiss                                               |
+| `PreviewTheme` / `ApplyTheme` / `ApplyThemeByName` / `ApplyStyle`             | theme resolver (`native/src/theme.rs` + user themes; legacy `dark`/`light` names; fallback Tokyo Night) and Default-only style (missing/Default/Onix/unknown -> Default)                                |
+| `DataDir`                                                                     | `AppPaths::data_dir_string` (creates the data dir through the service), then `OpenPath`                                                                                                                 |
+| `Toast` / `RefreshCommands`                                                   | palette toast surface / rebuild root command catalog                                                                                                                                                    |
+| `ListApps` / `RunningAppPaths` / `RunApp`                                     | app catalog adapter (`native/src/apps.rs`) / running-process match (`Windows` name normalization) / `apps::launch` on a worker; host owns TTL/cache                                                     |
+| `ListBookmarks`                                                               | `commandeer_files::BookmarkService::list_bookmarks` on a worker                                                                                                                                         |
+| `ReadClipboardHistory` / `ClearClipboardHistory` / `PasteToPrevious`          | `ClipboardDb::read_all` / `ClipboardDb::clear` / paste-to-previous flow (hides palette, writes clipboard, refocuses prior window, sends Ctrl+V; returns delivered bool) on a worker                     |
+| `RevealPath`                                                                  | `commandeer_services::reveal_path`                                                                                                                                                                      |
+| `ListProcesses` / `KillProcess` / `KillProcessNamed`                          | `commandeer_windows::process::{list_processes, kill_process, kill_process_named}` on a worker                                                                                                           |
+| `ListAudioDevices` / `GetVolume` / `SetVolume` / `ToggleMute`                 | `commandeer_windows::audio::{list_audio_devices, get_volume, set_volume, toggle_mute}` on a worker; mixer page uses `list_audio_sessions`/session setters                                               |
+| `CachedMonitorInputs` / `ListMonitorInputs` / `SetMonitorInput`               | `commandeer_windows::monitor_input::{cached_monitor_inputs, list_monitor_inputs, set_monitor_input}` on a worker                                                                                        |
+| `StartScreenshot`                                                             | native screenshot overlay start (`delay_ms` or 0), same flow as the Insert hotkey                                                                                                                       |
+| `HidePalette` / `ShowHud`                                                     | hide the palette window / show the HUD pill with icon (then dismiss after the reference 1 s delay)                                                                                                      |
 | `ReadOverrides` / `WriteOverrides` / `SetCommandHotkey` / `ReloadCurrentStep` | `StoreService::{read_overrides, write_overrides}` (update shared override cache)/ `set_command_hotkey` semantics (validate/register/rollback/atomic write, then re-read) / re-run the current step load |
-| `GetRates`                                                        | `RatesService::get_rates` daily-cached offline fallback (synchronous from provider perspective)                                                                                      |
+| `GetRates`                                                                    | `RatesService::get_rates` daily-cached offline fallback (synchronous from provider perspective)                                                                                                         |
 
 5. **Provider integration**
    - All providers return typed commands/steps; convert with

@@ -1118,6 +1118,10 @@ impl NativeHost {
                 services.processes.kill_process(pid)?;
                 Ok(HostResponse::Unit)
             }
+            HostRequest::KillProcessNamed { pid, name } => {
+                services.processes.kill_process_named(pid, &name)?;
+                Ok(HostResponse::Unit)
+            }
             HostRequest::ListAudioDevices => {
                 Ok(HostResponse::AudioDevices(services.audio.list_devices()?))
             }

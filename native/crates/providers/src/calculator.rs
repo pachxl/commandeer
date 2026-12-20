@@ -7,7 +7,8 @@
 use commandeer_core::palette::CommandSource;
 use commandeer_core::ranking::js_trim;
 use commandeer_tools::{
-    CurrencyRatesState, ToolEffect, ToolSearchCommand, ToolSource, ToolsContext, calculator_search,
+    CurrencyRates, CurrencyRatesState, ToolEffect, ToolSearchCommand, ToolSource, ToolsContext,
+    calculator_search,
 };
 
 use crate::host::ProviderHost;
@@ -45,6 +46,25 @@ pub(crate) fn tool_search_to_provider(row: ToolSearchCommand) -> ProviderCommand
         ToolEffect::Toast { .. } => None,
     };
     command
+}
+
+/// Pure calculator search over an already-loaded rates snapshot. Empty queries
+/// return early. This never touches the host, so it can run synchronously in
+/// the palette's provider path while rates refresh in the background.
+pub fn calculator_search_commands_with_rates(
+    query: &str,
+    context: &ToolsContext,
+    rates: Option<&CurrencyRates>,
+) -> Vec<ProviderCommand> {
+    if js_trim(query).is_empty() {
+        return Vec::new();
+    }
+    let mut state = CurrencyRatesState::new();
+    if let Some(rates) = rates {
+        state.complete(Ok(rates.clone()));
+    }
+    let rows = calculator_search(query, context, &mut state, || {});
+    rows.into_iter().map(tool_search_to_provider).collect()
 }
 
 /// Port of `calculatorProvider.search(query, config)` using the supplied
@@ -153,6 +173,28 @@ mod tests {
             host.requests.get(before),
             Some(HostRequest::GetRates)
         ));
+    }
+
+    #[test]
+    fn pure_rate_snapshot_search_matches_host_search_without_reads() {
+        let context = ToolsContext::new(1_797_681_600_000, "America/New_York");
+        let currency = rates();
+        let pure =
+            calculator_search_commands_with_rates("100 usd in eur", &context, Some(&currency));
+        let mut host = MemoryHost::new();
+        host.rates = Some(currency.clone());
+        let hosted =
+            calculator_search_commands_with_context("100 usd in eur", &context, &mut host).unwrap();
+        assert_eq!(pure, hosted);
+        assert_eq!(pure[0].label, "92.00 EUR");
+        assert_eq!(host.requests, vec![HostRequest::GetRates]);
+
+        let untouched = MemoryHost::new();
+        let pure = calculator_search_commands_with_rates("6*7", &context, None);
+        assert_eq!(pure.len(), 2);
+        assert_eq!(pure[0].label, "42");
+        assert!(untouched.requests.is_empty());
+        assert!(calculator_search_commands_with_rates("  ", &context, Some(&currency)).is_empty());
     }
 
     #[test]

@@ -8,11 +8,14 @@
 //! 3. provider commands sorted by descending priority with stable ties,
 //! 4. `builtin:settings` last.
 
+use commandeer_files::Bookmark;
 use commandeer_services::{Note, Quicklink, ScriptInfo};
+use commandeer_tools::{CurrencyRates, ToolsContext};
 
 use crate::host::ProviderHost;
 use crate::model::{FeatureFlags, ProviderCommand};
 use crate::notes::note_commands;
+use crate::processes::ProcessGroup;
 use crate::quicklinks::quicklink_commands;
 use crate::scripts::scripts_to_commands;
 use crate::settings::settings_command;
@@ -23,6 +26,28 @@ pub struct ProviderSpec {
     pub id: &'static str,
     pub name: &'static str,
     pub priority: i32,
+}
+
+/// Measured cost class for providers that contribute inline search rows.
+/// Cheap pure providers and snapshot-backed matching all run in memory with no
+/// disk or process enumeration on the query path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderSearchCost {
+    /// Pure in-memory evaluation (calculator).
+    Pure,
+    /// In-memory matching over a bounded-age snapshot refreshed off-thread.
+    Snapshot,
+}
+
+impl ProviderSpec {
+    /// Search cost classification; `None` for catalog-only providers.
+    pub fn search_cost(&self) -> Option<ProviderSearchCost> {
+        match self.id {
+            "calculator" => Some(ProviderSearchCost::Pure),
+            "bookmarks" | "processes" => Some(ProviderSearchCost::Snapshot),
+            _ => None,
+        }
+    }
 }
 
 pub const APPS_PROVIDER: ProviderSpec = ProviderSpec {
@@ -256,6 +281,44 @@ pub fn load_root_catalog(
         }
     }
     Ok(assemble_catalog(scripts, &features, buckets))
+}
+
+/// In-memory snapshots used by the synchronous provider search path. Missing
+/// snapshots simply contribute no rows; callers schedule a background refresh
+/// and never wait for disk or process enumeration.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProviderSearchSnapshot<'a> {
+    pub process_groups: Option<&'a [ProcessGroup]>,
+    pub bookmarks: Option<&'a [Bookmark]>,
+}
+
+/// Pure provider search over the supplied snapshots and rates snapshot. Same
+/// provider order, rows, ids, keywords and duplicate rules as
+/// [`search_providers`], without touching a [`ProviderHost`].
+pub fn search_providers_from_snapshot(
+    query: &str,
+    snapshot: &ProviderSearchSnapshot<'_>,
+    rates: Option<&CurrencyRates>,
+    context: &ToolsContext,
+) -> Vec<ProviderCommand> {
+    let mut commands = Vec::new();
+    for provider in ordered_providers() {
+        let mut rows = match provider.id {
+            "processes" => crate::processes::process_search_from_groups(
+                snapshot.process_groups.unwrap_or(&[]),
+                query,
+            ),
+            "calculator" => {
+                crate::calculator::calculator_search_commands_with_rates(query, context, rates)
+            }
+            "bookmarks" => {
+                crate::bookmarks::bookmark_search_from(snapshot.bookmarks.unwrap_or(&[]), query)
+            }
+            _ => Vec::new(),
+        };
+        commands.append(&mut rows);
+    }
+    commands
 }
 
 /// Port of `searchAllProviders(query, config)`: descending provider priority
@@ -652,6 +715,87 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].id, "calculator:result");
         assert_eq!(rows[1].id, "calculator:google");
+    }
+
+    #[test]
+    fn snapshot_search_matches_host_search_and_provider_order() {
+        let mut host = crate::host::MemoryHost::new();
+        host.processes = vec![
+            crate::processes::ProcessInfo {
+                pid: 1,
+                name: "demo".to_string(),
+                memory_bytes: 1024 * 1024,
+                exe_path: None,
+            },
+            crate::processes::ProcessInfo {
+                pid: 2,
+                name: "demo-helper".to_string(),
+                memory_bytes: 512 * 1024,
+                exe_path: None,
+            },
+        ];
+        host.bookmarks = vec![
+            Bookmark {
+                name: "Kill Demo".to_string(),
+                url: "https://demo.test/".to_string(),
+                browser: "Chrome".to_string(),
+            },
+            Bookmark {
+                name: "Duplicate Demo".to_string(),
+                url: "https://demo.test/".to_string(),
+                browser: "Edge".to_string(),
+            },
+        ];
+        let query = "kill demo";
+        let expected = search_providers(query, &mut host);
+        let groups = crate::processes::load_process_groups_from(&host.processes);
+        let snapshot = ProviderSearchSnapshot {
+            process_groups: Some(&groups),
+            bookmarks: Some(&host.bookmarks),
+        };
+        let context = ToolsContext::new(1_797_681_600_000, "America/New_York");
+        let actual = search_providers_from_snapshot(query, &snapshot, None, &context);
+        let ids: Vec<&str> = actual.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "process:kill:demo",
+                "process:kill:demo-helper",
+                "bookmark:https://demo.test/"
+            ]
+        );
+        assert_eq!(
+            actual
+                .iter()
+                .map(|row| row.to_core_command())
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|row| row.to_core_command())
+                .collect::<Vec<_>>()
+        );
+
+        // Empty snapshots contribute nothing without a provider error.
+        let empty = search_providers_from_snapshot(
+            "kill demo",
+            &ProviderSearchSnapshot::default(),
+            None,
+            &context,
+        );
+        assert!(empty.is_empty());
+        assert_eq!(
+            CALCULATOR_PROVIDER.search_cost(),
+            Some(ProviderSearchCost::Pure)
+        );
+        assert_eq!(
+            BOOKMARKS_PROVIDER.search_cost(),
+            Some(ProviderSearchCost::Snapshot)
+        );
+        assert_eq!(
+            PROCESSES_PROVIDER.search_cost(),
+            Some(ProviderSearchCost::Snapshot)
+        );
+        assert_eq!(APPS_PROVIDER.search_cost(), None);
     }
 
     #[test]

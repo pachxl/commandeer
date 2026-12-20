@@ -34,10 +34,14 @@ use crate::ranking::{js_trim, js_trim_start};
 
 /// Maximum number of matched rows rendered/addressable at once.
 pub const MAX_VISIBLE_ITEMS: usize = 50;
-/// Debounce between `@find` keystrokes and the backend file search effect.
-pub const FIND_DEBOUNCE_MS: u64 = 120;
-/// Debounce between root keystrokes and dynamic provider search.
-pub const PROVIDER_DEBOUNCE_MS: u64 = 150;
+/// Coalescing delay before the expensive `@find` Everything/walk fallback.
+/// Indexed `@find` queries start immediately (synthetic in-memory FTS p95
+/// ~0.8 ms); only the fallback waits, because that path can walk directories
+/// or block up to the 600 ms Everything IPC timeout.
+pub const FIND_DEBOUNCE_MS: u64 = 50;
+/// Root provider search runs immediately from warmed in-memory snapshots, with
+/// no debounce. Kept at zero for protocol compatibility.
+pub const PROVIDER_DEBOUNCE_MS: u64 = 0;
 /// Fixed root footer command id for Settings.
 pub const SETTINGS_COMMAND_ID: &str = "builtin:settings";
 /// Fixed Windows volume mixer command id.
@@ -1331,6 +1335,9 @@ pub enum PaletteAction {
     ReloadStep,
     /// Focus/show event: drop the cached `@search` folder list and cancel it.
     PaletteShown,
+    /// Re-run the dynamic provider search for the current root query without
+    /// changing the query or selection (used when a warmed snapshot changes).
+    RefreshProviderSearch,
     // Request completions.
     CompleteStepLoad {
         request: RequestId,
@@ -1805,6 +1812,35 @@ impl PaletteState {
                 self.error = None;
                 self.recompute_loading();
                 self.bump_view_generation();
+            }
+            PaletteAction::RefreshProviderSearch => {
+                if let Some(active) = self.requests.provider_search.take() {
+                    effects.push(Effect::CancelRequest {
+                        request: active.id,
+                        lane: RequestLane::ProviderSearch,
+                    });
+                }
+                let at = self.at_mode();
+                if self.step_stack.is_empty()
+                    && at.at_raw.is_none()
+                    && !js_trim(&self.query).is_empty()
+                {
+                    let query = self.query.clone();
+                    let request = self.alloc_request_id();
+                    let session = self.session_id;
+                    self.requests.provider_search = Some(ActiveRequest {
+                        id: request,
+                        session,
+                        step_id: None,
+                        step_instance: None,
+                        query: Some(query.clone()),
+                    });
+                    effects.push(Effect::SearchProviders {
+                        request,
+                        session,
+                        query,
+                    });
+                }
             }
             PaletteAction::CompleteStepLoad { request, result } => {
                 let matches = self.requests.step_load.as_ref().is_some_and(|active| {
@@ -4278,6 +4314,49 @@ mod tests {
     }
 
     #[test]
+    fn refresh_provider_search_reruns_current_query_without_resetting_selection() {
+        let mut state = initial_state();
+        let effects = state.apply(PaletteAction::SetQuery {
+            query: "kill demo".into(),
+        });
+        let p1 = provider_request(&effects);
+        state.apply(PaletteAction::CompleteProviderSearch {
+            request: p1,
+            result: Ok(vec![command("row")]),
+        });
+        state.apply(PaletteAction::SetSelection { index: 1 });
+        let effects = state.apply(PaletteAction::RefreshProviderSearch);
+        let p2 = provider_request(&effects);
+        assert_ne!(p1, p2);
+        assert_eq!(state.query, "kill demo");
+        assert_eq!(state.selected_index, 1);
+        state.apply(PaletteAction::CompleteProviderSearch {
+            request: p2,
+            result: Ok(vec![command("row2")]),
+        });
+        assert_eq!(state.provider_commands[0].id.as_str(), "row2");
+
+        // No provider re-run when the root query is inactive.
+        let effects = state.apply(PaletteAction::SetQuery { query: "".into() });
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::SearchProviders { .. }))
+        );
+        let effects = state.apply(PaletteAction::RefreshProviderSearch);
+        assert!(effects.is_empty());
+        state.apply(PaletteAction::PushStep { step: step("s") });
+        let effects = state.apply(PaletteAction::RefreshProviderSearch);
+        assert!(effects.is_empty());
+        state.apply(PaletteAction::PopStep);
+        state.apply(PaletteAction::SetQuery {
+            query: "@find foo".into(),
+        });
+        let effects = state.apply(PaletteAction::RefreshProviderSearch);
+        assert!(effects.is_empty());
+    }
+
+    #[test]
     fn provider_search_results_are_sequenced_and_inactive_modes_clear() {
         let mut state = initial_state();
         let effects = state.apply(PaletteAction::SetQuery { query: "ku".into() });
@@ -5905,8 +5984,10 @@ mod tests {
 
     #[test]
     fn public_protocol_surface_smoke() {
-        assert_eq!(FIND_DEBOUNCE_MS, 120);
-        assert_eq!(PROVIDER_DEBOUNCE_MS, 150);
+        // Provider search is immediate (warmed snapshots); only the costly
+        // @find fallback coalesces before Everything/walk.
+        assert_eq!(FIND_DEBOUNCE_MS, 50);
+        assert_eq!(PROVIDER_DEBOUNCE_MS, 0);
         assert_eq!(CommandId::new("c").as_str(), "c");
         assert_eq!(StepId::new("s").as_str(), "s");
         assert_eq!(ConfirmationRequestId::new(7).get(), 7);

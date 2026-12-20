@@ -5,6 +5,7 @@
 //! root builds the real adapters in [`crate::windows_services`].
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -230,6 +231,12 @@ pub trait ProcessBackend: Send + Sync {
     fn list_processes(&self) -> Result<Vec<ProcessInfo>, String>;
     fn snapshot_processes(&self) -> Vec<ProcessInfo>;
     fn kill_process(&self, pid: u32) -> Result<(), String>;
+    /// Terminate only when the process image still matches `expected_name`,
+    /// guarding against pid reuse between display and activation.
+    fn kill_process_named(&self, pid: u32, expected_name: &str) -> Result<(), String> {
+        let _ = expected_name;
+        self.kill_process(pid)
+    }
 }
 
 pub trait AudioBackend: Send + Sync {
@@ -257,10 +264,19 @@ pub trait RatesBackend: Send + Sync {
 
 /// Native two-stage file search and active-folder snapshot.
 pub trait FileSearchBackend: Send + Sync {
-    /// Fast indexed results after the 16 ms delay; `None` falls back to the
-    /// 120 ms debounced global search.
+    /// Fast indexed results queried immediately; `None` falls back to the
+    /// coalesced Everything/walk global search.
     fn indexed(&self, query: &str) -> Option<Result<Vec<PaletteItem>, String>>;
     fn global(&self, query: &str) -> Result<Vec<PaletteItem>, String>;
+    /// Cancellable Everything/walk fallback. Default delegates to `global`.
+    fn global_cancellable(
+        &self,
+        query: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<PaletteItem>, String> {
+        let _ = cancel;
+        self.global(query)
+    }
     /// Capture the foreground Explorer window before the palette is shown.
     fn capture_folder(&self, hwnd: Option<isize>);
     /// Enumerate the folder captured for this palette session.

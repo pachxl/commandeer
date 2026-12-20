@@ -163,6 +163,47 @@ pub fn kill_all(pids: &[u32], host: &mut dyn ProviderHost) -> Result<(), String>
     Ok(())
 }
 
+/// Verify a displayed process group against a fresh process listing before
+/// terminating anything. A pid that exited, or was reused by another image
+/// name, is skipped; each surviving pid is then killed through the named host
+/// request so the OS-level check runs on the same handle. Fails only when no
+/// pid still belongs to `process_name` or every verified kill failed.
+pub fn kill_all_verified(
+    process_name: &str,
+    pids: &[u32],
+    host: &mut dyn ProviderHost,
+) -> Result<(), String> {
+    if pids.is_empty() {
+        return Ok(());
+    }
+    let expected = process_name.to_lowercase();
+    let current = host
+        .list_processes()
+        .map_err(|error| format!("could not verify running processes: {error}"))?;
+    let targets: Vec<u32> = pids
+        .iter()
+        .copied()
+        .filter(|pid| {
+            current
+                .iter()
+                .any(|process| process.pid == *pid && process.name.to_lowercase() == expected)
+        })
+        .collect();
+    if targets.is_empty() {
+        return Err(format!("{process_name} is no longer running"));
+    }
+    let mut errors: Vec<String> = Vec::new();
+    for &pid in &targets {
+        if let Err(error) = host.kill_process_named(pid, process_name) {
+            errors.push(error);
+        }
+    }
+    if errors.len() == targets.len() {
+        return Err(errors[0].clone());
+    }
+    Ok(())
+}
+
 /// Port of `killProcessCommand`.
 pub fn kill_process_command() -> ProviderCommand {
     let mut command = ProviderCommand::new("builtin:kill-process", "Kill Process", "trash");
@@ -193,7 +234,7 @@ pub(crate) fn select_kill(
 ) -> Result<ProviderStepResult, String> {
     let group = process_group_from_item(item)
         .ok_or_else(|| "process item has no process payload".to_string())?;
-    kill_all(&group.pids, host)?;
+    kill_all_verified(&group.name, &group.pids, host)?;
     Ok(ProviderStepResult::Done)
 }
 
@@ -246,18 +287,10 @@ pub fn parse_kill_query(query: &str) -> Option<String> {
     Some(captured.to_lowercase())
 }
 
-/// Port of `processesProvider.search(query)`.
-pub fn process_search(
-    query: &str,
-    host: &mut dyn ProviderHost,
-) -> Result<Vec<ProviderCommand>, String> {
-    let Some(needle) = parse_kill_query(query) else {
-        return Ok(Vec::new());
-    };
-    let groups = load_process_groups(host)?;
+fn process_search_groups(groups: &[ProcessGroup], needle: &str) -> Vec<ProviderCommand> {
     let mut commands = Vec::new();
     for group in groups {
-        if !group.name.to_lowercase().contains(&needle) {
+        if !group.name.to_lowercase().contains(needle) {
             continue;
         }
         if commands.len() == 8 {
@@ -268,7 +301,7 @@ pub fn process_search(
             format!("Kill {}", group.name),
             "trash",
         );
-        command.description = Some(group_sublabel(&group));
+        command.description = Some(group_sublabel(group));
         command.icon_path = group.exe_path.clone();
         command.source = Some(CommandSource::System);
         command.keywords = vec!["kill".to_string()];
@@ -277,11 +310,32 @@ pub fn process_search(
             group: group.clone(),
         };
         command.action = Some(CommandAction::KillProcess {
+            name: group.name.clone(),
             pids: group.pids.clone(),
         });
         commands.push(command);
     }
-    Ok(commands)
+    commands
+}
+
+/// Pure `kill <name>` search over already-grouped snapshot rows.
+pub fn process_search_from_groups(groups: &[ProcessGroup], query: &str) -> Vec<ProviderCommand> {
+    let Some(needle) = parse_kill_query(query) else {
+        return Vec::new();
+    };
+    process_search_groups(groups, &needle)
+}
+
+/// Port of `processesProvider.search(query)`.
+pub fn process_search(
+    query: &str,
+    host: &mut dyn ProviderHost,
+) -> Result<Vec<ProviderCommand>, String> {
+    let Some(needle) = parse_kill_query(query) else {
+        return Ok(Vec::new());
+    };
+    let groups = load_process_groups(host)?;
+    Ok(process_search_groups(&groups, &needle))
 }
 
 #[cfg(test)]
@@ -372,10 +426,76 @@ mod tests {
         assert_eq!(
             host.requests,
             vec![
-                HostRequest::KillProcess { pid: 10 },
-                HostRequest::KillProcess { pid: 11 }
+                HostRequest::ListProcesses,
+                HostRequest::KillProcessNamed {
+                    pid: 10,
+                    name: "demo.exe".to_string()
+                },
+                HostRequest::KillProcessNamed {
+                    pid: 11,
+                    name: "demo.exe".to_string()
+                }
             ]
         );
+    }
+
+    #[test]
+    fn kill_verification_skips_exited_and_reused_pids() {
+        let mut host = MemoryHost::new();
+        host.processes = vec![
+            process(10, "demo.exe", 20, Some("C:/demo.exe")),
+            process(11, "demo.exe", 30, None),
+            process(12, "other.exe", 5, None),
+        ];
+        let items = RootStepFactory::ProcessKill
+            .build()
+            .load(&mut host)
+            .unwrap();
+        host.requests.clear();
+
+        // PID 10 was reused by another image; PID 11 is gone.
+        host.processes = vec![
+            process(10, "other.exe", 99, None),
+            process(12, "other.exe", 5, None),
+            process(13, "demo.exe", 20, None),
+        ];
+        let error = RootStepFactory::ProcessKill
+            .build()
+            .on_select(&items[0], &mut host)
+            .unwrap_err();
+        assert!(error.contains("no longer running"), "{error}");
+        assert_eq!(host.requests, vec![HostRequest::ListProcesses]);
+
+        // One matching PID remains: only that PID is requested for termination.
+        host.requests.clear();
+        host.processes = vec![
+            process(10, "other.exe", 99, None),
+            process(11, "demo.exe", 30, None),
+        ];
+        assert_eq!(
+            RootStepFactory::ProcessKill
+                .build()
+                .on_select(&items[0], &mut host)
+                .unwrap(),
+            ProviderStepResult::Done
+        );
+        assert_eq!(
+            host.requests,
+            vec![
+                HostRequest::ListProcesses,
+                HostRequest::KillProcessNamed {
+                    pid: 11,
+                    name: "demo.exe".to_string()
+                }
+            ]
+        );
+
+        // A failed verification listing kills nothing.
+        host.requests.clear();
+        host.fail(&HostRequest::ListProcesses, "enumeration failed");
+        let error = kill_all_verified("demo.exe", &[10], &mut host).unwrap_err();
+        assert!(error.contains("enumeration failed"), "{error}");
+        assert_eq!(host.requests, vec![HostRequest::ListProcesses]);
     }
 
     #[test]
@@ -442,7 +562,10 @@ mod tests {
         assert_eq!(commands[0].source, Some(CommandSource::System));
         assert_eq!(
             commands[0].action,
-            Some(CommandAction::KillProcess { pids: vec![0] })
+            Some(CommandAction::KillProcess {
+                name: "demo-0".to_string(),
+                pids: vec![0]
+            })
         );
         assert!(commands[0].folder_name.is_none());
 
@@ -454,6 +577,10 @@ mod tests {
                 .is_empty()
         );
         assert!(untouched.requests.is_empty());
+
+        // Snapshot search returns the identical rows without a host read.
+        let groups = load_process_groups_from(&host.processes);
+        assert_eq!(process_search_from_groups(&groups, "kill demo"), commands);
     }
 
     #[test]

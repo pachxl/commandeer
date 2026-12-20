@@ -47,6 +47,24 @@ pub fn load_bookmark_commands(host: &mut dyn ProviderHost) -> Result<Vec<Provide
     Ok(bookmark_commands(&bookmarks))
 }
 
+/// Pure bookmark search over an already-warmed snapshot. Lowercase substring
+/// match over name/url requiring at least two UTF-16 code units; shorter
+/// queries return early. The rows, order and filters match [`bookmark_search`].
+pub fn bookmark_search_from(bookmarks: &[Bookmark], query: &str) -> Vec<ProviderCommand> {
+    let trimmed = js_trim(query).to_lowercase();
+    if trimmed.is_empty() || trimmed.encode_utf16().count() < 2 {
+        return Vec::new();
+    }
+    bookmarks
+        .iter()
+        .filter(|bookmark| {
+            bookmark.name.to_lowercase().contains(&trimmed)
+                || bookmark.url.to_lowercase().contains(&trimmed)
+        })
+        .map(bookmark_command)
+        .collect()
+}
+
 /// Port of `bookmarksProvider.search(query, config)`: lowercase substring
 /// match over name/url requiring at least two UTF-16 code units; queries shorter
 /// than that return early without reading bookmarks.
@@ -59,14 +77,7 @@ pub fn bookmark_search(
         return Ok(Vec::new());
     }
     let bookmarks = host.list_bookmarks()?;
-    Ok(bookmarks
-        .into_iter()
-        .filter(|bookmark| {
-            bookmark.name.to_lowercase().contains(&trimmed)
-                || bookmark.url.to_lowercase().contains(&trimmed)
-        })
-        .map(|bookmark| bookmark_command(&bookmark))
-        .collect())
+    Ok(bookmark_search_from(&bookmarks, query))
 }
 
 #[cfg(test)]
@@ -164,5 +175,13 @@ mod tests {
         assert_eq!(matches[0].id, "bookmark:https://alpha.test/");
         assert_eq!(matches[1].id, "bookmark:https://beta.test/alpha");
         assert_eq!(host.requests, vec![HostRequest::ListBookmarks]);
+
+        let snapshot = [
+            bookmark("Alpha", "https://alpha.test/", "Chrome"),
+            bookmark("Beta", "https://beta.test/alpha", "Firefox"),
+            bookmark("Gamma", "https://gamma.test/", "Edge"),
+        ];
+        assert_eq!(bookmark_search_from(&snapshot, "  ALPHA "), matches);
+        assert!(bookmark_search_from(&snapshot, " a ").is_empty());
     }
 }

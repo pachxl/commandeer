@@ -3,9 +3,12 @@
 pub mod catalog;
 pub mod engine;
 pub mod host;
+mod search_lane;
 pub mod services;
 pub mod view_model;
 
+#[cfg(test)]
+mod search_lane_tests;
 #[cfg(test)]
 mod tests;
 
