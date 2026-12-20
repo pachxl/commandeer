@@ -29,8 +29,8 @@ pub use services::{
 };
 pub use view_model::{
     ActionPanelViewModel, BreadcrumbEntry, FooterViewModel, SliderViewModel, StatePanel, ViewModel,
-    ViewModelCache, ViewModelInput, ViewModelRow, compute, flat_cache_items, root_cache_items,
-    root_tools_preview,
+    ViewModelCache, ViewModelInput, ViewModelRevisions, ViewModelRow, compute,
+    compute_with_revisions, flat_cache_items, root_cache_items, root_tools_preview,
 };
 
 pub(crate) fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {

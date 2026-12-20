@@ -79,3 +79,141 @@ Scenario steps support: `key` (`chord`, optional `count`, `guardText`,
 when absent the key is skipped and recorded. A scenario with
 `"foreground": "explorer"` opens a disposable File Explorer window on the
 synthetic file root for `@search` and closes it afterwards.
+
+## Latency harness and report
+
+`windows-latency.ps1` starts one GPUI executable with a disposable synthetic
+profile (`COMMANDEER_PROFILE_ROOT`), an opt-in perf trace (`COMMANDEER_PERF_TRACE`)
+and `COMMANDEER_NO_AUTOHIDE=1`, then runs named trials. Each trial is recorded
+with a name and ISO timestamps in `trials.json` and gets its own trace CSV
+sliced from the append-only trace file (the app flushes the trace when the
+palette hides, so every measured block hides between interactions).
+
+### Run the live trial
+
+Arrange exclusive desktop time with the owner first. Close every Commandeer
+process (the script refuses to start while `commandeer`, `commandeer-gpui` or
+the given executable name is running) and use a disposable output directory
+outside the production `%APPDATA%\dev.commandeer*` and
+`%LOCALAPPDATA%\dev.commandeer*` profiles:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File native/bench/windows-latency.ps1 `
+  -Executable native\target\release\commandeer-gpui.exe `
+  -OutputDirectory "$env:TEMP\commandeer-latency-run"
+```
+
+Options: `-Commands 500|2000|5000|20000` (default 5000 synthetic scripts),
+`-Rounds` (default 3, repetitions per condition),
+`-Trials open-type,typing,navigation,churn,idle` (default all; comma-separated
+names or repeated arguments; `all` selects all), `-IdleSeconds` (default 4),
+`-StartupDelayMs` (default 4000), `-WarnSeconds` (default 2), `-OpenTimeoutMs`,
+`-HideTimeoutMs` and `-DryRun`. The default suite at 5000 commands is nominally
+about 72 seconds by timing arithmetic; treat that as a design estimate, not a
+measured run (indexing 20,000 scripts, slow startup or repeated retries add
+time).
+
+Trials:
+
+- `open-type` — hotkey, then characters after 0/5/15 ms, settle, dismiss; three
+  cycles per block.
+- `typing` — one character, broad (`perf`), narrow (`00042`), no match
+  (`zzzzzzzz`), erase (Backspace x8) and retype at 8/16/33/100 ms.
+- `navigation` — query `bkt-h` (50 rows), hold Down, reverse Up; then query
+  `bkt-b` (2 rows), hold Down, reverse, hold Down and press Enter while the key
+  is held. The harness reads the selected accessibility row before Enter and
+  checks the activation marker log contains that exact `script:<id>` once.
+- `churn` — queries `bkt-z`, `bkt-a`, `bkt-b`, `bkt-c`, `bkt-d`, `bkt-e`,
+  `bkt-f`, `bkt-g`, `bkt-h` yielding 0/1/2/12/13/14/24/25/50 script matches at
+  8/16/33/100 ms spacing.
+- `idle` — palette hidden and settled for `-IdleSeconds`; records process CPU
+  time, handle count, private/working-set memory, thread count and trace bytes,
+  then uses a short show/hide flush probe to count trace events buffered while
+  hidden (events before the probe's `Hotkey`).
+
+Generated synthetic scripts live under `fixtures/scripts/` (`lat*.ps1`,
+titles `Perf Command 00001` …). Their only side effect is appending their
+`script:<forward path>` id to `markers/activated.log` inside the output
+directory. The profile mirrors `windows-parity.ps1`:
+`profiles/native/roaming/dev.commandeer/` (`config.json`, `quicklinks.json`,
+`notes.json`, `overrides.json`, `rates.json`, `themes/synthetic-parity.json`,
+`.identifier-migrated-v1`), `profiles/native/local/dev.commandeer/` and
+`profiles/native/home/Documents/synthetic-home.txt`.
+
+Safety: the live run warns for `-WarnSeconds` before taking the desktop,
+shows its own full-screen fixture form, moves the cursor to that form, records
+the cursor and previous foreground HWND/process, and restores both in
+`finally`. It stops only the process it started (never by process name), uses
+no clipboard operations and any synthetic activation writes only inside the
+output directory. Before every injected chord, character, Backspace and key
+repeat it checks that the foreground window still belongs to the palette or
+its own fixture/typing target; if foreground leaves those processes it throws
+immediately without sending the pending input. Runs and dry runs never touch
+production profiles.
+
+### Report a trace
+
+`latency-report.ps1` reads one or two trace CSVs (`nanos,mark,a,b`) plus
+optional `trials.json` metadata and writes `latency-report.json` and
+`latency-report.md` (and prints the Markdown; `-Quiet` prints only the paths):
+
+```powershell
+# All trials from one live run (metadata references its per-trial traces)
+powershell -NoProfile -ExecutionPolicy Bypass -File native/bench/latency-report.ps1 `
+  -Metadata "$env:TEMP\commandeer-latency-run\trials.json" `
+  -OutputDirectory "$env:TEMP\commandeer-latency-report"
+
+# Two inputs side by side (before/after), with trial metadata
+powershell -NoProfile -ExecutionPolicy Bypass -File native/bench/latency-report.ps1 `
+  -Trace "before\traces\typing.csv,after\traces\typing.csv" `
+  -Metadata "before\trials.json,after\trials.json" `
+  -OutputDirectory "$env:TEMP\commandeer-latency-compare" -RefreshHz 144
+```
+
+`-Trace` accepts one or two trace CSVs, metadata JSON, or directories
+containing `trials.json`; `-Metadata` pairs trial metadata by index or selects
+the matching trial by trace filename/name. Outputs per trial: sample counts,
+nearest-rank p50/p95/p99/max for `QueryInput->RenderEnd`,
+`QueryInput->Frame`, `KeyInput->RenderEnd`, `RankStart->RankEnd`,
+`RenderStart->RenderEnd` and `Show->Frame`; work counts (ranks, rows built,
+layouts, resize requests/writes/skips, renders, icon batches, scrolls) and
+per-input-event ratios; same-size writes; frame gaps in active Show..Hide
+sessions; dropped/malformed events; geometry and idle summaries when metadata
+provides them; and a before/after table for two inputs.
+
+Pairing definitions are printed in the report and encoded in
+`latency-report.ps1`: each `RenderEnd` pairs the most recent `QueryInput` (or
+`KeyInput`) since the previous `RenderEnd`, so several inputs before one render
+are coalesced to the newest and the earlier ones are counted as coalesced; a
+trailing input with no render is counted as an unmatched/missing render.
+`QueryInput->Frame` pairs the oldest queued `RenderEnd` with the next `Frame`
+callback. `Show->Frame` pairs the first `Frame` after each `Show`. Percentiles
+use nearest rank (`sorted[ceil(p/100*n)-1]`) on raw nanoseconds, then
+milliseconds rounded to 3 decimals; empty samples are `n/a`/`null`.
+
+Limits: `Mark::Frame` is a GPUI `Window::on_next_frame` callback, not proof of
+displayed pixels, swap-chain presentation, DWM composition or visual
+correctness. Trace timestamps omit hardware input and presentation latency.
+`ResizeWrite` records a native size write attempt, not actual bounds; use
+`geometry/<trial>.csv` (`block,elapsedNanos,left,top,right,bottom,width,height`,
+changes only) and the geometry summary sampled by a separate high-resolution
+`GetWindowRect` thread. Same-size writes are consecutive `ResizeWrite` events
+with identical dimensions. Frame gaps are GPUI callback gaps inside active
+sessions, not refresh misses. The 131,072-event trace buffer drops overflow
+events and reports them as `DroppedEvents`; missing events can make pairing and
+gaps incomplete, and an empty trace is not evidence of no work. Hidden idle
+events are only observable at the next hide flush, so the idle probe flush
+separates hidden-buffered events from probe events. The harness does not
+capture pixels, GPU timing or DWM presentation.
+
+### Validate without launching
+
+```powershell
+# Generate synthetic fixtures/profile and the plan only (no app/input/cursor)
+powershell -NoProfile -ExecutionPolicy Bypass -File native/bench/windows-latency.ps1 `
+  -Executable fake-native.exe -OutputDirectory "$env:TEMP\commandeer-latency-dryrun" `
+  -Commands 500 -DryRun
+
+# Synthetic report unit tests (coalescing, missing renders, dropped events, empty trace, comparison)
+powershell -NoProfile -ExecutionPolicy Bypass -File native/bench/latency-report.tests.ps1
+```

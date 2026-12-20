@@ -273,7 +273,7 @@ pub fn start(
                             hotkey_runtime.height(),
                             hotkey_runtime.scale(),
                         ) {
-                            Ok(previous) => {
+                            Ok((previous, _)) => {
                                 hotkey_runtime.set_pending_show(previous);
                                 let _ = hotkey_tx.try_send(PaletteIntent::Shown(previous));
                             }

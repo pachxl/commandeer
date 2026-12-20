@@ -715,22 +715,12 @@ fn run_global_find_job(
 
 /// Latest observed provider context, used by snapshot refresh workers to
 /// decide whether a changed snapshot would actually change visible rows.
+#[derive(Default)]
 pub(crate) struct SearchContext {
     pub(crate) query: Option<String>,
     pub(crate) provider_commands: Vec<Command>,
     pub(crate) selected_item_id: Option<ItemId>,
     refresh_pending: bool,
-}
-
-impl Default for SearchContext {
-    fn default() -> Self {
-        Self {
-            query: None,
-            provider_commands: Vec::new(),
-            selected_item_id: None,
-            refresh_pending: false,
-        }
-    }
 }
 
 /// Cached local zone/locale for the calculator context; only the current time

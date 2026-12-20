@@ -758,8 +758,7 @@ fn one_set_query_ranks_once_and_contains_provider_rows() {
 #[test]
 fn rapid_same_row_queries_keep_rows_without_event_draining() {
     let world = World::new();
-    *lock(&world.bookmarks.bookmarks) =
-        vec![bookmark("Kill Demo", "https://demo.test/", "Chrome")];
+    *lock(&world.bookmarks.bookmarks) = vec![bookmark("Kill Demo", "https://demo.test/", "Chrome")];
     *lock(&world.processes.processes) = vec![process(7, "demo")];
     let mut harness = Harness::new(world.services());
     harness.wait_snapshots();
@@ -791,8 +790,7 @@ fn rapid_same_row_queries_keep_rows_without_event_draining() {
 #[test]
 fn clear_query_removes_rows_and_retyping_restores_them() {
     let world = World::new();
-    *lock(&world.bookmarks.bookmarks) =
-        vec![bookmark("Rhino Docs", "https://rhino.test/", "Edge")];
+    *lock(&world.bookmarks.bookmarks) = vec![bookmark("Rhino Docs", "https://rhino.test/", "Edge")];
     let mut harness = Harness::new(world.services());
     harness.wait_snapshots();
     harness.wait_catalog();
@@ -827,8 +825,7 @@ fn clear_query_removes_rows_and_retyping_restores_them() {
 #[test]
 fn push_step_and_pop_restore_provider_rows() {
     let world = World::new();
-    *lock(&world.bookmarks.bookmarks) =
-        vec![bookmark("Rhino Docs", "https://rhino.test/", "Edge")];
+    *lock(&world.bookmarks.bookmarks) = vec![bookmark("Rhino Docs", "https://rhino.test/", "Edge")];
     let mut harness = Harness::new(world.services());
     harness.wait_snapshots();
     harness.wait_catalog();
@@ -843,14 +840,15 @@ fn push_step_and_pop_restore_provider_rows() {
     assert!(row_ids(&vm).contains(&"bookmark:https://rhino.test/"));
 
     let step = Step::new("test-step", "Test Step", "", StepKind::List);
-    let vm = harness.engine.apply_action(
-        &mut harness.state,
-        PaletteAction::PushStep { step },
-    );
+    let vm = harness
+        .engine
+        .apply_action(&mut harness.state, PaletteAction::PushStep { step });
     assert!(harness.state.provider_commands.is_empty());
     assert!(!row_ids(&vm).contains(&"bookmark:https://rhino.test/"));
 
-    let vm = harness.engine.apply_action(&mut harness.state, PaletteAction::PopStep);
+    let vm = harness
+        .engine
+        .apply_action(&mut harness.state, PaletteAction::PopStep);
     assert_eq!(harness.state.query, "rhino");
     assert!(!harness.state.provider_commands.is_empty());
     let ids = row_ids(&vm);
@@ -890,7 +888,10 @@ fn enter_immediately_after_typing_activates_provider_row() {
         if !lock(&shell.opened_urls).is_empty() {
             break;
         }
-        assert!(Instant::now() < deadline, "provider row activation never ran");
+        assert!(
+            Instant::now() < deadline,
+            "provider row activation never ran"
+        );
         thread::sleep(Duration::from_millis(1));
     }
     let url = lock(&shell.opened_urls)[0].clone();
@@ -1047,10 +1048,9 @@ fn changed_process_snapshot_corrects_visible_kill_rows_and_preserves_selection()
         row_ids(&vm),
         vec!["process:kill:demo-2", "process:kill:demo-1"]
     );
-    let vm = harness.engine.apply_action(
-        &mut harness.state,
-        PaletteAction::SetSelection { index: 1 },
-    );
+    let vm = harness
+        .engine
+        .apply_action(&mut harness.state, PaletteAction::SetSelection { index: 1 });
     assert_eq!(
         vm.selected_item.as_ref().map(|item| item.id.as_str()),
         Some("process:kill:demo-1")
@@ -1213,8 +1213,7 @@ fn unrelated_query_does_not_list_processes_but_kill_query_refreshes() {
 #[test]
 fn first_bookmark_snapshot_corrects_rows_after_typing() {
     let world = World::new();
-    *lock(&world.bookmarks.bookmarks) =
-        vec![bookmark("Rhino Docs", "https://rhino.test/", "Edge")];
+    *lock(&world.bookmarks.bookmarks) = vec![bookmark("Rhino Docs", "https://rhino.test/", "Edge")];
     world.bookmarks.gate.block_all();
     let mut harness = Harness::new(world.services());
     assert!(
@@ -1248,7 +1247,10 @@ fn first_bookmark_snapshot_corrects_rows_after_typing() {
         .iter()
         .filter(|action| matches!(action, PaletteAction::RefreshProviderSearch))
         .count();
-    assert_eq!(refreshes, 1, "expected one bookmark correction event: {actions:?}");
+    assert_eq!(
+        refreshes, 1,
+        "expected one bookmark correction event: {actions:?}"
+    );
 
     let vm = harness
         .engine

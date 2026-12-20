@@ -10,11 +10,12 @@ use commandeer_core::palette::{
     PaletteAction, PaletteItem, PaletteState, RequestId, StepId, StepInstanceId, StepKind,
     initial_state,
 };
-use commandeer_core::ranking::FrecencyStore;
+use commandeer_core::perf::{self, Mark};
+use commandeer_core::ranking::{FrecencyEntry, FrecencyStore};
 use commandeer_files::Bookmark;
 use commandeer_providers::{
     AppInfo, AudioDevice, ClipboardItem, FeatureFlags, FeatureToggle, MonitorInputs, ProcessInfo,
-    ToastTone,
+    ProviderCommand, ToastTone,
 };
 use commandeer_services::{
     AppConfig, AppPaths, CommandOverride, Note, Quicklink, ScriptInfo, Theme, default_quicklinks,
@@ -184,6 +185,7 @@ struct TestPrefs {
     suppressed: Mutex<Vec<String>>,
     uses: Mutex<Vec<(String, bool, f64)>>,
     lasts: Mutex<Vec<String>>,
+    frecency: Mutex<FrecencyStore>,
 }
 
 impl TestPrefs {
@@ -193,6 +195,7 @@ impl TestPrefs {
             suppressed: Mutex::new(Vec::new()),
             uses: Mutex::new(Vec::new()),
             lasts: Mutex::new(Vec::new()),
+            frecency: Mutex::new(FrecencyStore::new()),
         }
     }
 }
@@ -213,7 +216,7 @@ impl PreferenceBackend for TestPrefs {
         Ok(())
     }
     fn frecency(&self) -> Result<FrecencyStore, String> {
-        Ok(FrecencyStore::new())
+        Ok(self.frecency.lock().unwrap().clone())
     }
     fn last_command(&self) -> Result<Option<String>, String> {
         Ok(self.lasts.lock().unwrap().last().cloned())
@@ -1375,6 +1378,211 @@ fn ctrl_r_in_confirmation_does_not_refresh_or_swallow_remember_toggle() {
             .remember
     );
     assert!(harness.state.confirmation.pending.is_some());
+}
+
+#[test]
+fn unchanged_catalog_refresh_keeps_revision_and_emits_nothing() {
+    let world = World::new();
+    let mut harness = Harness::new(world.services());
+    harness.pump_until(Duration::from_secs(5), |h| h.catalog_revision > 0);
+    harness.pump_for(Duration::from_millis(50));
+    let revision = harness.catalog_revision;
+    let events_before = harness.events_seen;
+
+    harness.engine.palette_shown(None);
+    harness.pump_for(Duration::from_millis(150));
+    assert_eq!(harness.catalog_revision, revision);
+    assert_eq!(harness.events_seen, events_before);
+
+    harness.engine.refresh_catalog();
+    harness.pump_for(Duration::from_millis(150));
+    assert_eq!(harness.catalog_revision, revision);
+    assert_eq!(harness.events_seen, events_before);
+
+    world.scripts.scripts.lock().unwrap().push(ScriptInfo {
+        name: "added".into(),
+        path: "C:/scripts/added.ps1".into(),
+        ext: "ps1".into(),
+        icon: None,
+        folder: None,
+        is_folder: false,
+        metadata: None,
+    });
+    harness.engine.refresh_catalog();
+    harness.pump_until(Duration::from_secs(5), |h| h.catalog_revision > revision);
+    assert!(harness.catalog_revision > revision);
+    let added_revision = harness.catalog_revision;
+
+    world.scripts.scripts.lock().unwrap().clear();
+    harness.engine.refresh_catalog();
+    harness.pump_until(Duration::from_secs(5), |h| {
+        h.catalog_revision > added_revision
+    });
+    assert!(harness.catalog_revision > added_revision);
+}
+
+#[test]
+fn engine_selection_changes_do_not_rerank_or_rebuild_rows() {
+    let world = World::new();
+    for index in 0..80 {
+        world
+            .scripts
+            .scripts
+            .lock()
+            .unwrap()
+            .push(script_info(index));
+    }
+    let mut harness = Harness::new(world.services());
+    harness.pump_until(Duration::from_secs(5), |h| h.catalog_revision > 0);
+    let first = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "script".into(),
+        },
+    );
+    assert!(first.rows.len() >= 2);
+    let rank_before = perf::count(Mark::RankStart);
+    let rows_before = perf::count(Mark::RowsBuilt);
+    for index in 0..1_000 {
+        let selection = (index % first.rows.len()) as i64;
+        let vm = harness.engine.apply_action(
+            &mut harness.state,
+            PaletteAction::SetSelection { index: selection },
+        );
+        assert!(std::sync::Arc::ptr_eq(&vm.rows, &first.rows));
+        assert_eq!(vm.selected_index, selection as usize);
+    }
+    assert_eq!(perf::count(Mark::RankStart), rank_before);
+    assert_eq!(perf::count(Mark::RowsBuilt), rows_before);
+}
+
+fn script_info(index: usize) -> ScriptInfo {
+    ScriptInfo {
+        name: format!("Script Command {index}"),
+        path: format!("C:/scripts/{index}.ps1"),
+        ext: "ps1".into(),
+        icon: None,
+        folder: None,
+        is_folder: false,
+        metadata: None,
+    }
+}
+
+fn report_bench_percentiles(label: &str, samples: &mut [f64]) {
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let percentile = |p: f64| {
+        let index = ((samples.len() as f64 * p).ceil() as usize)
+            .saturating_sub(1)
+            .min(samples.len() - 1);
+        samples[index]
+    };
+    eprintln!(
+        "{label}: n={} p50={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms",
+        samples.len(),
+        percentile(0.50),
+        percentile(0.95),
+        percentile(0.99),
+        samples[samples.len() - 1]
+    );
+}
+
+fn engine_bench_harness() -> Harness {
+    let world = World::new();
+    {
+        let mut scripts = world.scripts.scripts.lock().unwrap();
+        for index in 0..5_000 {
+            scripts.push(script_info(index));
+        }
+    }
+    {
+        let entries = (0..100).map(|index| {
+            (
+                format!("script:{index}"),
+                FrecencyEntry {
+                    visit_count: 1.0 + index as f64 * 0.1,
+                    last_visited_at: 1_000_000.0 - index as f64 * 1_000.0,
+                },
+            )
+        });
+        *world.prefs.frecency.lock().unwrap() = FrecencyStore::from_entries(entries);
+    }
+    let mut harness = Harness::new(world.services());
+    harness.pump_until(Duration::from_secs(10), |h| h.catalog_revision > 0);
+    harness.state.apply(PaletteAction::SetQuery {
+        query: "script 42".into(),
+    });
+    let provider_commands = (0..10)
+        .map(|index| {
+            let mut command = ProviderCommand::new(
+                format!("provider:bench:{index}"),
+                format!("Provider Result {index}"),
+                "search",
+            );
+            command.keywords = vec!["script".into(), "provider".into()];
+            command.to_core_command()
+        })
+        .collect();
+    harness.state.provider_commands = provider_commands;
+    let warm = harness.engine.view_model(&harness.state);
+    assert!(!warm.rows.is_empty());
+    harness
+}
+
+#[test]
+#[ignore]
+fn bench_selection_only_engine() {
+    let mut harness = engine_bench_harness();
+    let rows = harness.engine.view_model(&harness.state).rows.len();
+    let mut samples = Vec::with_capacity(1_000);
+    for index in 0..1_000 {
+        let selection = (index % rows) as i64;
+        let start = Instant::now();
+        let vm = harness.engine.apply_action(
+            &mut harness.state,
+            PaletteAction::SetSelection { index: selection },
+        );
+        let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+        std::hint::black_box(vm.selected_index);
+        samples.push(elapsed);
+    }
+    report_bench_percentiles("selection_only_engine 5000 commands", &mut samples);
+}
+
+#[test]
+#[ignore]
+fn bench_engine_view_model_provider_frecency_p95() {
+    let mut harness = engine_bench_harness();
+    let queries = [
+        "s",
+        "sc",
+        "scr",
+        "scri",
+        "script",
+        "script 4",
+        "script 42",
+        "cmd 499",
+        "synthetic",
+        "benchmark 123",
+        "command 2500",
+        "script command",
+    ];
+    let mut samples = Vec::with_capacity(240);
+    for _ in 0..20 {
+        for query in queries {
+            harness.state.apply(PaletteAction::SetQuery {
+                query: query.into(),
+            });
+            let start = Instant::now();
+            let vm = harness.engine.view_model(&harness.state);
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            std::hint::black_box(vm.rows.len());
+            samples.push(elapsed);
+        }
+    }
+    report_bench_percentiles(
+        "engine_view_model 5000 commands providers+frecency",
+        &mut samples,
+    );
 }
 
 // Keep unused imports exercised only through helper signatures in tests.

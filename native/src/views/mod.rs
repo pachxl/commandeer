@@ -36,7 +36,6 @@ pub use detail_pane::{
 };
 pub use footer::{ActionCallback, FooterNavigation, FooterProps, footer};
 pub use form_view::{FormCancelled, FormSubmitted, FormView};
-pub use highlighted_label::highlighted_text;
 pub use hud::hud;
 pub use icons::{Assets, icon, icon_names};
 pub use layout::{

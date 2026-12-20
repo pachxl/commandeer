@@ -13,7 +13,10 @@ use crate::{
     hotkeys::Hotkeys,
     input::TextInput,
     mixer::Mixer,
-    palette::{Palette, PaletteInit, ROOT_PLACEHOLDER, icons, layout_calc, panel_visibility},
+    palette::{
+        Palette, PaletteInit, ROOT_PLACEHOLDER, icons, layout_calc, panel_visibility,
+        resize::{NativeResize, ResizeController, ResizeOutcome, VirtualResize},
+    },
     shell::{self, Foreground},
     theme,
     tray::Tray,
@@ -58,6 +61,11 @@ impl Palette {
         init.runtime.set_window_id(window_id);
         init.runtime.set_scale(init.scale);
         let root_focus = cx.focus_handle();
+        let resizer: Box<dyn NativeResize> = if init.os_shell && window_id != 0 {
+            Box::new(shell::ShellResizer::new(window_id))
+        } else {
+            Box::new(VirtualResize::new())
+        };
         let mut palette = Self {
             engine: init.engine,
             state,
@@ -69,6 +77,7 @@ impl Palette {
             usage_panels,
             form: None,
             form_subs: Vec::new(),
+            form_observer: None,
             active_step: None,
             root_focus,
             window_handle,
@@ -78,17 +87,17 @@ impl Palette {
             theme_choices: init.theme_choices,
             theme,
             scale: init.scale,
-            applied_scale: init.scale,
             transparency: init.transparency,
             auto_hide: init.auto_hide,
             click_away: ClickAwayBoundary::new(ResidentSurface::Palette, init.auto_hide),
             visible: false,
             restore_on_hide: false,
             previous: None,
-            layout_height: 0,
-            desired_height: 0,
-            resize_generation: 0,
+            geometry: Rc::new(layout_calc::LayoutSnapshot::empty()),
+            resize: ResizeController::new(layout_calc::SHRINK_DEBOUNCE),
+            resizer,
             resize_task: None,
+            resize_task_token: None,
             startup_notice: init.startup_notice,
             toasts: Vec::new(),
             next_toast_id: 0,
@@ -97,7 +106,7 @@ impl Palette {
             icons: icons::IconLoader::new(init.enable_icons),
             icon_task: None,
             icon_worker: None,
-            icon_request_signature: String::new(),
+            redraw: Default::default(),
             detail: DetailContent::default(),
             detail_item_id: None,
             detail_generation: 0,
@@ -123,11 +132,10 @@ impl Palette {
         palette.apply_input_visuals(cx);
         commandeer_windows::alt_tab::set_alt_tab_theme(theme::alt_tab_theme(&theme));
         palette.install_observers(window, cx);
+        palette.install_resize_observer(window, cx);
         palette.start_tasks(window, cx, init.engine_events, init.intent_rx);
-        let desired = palette.compute_window_height(cx);
-        palette.desired_height = desired;
-        palette.layout_height = desired;
-        palette.runtime.set_height(desired);
+        palette.sync_window_height(window, cx);
+        let desired = palette.geometry.window_height;
         if palette.os_shell && palette.window_id != 0 {
             if let Err(error) = window_frame::use_borderless_popup(palette.window_id) {
                 eprintln!("palette frame: {error:#}");
@@ -137,8 +145,13 @@ impl Palette {
             {
                 eprintln!("palette transparency: {error:#}");
             }
-            if let Err(error) = shell::prepare_scaled(palette.window_id, desired, palette.scale) {
-                eprintln!("palette prepare: {error:#}");
+            match shell::prepare_scaled(palette.window_id, desired, palette.scale) {
+                Ok(ResizeOutcome::Applied(_)) => {
+                    window.defer(cx, |window, cx| window.bounds_changed(cx));
+                }
+                Ok(ResizeOutcome::Failed) => eprintln!("palette prepare failed"),
+                Ok(ResizeOutcome::Unchanged) => {}
+                Err(error) => eprintln!("palette prepare: {error:#}"),
             }
             if let Err(error) = shell::set_rounded_corners(palette.window_id) {
                 eprintln!("palette corners: {error:#}");
@@ -159,10 +172,12 @@ impl Palette {
         let previous = if let Some(previous) = self.runtime.take_pending_show() {
             previous
         } else if self.os_shell && self.window_id != 0 {
-            match shell::show_scaled(self.window_id, self.desired_height, self.scale) {
-                Ok(previous) => {
-                    // The resize callback cannot reach GPUI during this update.
-                    window.defer(cx, |window, cx| window.bounds_changed(cx));
+            match shell::show_scaled(self.window_id, self.geometry.window_height, self.scale) {
+                Ok((previous, outcome)) => {
+                    if matches!(outcome, ResizeOutcome::Applied(_)) {
+                        // The resize callback cannot reach GPUI during this update.
+                        window.defer(cx, |window, cx| window.bounds_changed(cx));
+                    }
                     previous
                 }
                 Err(error) => {
@@ -223,6 +238,7 @@ impl Palette {
             let _ = shell::set_transparency(self.window_id, transparency);
         }
         self.sync_ui(window, cx);
+        self.show_palette_geometry(window, cx);
         self.focus_current_step(window, cx);
         cx.notify();
     }
@@ -251,8 +267,9 @@ impl Palette {
                 previous.restore();
             }
         }
-        self.resize_generation = self.resize_generation.wrapping_add(1);
+        self.resize.hidden();
         self.resize_task = None;
+        self.resize_task_token = None;
         self.click_away.hidden();
         self.reset_feedback(cx);
         self.engine.palette_hidden();
@@ -265,7 +282,6 @@ impl Palette {
         self.icons.pause();
         self.icon_task = None;
         self.icon_worker = None;
-        self.icon_request_signature.clear();
         self.detail_generation = self.detail_generation.wrapping_add(1);
         self.detail_task = None;
         self.detail = DetailContent::default();
@@ -289,6 +305,7 @@ impl Palette {
             input.reset(window, cx);
             input.set_placeholder(&placeholder, cx);
         });
+        self.sync_window_height(window, cx);
         perf::mark(Mark::Hide, 0, 0);
         perf::flush();
         cx.notify();

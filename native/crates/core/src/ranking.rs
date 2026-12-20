@@ -26,8 +26,14 @@ mod frecency;
 mod fzf;
 mod js;
 mod normalized;
+mod prepared;
 
 pub use js::{is_js_whitespace, js_trim, js_trim_start};
+pub use prepared::{
+    PreparedHighlightQuery, PreparedHighlightText, PreparedRootRecord, PreparedStepRecord,
+    RankingScratch, build_query_results_prepared, build_query_results_prepared_subset,
+    get_highlight_positions_prepared, rank_step_items_prepared, rank_step_items_prepared_subset,
+};
 
 #[cfg(test)]
 mod tests;

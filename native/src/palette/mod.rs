@@ -13,6 +13,7 @@ mod keys;
 mod layout_calc;
 mod lifecycle;
 mod render;
+pub(crate) mod resize;
 mod startup;
 mod state;
 mod sync;
@@ -70,6 +71,7 @@ pub struct Palette {
     usage_panels: Entity<UsagePanels>,
     form: Option<Entity<FormView>>,
     form_subs: Vec<Subscription>,
+    form_observer: Option<(Entity<FormView>, Subscription)>,
     active_step: Option<ActiveStep>,
     root_focus: FocusHandle,
     window_handle: AnyWindowHandle,
@@ -79,17 +81,17 @@ pub struct Palette {
     theme_choices: ThemeChoices,
     theme: PaletteTheme,
     scale: f64,
-    applied_scale: f64,
     transparency: Option<f64>,
     auto_hide: AutoHidePolicy,
     click_away: ClickAwayBoundary,
     visible: bool,
     restore_on_hide: bool,
     previous: Option<Foreground>,
-    layout_height: i32,
-    desired_height: i32,
-    resize_generation: u64,
+    geometry: Rc<layout_calc::LayoutSnapshot>,
+    resize: resize::ResizeController,
+    resizer: Box<dyn resize::NativeResize>,
     resize_task: Option<Task<()>>,
+    resize_task_token: Option<resize::ResizeToken>,
     startup_notice: Option<String>,
     toasts: Vec<ToastMessage>,
     next_toast_id: u64,
@@ -98,7 +100,7 @@ pub struct Palette {
     icons: icons::IconLoader,
     icon_task: Option<Task<()>>,
     icon_worker: Option<Task<()>>,
-    icon_request_signature: String,
+    redraw: sync::RedrawState,
     detail: DetailContent,
     detail_item_id: Option<String>,
     detail_generation: u64,
@@ -123,10 +125,8 @@ pub struct Palette {
 impl Palette {
     fn install_observers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.input.clone();
-        let input_obs = cx.observe_in(&input, window, |this, input, window, cx| {
-            let query = input.read(cx).query().to_owned();
-            let composing = input.read(cx).composing();
-            this.on_query_changed(query, composing, window, cx);
+        let input_obs = cx.observe_in(&input, window, |this, _input, window, cx| {
+            this.on_input_observed(window, cx);
         });
         let panels = self.usage_panels.clone();
         let panels_obs = cx.observe_in(&panels, window, |this, _, window, cx| {
@@ -248,8 +248,9 @@ impl Palette {
     }
 
     fn on_child_layout_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_window_height(window, cx);
-        cx.notify();
+        if self.sync_window_height(window, cx) {
+            cx.notify();
+        }
     }
 
     fn on_mixer_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -280,6 +281,7 @@ impl Palette {
         self.icon_task = None;
         self.icon_worker = None;
         self.resize_task = None;
+        self.resize_task_token = None;
         self.detail_task = None;
         self.engine_task = None;
         self.intent_task = None;

@@ -2746,7 +2746,7 @@ impl PaletteState {
             }
             if character.eq_ignore_ascii_case(&'k') {
                 let mut effects = Vec::new();
-                let has_selected = self.selected_item(view.visible_items).is_some();
+                let has_selected = view.selected_item(self).is_some();
                 let suppress_actions = self.current_step().is_some_and(|step| {
                     step.is_input_step() || step.is_slider_step() || step.is_form_step()
                 });
@@ -2852,7 +2852,7 @@ impl PaletteState {
             };
         }
         if event.key == Key::ArrowRight && self.query.is_empty() && !is_grid {
-            let selected = self.selected_item(view.visible_items).cloned();
+            let selected = view.selected_item(self).cloned();
             let opened_submenu = match &selected {
                 Some(item) => {
                     if self.current_step().is_some() {
@@ -2868,7 +2868,7 @@ impl PaletteState {
             if let Some(item) = selected
                 && opened_submenu
             {
-                let selected_index = self.clamped_selection(view.visible_items.len());
+                let selected_index = self.clamped_selection(view.visible_len());
                 let _ = self.start_activation(item, selected_index, view, &mut effects);
             }
             return KeyOutcome {
@@ -2879,7 +2879,7 @@ impl PaletteState {
 
         match event.key {
             Key::ArrowDown => {
-                let len = view.visible_items.len();
+                let len = view.visible_len();
                 let current = self.clamped_selection(len);
                 let next = (current + 1).min(len.saturating_sub(1));
                 let effects = self.apply(PaletteAction::SetSelection { index: next as i64 });
@@ -2889,7 +2889,7 @@ impl PaletteState {
                 }
             }
             Key::ArrowUp => {
-                let len = view.visible_items.len();
+                let len = view.visible_len();
                 let current = self.clamped_selection(len);
                 let next = current.saturating_sub(1);
                 let effects = self.apply(PaletteAction::SetSelection { index: next as i64 });
@@ -2932,8 +2932,8 @@ impl PaletteState {
                         effects,
                     };
                 }
-                if let Some(item) = self.selected_item(view.visible_items).cloned() {
-                    let selected_index = self.clamped_selection(view.visible_items.len());
+                if let Some(item) = view.selected_item(self).cloned() {
+                    let selected_index = self.clamped_selection(view.visible_len());
                     let _ = self.start_activation(item, selected_index, view, &mut effects);
                 }
                 KeyOutcome {
@@ -2997,9 +2997,7 @@ impl PaletteState {
                 let index = self.effective_action_index();
                 let mut effects = Vec::new();
                 if menu_len > 0 {
-                    let selected_item_id = self
-                        .selected_item(view.visible_items)
-                        .map(|item| item.id.clone());
+                    let selected_item_id = view.selected_item(self).map(|item| item.id.clone());
                     effects.extend(self.apply(PaletteAction::ActivateAction {
                         index,
                         selected_item_id,
@@ -3018,9 +3016,8 @@ impl PaletteState {
                         let index = digit as usize - 1;
                         let menu_len = self.current_action_menu().len();
                         if index < menu_len {
-                            let selected_item_id = self
-                                .selected_item(view.visible_items)
-                                .map(|item| item.id.clone());
+                            let selected_item_id =
+                                view.selected_item(self).map(|item| item.id.clone());
                             let effects = self.apply(PaletteAction::ActivateAction {
                                 index,
                                 selected_item_id,
@@ -3045,9 +3042,7 @@ impl PaletteState {
                             .is_some_and(|shortcut| shortcut.to_lowercase() == lower)
                     });
                     if let Some(index) = found {
-                        let selected_item_id = self
-                            .selected_item(view.visible_items)
-                            .map(|item| item.id.clone());
+                        let selected_item_id = view.selected_item(self).map(|item| item.id.clone());
                         let effects = self.apply(PaletteAction::ActivateAction {
                             index,
                             selected_item_id,
@@ -3131,12 +3126,25 @@ impl KeyEvent {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct PaletteView<'a> {
     pub visible_items: &'a [PaletteItem],
+    visible_len: usize,
+    visible_item: Option<&'a dyn Fn(usize) -> Option<&'a PaletteItem>>,
     pub action_items: &'a [ActionItem],
     pub commands: &'a [Command],
     pub live_preview: Option<&'a LivePreview>,
+}
+
+impl fmt::Debug for PaletteView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PaletteView")
+            .field("visible_items", &self.visible_len())
+            .field("action_items", &self.action_items.len())
+            .field("commands", &self.commands.len())
+            .field("live_preview", &self.live_preview.is_some())
+            .finish()
+    }
 }
 
 impl<'a> PaletteView<'a> {
@@ -3147,6 +3155,26 @@ impl<'a> PaletteView<'a> {
     ) -> Self {
         Self {
             visible_items,
+            visible_len: visible_items.len(),
+            visible_item: None,
+            action_items,
+            commands,
+            live_preview: None,
+        }
+    }
+
+    /// Borrow visible rows without cloning their items, for example from a
+    /// cached view-model row slice.
+    pub fn from_row_items(
+        visible_len: usize,
+        visible_item: &'a dyn Fn(usize) -> Option<&'a PaletteItem>,
+        action_items: &'a [ActionItem],
+        commands: &'a [Command],
+    ) -> Self {
+        Self {
+            visible_items: &[],
+            visible_len,
+            visible_item: Some(visible_item),
             action_items,
             commands,
             live_preview: None,
@@ -3156,6 +3184,21 @@ impl<'a> PaletteView<'a> {
     pub fn with_live_preview(mut self, preview: &'a LivePreview) -> Self {
         self.live_preview = Some(preview);
         self
+    }
+
+    pub fn visible_len(&self) -> usize {
+        self.visible_len
+    }
+
+    pub fn visible_item(&self, index: usize) -> Option<&'a PaletteItem> {
+        match self.visible_item {
+            Some(source) => source(index),
+            None => self.visible_items.get(index),
+        }
+    }
+
+    pub fn selected_item(&self, state: &PaletteState) -> Option<&'a PaletteItem> {
+        self.visible_item(state.clamped_selection(self.visible_len))
     }
 }
 
