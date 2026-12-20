@@ -49,19 +49,48 @@ pub fn load_bookmark_commands(host: &mut dyn ProviderHost) -> Result<Vec<Provide
     Ok(bookmark_commands(&bookmarks))
 }
 
-/// Pure bookmark search over an already-warmed snapshot. Lowercase substring
-/// match over name/url requiring at least two UTF-16 code units; shorter
-/// queries return early. The rows, order and filters match [`bookmark_search`].
+/// Matchable portion of an already-lowercased URL: a leading `http://` or
+/// `https://` scheme and then a leading `www.` are stripped (only at the
+/// start), so scheme noise like `ht` or `www` no longer matches every bookmark
+/// while domain and path tokens still do.
+fn matchable_url(url_lower: &str) -> &str {
+    let rest = url_lower
+        .strip_prefix("https://")
+        .or_else(|| url_lower.strip_prefix("http://"))
+        .unwrap_or(url_lower);
+    rest.strip_prefix("www.").unwrap_or(rest)
+}
+
+/// Token match: every whitespace-separated query token must be a substring of
+/// the lowercase name or of the matchable lowercase URL, so multi-word queries
+/// match in any order and tokens may split across the two fields.
+fn tokens_match(name_lower: &str, url_lower: &str, tokens: &[&str]) -> bool {
+    tokens
+        .iter()
+        .all(|token| name_lower.contains(*token) || url_lower.contains(*token))
+}
+
+/// Pure bookmark search over an already-warmed snapshot. The trimmed lowercase
+/// query is split on whitespace and every token must match the name or the
+/// matchable URL; queries shorter than two UTF-16 code units return early. The
+/// rows, order and filters match [`bookmark_search`].
 pub fn bookmark_search_from(bookmarks: &[Bookmark], query: &str) -> Vec<ProviderCommand> {
     let trimmed = js_trim(query).to_lowercase();
     if trimmed.is_empty() || trimmed.encode_utf16().count() < 2 {
         return Vec::new();
     }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
     bookmarks
         .iter()
         .filter(|bookmark| {
-            bookmark.name.to_lowercase().contains(&trimmed)
-                || bookmark.url.to_lowercase().contains(&trimmed)
+            tokens_match(
+                &bookmark.name.to_lowercase(),
+                matchable_url(&bookmark.url.to_lowercase()),
+                &tokens,
+            )
         })
         .map(bookmark_command)
         .collect()
@@ -73,7 +102,9 @@ pub fn bookmark_search_from(bookmarks: &[Bookmark], query: &str) -> Vec<Provider
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedBookmark {
     name_lower: String,
-    url_lower: String,
+    /// Lowercase URL pre-stripped by [`matchable_url`], prepared once here so
+    /// searches never re-strip or allocate per bookmark.
+    matchable_url_lower: String,
     command: Arc<ProviderCommand>,
     core_command: Arc<CoreCommand>,
 }
@@ -82,16 +113,17 @@ impl PreparedBookmark {
     pub fn new(bookmark: &Bookmark) -> Self {
         let command = bookmark_command(bookmark);
         let core_command = Arc::new(command.to_core_command());
+        let url_lower = bookmark.url.to_lowercase();
         Self {
             name_lower: bookmark.name.to_lowercase(),
-            url_lower: bookmark.url.to_lowercase(),
+            matchable_url_lower: matchable_url(&url_lower).to_string(),
             command: Arc::new(command),
             core_command,
         }
     }
 
-    fn matches(&self, trimmed_lower: &str) -> bool {
-        self.name_lower.contains(trimmed_lower) || self.url_lower.contains(trimmed_lower)
+    fn matches(&self, tokens: &[&str]) -> bool {
+        tokens_match(&self.name_lower, &self.matchable_url_lower, tokens)
     }
 
     pub fn provider_command(&self) -> &ProviderCommand {
@@ -181,16 +213,21 @@ impl PreparedBookmarks {
         self.entries.is_empty()
     }
 
-    /// Lowercase substring match over prepared name/url fields, preserving the
-    /// exact row order, ids and output of [`bookmark_search_from`].
+    /// Token match over the prepared name/matchable-URL fields, preserving the
+    /// exact row order, ids and output of [`bookmark_search_from`]. The query
+    /// is tokenized once per search; matching allocates nothing per bookmark.
     pub fn search(&self, query: &str) -> Vec<Arc<PreparedBookmark>> {
         let trimmed = js_trim(query).to_lowercase();
         if trimmed.is_empty() || trimmed.encode_utf16().count() < 2 {
             return Vec::new();
         }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        if tokens.is_empty() {
+            return Vec::new();
+        }
         self.entries
             .iter()
-            .filter(|bookmark| bookmark.matches(&trimmed))
+            .filter(|bookmark| bookmark.matches(&tokens))
             .cloned()
             .collect()
     }
@@ -204,9 +241,10 @@ impl PreparedBookmarks {
     }
 }
 
-/// Port of `bookmarksProvider.search(query, config)`: lowercase substring
-/// match over name/url requiring at least two UTF-16 code units; queries shorter
-/// than that return early without reading bookmarks.
+/// Port of `bookmarksProvider.search(query, config)`: every whitespace-separated
+/// token of the trimmed lowercase query must match the name or the matchable
+/// URL, requiring at least two UTF-16 code units; shorter queries return early
+/// without reading bookmarks.
 pub fn bookmark_search(
     query: &str,
     host: &mut dyn ProviderHost,
@@ -394,5 +432,137 @@ mod tests {
                 .zip(&second)
                 .all(|(left, right)| Arc::ptr_eq(left, right))
         );
+    }
+
+    #[test]
+    fn multi_word_queries_match_every_token_in_any_order() {
+        let bookmarks = vec![
+            bookmark(
+                "Notes – Project Atlas",
+                "https://example.test/notes",
+                "Chrome",
+            ),
+            bookmark("Atlas Docs", "https://github.com/acme/atlas", "Chrome"),
+            bookmark("Zebra", "https://zebra.test/", "Edge"),
+        ];
+        let prepared = PreparedBookmarks::new(&bookmarks);
+        let ids = |query: &str| -> Vec<String> {
+            prepared
+                .search(query)
+                .iter()
+                .map(|bookmark| bookmark.provider_command().id.clone())
+                .collect()
+        };
+        let legacy_ids = |query: &str| -> Vec<String> {
+            bookmark_search_from(&bookmarks, query)
+                .iter()
+                .map(|command| command.id.clone())
+                .collect()
+        };
+
+        // Every token must match, in any order and across extra whitespace.
+        for query in ["project notes", "notes project", "  project   notes "] {
+            let expected = vec!["bookmark:https://example.test/notes".to_string()];
+            assert_eq!(ids(query), expected, "prepared path wrong for {query:?}");
+            assert_eq!(
+                legacy_ids(query),
+                expected,
+                "legacy path wrong for {query:?}"
+            );
+        }
+        // Tokens may split between the name and the matchable URL.
+        let expected = vec!["bookmark:https://github.com/acme/atlas".to_string()];
+        assert_eq!(ids("atlas github"), expected);
+        assert_eq!(legacy_ids("atlas github"), expected);
+        // A token missing from both fields rejects the bookmark.
+        assert!(ids("project zebra").is_empty());
+        assert!(legacy_ids("project zebra").is_empty());
+    }
+
+    #[test]
+    fn url_scheme_noise_does_not_match_through_the_url() {
+        let bookmarks = vec![
+            bookmark("Example", "https://www.example.com/", "Chrome"),
+            bookmark("HTTP Status Codes", "https://status.test/", "Edge"),
+        ];
+        let prepared = PreparedBookmarks::new(&bookmarks);
+        let ids = |query: &str| -> Vec<String> {
+            prepared
+                .search(query)
+                .iter()
+                .map(|bookmark| bookmark.provider_command().id.clone())
+                .collect()
+        };
+        let example_id = "bookmark:https://www.example.com/".to_string();
+        let http_name_id = "bookmark:https://status.test/".to_string();
+
+        // Scheme noise no longer matches through the URL on either path...
+        for query in ["ht", "http", "https", "www"] {
+            assert!(
+                !ids(query).contains(&example_id),
+                "query {query:?} matched URL scheme noise"
+            );
+            assert_eq!(
+                bookmark_search_from(&bookmarks, query)
+                    .iter()
+                    .map(|command| command.id.clone())
+                    .collect::<Vec<_>>(),
+                ids(query),
+                "legacy path differs for {query:?}"
+            );
+        }
+        // ...but a name containing the token still matches.
+        assert_eq!(ids("http"), vec![http_name_id]);
+        // Name and domain tokens still match the Example bookmark.
+        assert_eq!(ids("example"), vec![example_id.clone()]);
+        assert_eq!(ids("example.com"), vec![example_id]);
+    }
+
+    #[test]
+    fn prepared_and_legacy_paths_return_identical_ids_for_mixed_fixture() {
+        let bookmarks = vec![
+            bookmark(
+                "Notes – Project Atlas",
+                "https://example.test/notes",
+                "Chrome",
+            ),
+            bookmark("Atlas Docs", "https://github.com/acme/atlas", "Chrome"),
+            bookmark("Example", "https://www.example.com/", "Edge"),
+            bookmark("HTTP Status Codes", "https://status.test/", "Firefox"),
+            bookmark("Plain", "http://plain.test/www/page", "Edge"),
+            bookmark("Upper", "HTTPS://UPPER.TEST/HT", "Chrome"),
+        ];
+        let prepared = PreparedBookmarks::new(&bookmarks);
+        for query in [
+            "project notes",
+            "notes project",
+            "atlas github",
+            "project zebra",
+            "ht",
+            "http",
+            "https",
+            "www",
+            "example",
+            "example.com",
+            // Interior `www` (not leading) still matches; uppercase scheme is
+            // stripped after lowercasing.
+            "plain www",
+            "upper ht",
+            " a ",
+            "",
+            "  ",
+        ] {
+            let prepared_rows = prepared.search(query);
+            let prepared_ids: Vec<&str> = prepared_rows
+                .iter()
+                .map(|bookmark| bookmark.provider_command().id.as_str())
+                .collect();
+            let legacy_rows = bookmark_search_from(&bookmarks, query);
+            let legacy_ids: Vec<&str> = legacy_rows
+                .iter()
+                .map(|command| command.id.as_str())
+                .collect();
+            assert_eq!(prepared_ids, legacy_ids, "paths differ for query {query:?}");
+        }
     }
 }
