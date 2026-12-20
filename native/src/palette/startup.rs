@@ -20,8 +20,8 @@ use commandeer_runtime::{
 use commandeer_services::{AppConfig, AppPaths, ConfigService};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use gpui::{
-    App, AppContext, Bounds, TaskExt, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, TaskExt, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, px, size,
 };
 
 use crate::{
@@ -221,7 +221,9 @@ pub fn start(
         );
         let window = opening.await?;
         // Draw once while hidden so the first show has no construction cost.
-        let _ = window.update(cx, |_, window, cx| {
+        // Through the untyped handle: the typed one would hold the palette while
+        // drawing needs it.
+        let _ = AnyWindowHandle::from(window).update(cx, |_, window, cx| {
             window.draw(cx).clear(cx);
         });
 

@@ -50,8 +50,27 @@ fn main() -> anyhow::Result<()> {
     else {
         return Ok(());
     };
+    log_panics(paths.data_dir.join("crash.log"));
     let platform = gpui_platform_windows::WindowsPlatform::new(false)?;
     gpui::Application::with_platform(Rc::new(platform))
+        // A resident app: only the tray or the Quit command ends it.
+        .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx| palette::start(paths, identity, instance, initial_intent, cx));
     Ok(())
+}
+
+/// Release builds have no console, so keep the last crash in a file.
+#[cfg(target_os = "windows")]
+fn log_panics(path: std::path::PathBuf) {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info.location().map(ToString::to_string).unwrap_or_default();
+        let message = info.payload_as_str().unwrap_or("unknown panic");
+        // A second panic while unwinding must not replace the real cause.
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            let _ = std::fs::write(&path, format!("{location}: {message}\n"));
+        });
+        default(info);
+    }));
 }

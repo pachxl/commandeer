@@ -32,6 +32,9 @@ its engine, the screenshot overlay and the visual parity harness.
 
 ## Next
 
+The release build was started on a real desktop once: it opens, takes focus, draws
+and hides. After a crash, read `crash.log` in the profile's data directory.
+
 1. Side-by-side run with `native/bench/windows-parity.ps1`. It needs about 30
    minutes with Commandeer closed and the PC left alone, so ask the owner.
 2. Live checks that tests cannot cover: clipboard history, Explorer and
