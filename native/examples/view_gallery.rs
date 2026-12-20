@@ -686,16 +686,19 @@ impl Gallery {
                                 id: 1,
                                 message: "Copied to clipboard".into(),
                                 kind: ToastKind::Success,
+                                timer: None,
                             },
                             ToastMessage {
                                 id: 2,
                                 message: "Refresh failed: timeout".into(),
                                 kind: ToastKind::Error,
+                                timer: None,
                             },
                             ToastMessage {
                                 id: 3,
                                 message: "Refreshed".into(),
                                 kind: ToastKind::Info,
+                                timer: None,
                             },
                         ],
                     ));

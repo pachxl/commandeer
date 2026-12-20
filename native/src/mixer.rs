@@ -216,6 +216,7 @@ pub struct Mixer {
     icon_service: Arc<IconService>,
     icons: HashMap<String, Option<Icon>>,
     icon_pending: HashSet<String>,
+    active: bool,
     #[cfg(test)]
     test_sessions: Option<Vec<AudioSession>>,
 }
@@ -240,6 +241,7 @@ impl Mixer {
             )),
             icons: HashMap::new(),
             icon_pending: HashSet::new(),
+            active: false,
             #[cfg(test)]
             test_sessions: None,
         }
@@ -293,6 +295,7 @@ impl Mixer {
         #[cfg(test)]
         if let Some(sessions) = self.test_sessions.take() {
             window.focus(&self.focus, cx);
+            self.active = true;
             self.loading = false;
             self.error = None;
             self.sessions = sessions;
@@ -302,6 +305,7 @@ impl Mixer {
             cx.notify();
             return;
         }
+        self.active = true;
         window.focus(&self.focus, cx);
         self.loading = true;
         self.error = None;
@@ -311,6 +315,7 @@ impl Mixer {
             .name("commandeer-mixer".into())
             .spawn(move || run_worker(request_rx, event_tx))
         {
+            self.active = false;
             self.loading = false;
             self.error = Some(format!("Could not start the audio worker: {error}"));
             cx.notify();
@@ -331,6 +336,7 @@ impl Mixer {
     }
 
     pub fn hide(&mut self) {
+        self.active = false;
         self.state = None;
         self.sessions.clear();
         self.selected_id = None;
@@ -350,70 +356,107 @@ impl Mixer {
     fn handle_event(&mut self, event: WorkerEvent, cx: &mut Context<Self>) {
         match event {
             WorkerEvent::Snapshot { initial, result } => {
+                let mut changed = false;
                 match result {
                     Ok(incoming) => {
-                        let previous: HashMap<String, AudioSession> = self
-                            .sessions
-                            .iter()
-                            .cloned()
-                            .map(|session| (session.id.clone(), session))
-                            .collect();
-                        let next: Vec<AudioSession> = incoming
-                            .into_iter()
-                            .map(|session| {
-                                if self.pending.get(&session.id).copied().unwrap_or_default() > 0
-                                    && let Some(previous) = previous.get(&session.id)
-                                {
-                                    return AudioSession {
-                                        volume: previous.volume,
-                                        muted: previous.muted,
-                                        ..session
-                                    };
-                                }
-                                session
-                            })
-                            .collect();
-                        self.sessions = next;
-                        let selected_present = self
-                            .selected_id
+                        let next: Vec<AudioSession> = if self.pending.is_empty() {
+                            incoming
+                        } else {
+                            let previous: HashMap<String, AudioSession> = self
+                                .sessions
+                                .iter()
+                                .cloned()
+                                .map(|session| (session.id.clone(), session))
+                                .collect();
+                            incoming
+                                .into_iter()
+                                .map(|session| {
+                                    if self.pending.get(&session.id).copied().unwrap_or_default()
+                                        > 0
+                                        && let Some(previous) = previous.get(&session.id)
+                                    {
+                                        return AudioSession {
+                                            volume: previous.volume,
+                                            muted: previous.muted,
+                                            ..session
+                                        };
+                                    }
+                                    session
+                                })
+                                .collect()
+                        };
+                        let sessions_changed = !sessions_visibly_equal(&self.sessions, &next);
+                        let previous_selected = self.selected_id.clone();
+                        let selected_present = previous_selected
                             .as_deref()
-                            .is_some_and(|id| self.sessions.iter().any(|session| session.id == id));
-                        if !selected_present {
-                            self.selected_id =
-                                self.sessions.first().map(|session| session.id.clone());
-                        }
+                            .is_some_and(|id| next.iter().any(|session| session.id == id));
+                        let next_selected = if selected_present {
+                            previous_selected.clone()
+                        } else {
+                            next.first().map(|session| session.id.clone())
+                        };
+                        let selection_changed = previous_selected != next_selected;
+                        let error_cleared = self.error.is_some();
+                        self.sessions = next;
+                        self.selected_id = next_selected;
                         self.error = None;
-                        self.ensure_icons(cx);
+                        if sessions_changed || selection_changed {
+                            self.ensure_icons(cx);
+                        }
+                        changed = sessions_changed || selection_changed || error_cleared;
                     }
                     Err(error) => {
-                        self.error = Some(error);
+                        if self.error.as_deref() != Some(error.as_str()) {
+                            self.error = Some(error);
+                            changed = true;
+                        }
                     }
                 }
-                if initial {
+                if initial && self.loading {
                     self.loading = false;
+                    changed = true;
                 }
-                cx.notify();
+                if changed {
+                    cx.notify();
+                }
             }
             WorkerEvent::WriteDone { id, result } => {
-                if let Some(count) = self.pending.get_mut(&id) {
-                    if *count <= 1 {
-                        self.pending.remove(&id);
-                    } else {
+                let pending_left = match self.pending.get_mut(&id) {
+                    Some(count) if *count <= 1 => 0,
+                    Some(count) => {
                         *count -= 1;
+                        *count
                     }
+                    None => 0,
+                };
+                if pending_left == 0 {
+                    self.pending.remove(&id);
                 }
+                let mut changed = false;
                 match result {
                     Ok(WriteOutcome::Mute(muted)) => {
-                        if let Some(session) =
-                            self.sessions.iter_mut().find(|session| session.id == id)
+                        // A newer optimistic toggle may still be in flight; only
+                        // adopt the worker's result once the queue settles.
+                        if pending_left == 0
+                            && let Some(session) =
+                                self.sessions.iter_mut().find(|session| session.id == id)
+                            && session.muted != muted
                         {
                             session.muted = muted;
+                            changed = true;
                         }
                     }
                     Ok(WriteOutcome::Volume) => {}
-                    Err(error) => self.error = Some(error),
+                    Err(error) => {
+                        if self.error.as_deref() != Some(error.as_str()) {
+                            self.error = Some(error);
+                            changed = true;
+                        }
+                    }
                 }
-                cx.notify();
+                if changed {
+                    cx.notify();
+                }
             }
         }
     }
@@ -439,8 +482,21 @@ impl Mixer {
                 let icon = task.await;
                 let _ = this.update(cx, |this, cx| {
                     this.icon_pending.remove(&key);
-                    this.icons.insert(key, icon);
-                    cx.notify();
+                    let had_icon = matches!(this.icons.get(&key), Some(Some(_)));
+                    let shows_icon = icon.is_some();
+                    this.icons.insert(key.clone(), icon);
+                    let visible = this.active
+                        && !had_icon
+                        && shows_icon
+                        && this.sessions.iter().any(|session| {
+                            session
+                                .exe_path
+                                .as_deref()
+                                .is_some_and(|path| path.eq_ignore_ascii_case(&key))
+                        });
+                    if visible {
+                        cx.notify();
+                    }
                 });
             })
             .detach();
@@ -451,6 +507,9 @@ impl Mixer {
         let current = self.selected_index();
         let next = next_mixer_index(current, self.sessions.len(), direction);
         if let Some(session) = self.sessions.get(next) {
+            if self.selected_id.as_deref() == Some(session.id.as_str()) {
+                return;
+            }
             self.selected_id = Some(session.id.clone());
             self.scroll.scroll_to_item(next);
             cx.notify();
@@ -541,8 +600,9 @@ impl Mixer {
         };
         let volume = clamp_mixer_volume(level);
         let changed_selection = self.selected_id.as_deref() != Some(id);
+        let changed_volume = volume != self.sessions[index].volume;
         self.selected_id = Some(id.to_owned());
-        if volume != self.sessions[index].volume {
+        if changed_volume {
             self.sessions[index].volume = volume;
             self.queue_write(
                 id,
@@ -556,7 +616,9 @@ impl Mixer {
         if changed_selection {
             self.scroll.scroll_to_item(index);
         }
-        cx.notify();
+        if changed_selection || changed_volume {
+            cx.notify();
+        }
     }
 
     fn select_and_toggle_mute(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -590,6 +652,26 @@ impl Mixer {
 
 pub fn clamp_mixer_volume(value: f32) -> f32 {
     value.clamp(0.0, 1.0)
+}
+
+fn volume_percent(value: f32) -> u32 {
+    (clamp_mixer_volume(value) * 100.0).round() as u32
+}
+
+fn session_visibly_equal(a: &AudioSession, b: &AudioSession) -> bool {
+    a.id == b.id
+        && a.name == b.name
+        && a.muted == b.muted
+        && a.active == b.active
+        && a.exe_path == b.exe_path
+        && volume_percent(a.volume) == volume_percent(b.volume)
+}
+
+fn sessions_visibly_equal(a: &[AudioSession], b: &[AudioSession]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(left, right)| session_visibly_equal(left, right))
 }
 
 pub fn next_mixer_index(current: usize, count: usize, direction: i8) -> usize {
@@ -726,7 +808,7 @@ impl Mixer {
     fn render_row(&self, session: &AudioSession, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
         let theme = self.theme;
         let selected = self.selected_id.as_deref() == Some(session.id.as_str());
-        let percent = (clamp_mixer_volume(session.volume) * 100.0).round() as u32;
+        let percent = volume_percent(session.volume);
         let fill = if session.muted { 0 } else { percent };
         let fill_color = if session.muted {
             if selected {
@@ -1181,6 +1263,196 @@ pub fn bind_keys(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::Cell, rc::Rc};
+
+    use commandeer_core::perf::{self, Mark};
+    use gpui::{Entity, Render, Subscription, TestAppContext, VisualTestContext};
+
+    struct MixerHost {
+        mixer: Entity<Mixer>,
+        _observer: Subscription,
+    }
+
+    impl Render for MixerHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            perf::mark(Mark::RenderStart, 0, 0);
+            div().size_full().child(self.mixer.clone())
+        }
+    }
+
+    fn session(id: &str, name: &str, volume: f32, muted: bool, active: bool) -> AudioSession {
+        AudioSession {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            volume,
+            muted,
+            active,
+            pid: 0,
+            exe_path: None,
+        }
+    }
+
+    fn add_host(
+        cx: &mut TestAppContext,
+        sessions: Vec<AudioSession>,
+    ) -> (Entity<Mixer>, Entity<MixerHost>, &mut VisualTestContext) {
+        let mixer = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut mixer = Mixer::new(cx);
+                mixer.set_test_sessions(sessions);
+                mixer
+            })
+        });
+        let mixer_for_view = mixer.clone();
+        let (host, cx) = cx.add_window_view(move |window, cx| {
+            let observer = cx.observe_in(&mixer_for_view, window, |_: &mut MixerHost, _, _, cx| {
+                perf::mark(Mark::Layout, 0, 0);
+                cx.notify();
+            });
+            mixer_for_view.update(cx, |mixer, cx| mixer.show(window, cx));
+            MixerHost {
+                mixer: mixer_for_view,
+                _observer: observer,
+            }
+        });
+        (mixer, host, cx)
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn observe_count<T: 'static>(cx: &mut VisualTestContext, entity: &Entity<T>) -> Rc<Cell<u32>> {
+        let count = Rc::new(Cell::new(0));
+        let counter = count.clone();
+        cx.update(|_, cx| {
+            cx.observe(entity, move |_, _| counter.set(counter.get() + 1))
+                .detach();
+        });
+        count
+    }
+
+    #[gpui::test]
+    fn unchanged_poll_does_not_notify_or_layout_and_changed_volume_notifies_once(
+        cx: &mut TestAppContext,
+    ) {
+        let sessions = vec![
+            session("a", "Alpha", 0.5, false, true),
+            session("b", "Bravo", 0.25, false, false),
+        ];
+        let (mixer, _host, cx) = add_host(cx, sessions.clone());
+        draw(cx);
+        let notifies = observe_count(cx, &mixer);
+        let layout_before = perf::count(Mark::Layout);
+        let render_before = perf::count(Mark::RenderStart);
+
+        mixer.update(cx, |mixer, cx| {
+            mixer.handle_event(
+                WorkerEvent::Snapshot {
+                    initial: false,
+                    result: Ok(sessions.clone()),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(notifies.get(), 0);
+        assert_eq!(perf::count(Mark::Layout), layout_before);
+        assert_eq!(perf::count(Mark::RenderStart), render_before);
+
+        let mut changed = sessions.clone();
+        changed[0].volume = 0.8;
+        mixer.update(cx, |mixer, cx| {
+            mixer.handle_event(
+                WorkerEvent::Snapshot {
+                    initial: false,
+                    result: Ok(changed),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(notifies.get(), 1);
+        assert_eq!(perf::count(Mark::Layout), layout_before + 1);
+        assert_eq!(perf::count(Mark::RenderStart), render_before + 1);
+    }
+
+    #[gpui::test]
+    fn selection_stays_by_identity_and_pending_drag_survives_poll(cx: &mut TestAppContext) {
+        let sessions = vec![
+            session("a", "Alpha", 0.5, false, true),
+            session("b", "Bravo", 0.4, false, false),
+            session("c", "Charlie", 0.3, false, false),
+        ];
+        let (mixer, _host, cx) = add_host(cx, sessions);
+        draw(cx);
+        mixer.update(cx, |mixer, cx| mixer.move_selection(1, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|app| mixer.read(app).test_selected_id()),
+            Some("b".to_owned())
+        );
+
+        // A poll that reorders sessions and adds a new one keeps Bravo selected.
+        let reordered = vec![
+            session("d", "Delta", 0.1, false, false),
+            session("b", "Bravo", 0.4, false, false),
+            session("a", "Alpha", 0.5, false, true),
+        ];
+        mixer.update(cx, |mixer, cx| {
+            mixer.handle_event(
+                WorkerEvent::Snapshot {
+                    initial: false,
+                    result: Ok(reordered),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|app| mixer.read(app).test_selected_id()),
+            Some("b".to_owned())
+        );
+        assert_eq!(
+            cx.read(|app| mixer.read(app).selected_index()),
+            1,
+            "Bravo is now the second row but remains selected"
+        );
+
+        // An in-flight optimistic slider value is not overwritten by an older poll.
+        mixer.update(cx, |mixer, _| {
+            if let Some(session) = mixer.sessions.iter_mut().find(|session| session.id == "b") {
+                session.volume = 0.9;
+            }
+            mixer.pending.insert("b".into(), 1);
+        });
+        let stale = vec![
+            session("d", "Delta", 0.1, false, false),
+            session("b", "Bravo", 0.2, false, false),
+            session("a", "Alpha", 0.5, false, true),
+        ];
+        mixer.update(cx, |mixer, cx| {
+            mixer.handle_event(
+                WorkerEvent::Snapshot {
+                    initial: false,
+                    result: Ok(stale),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|app| mixer.read(app).test_session_state("b")),
+            Some((0.9, false))
+        );
+        assert_eq!(
+            cx.read(|app| mixer.read(app).test_selected_id()),
+            Some("b".to_owned())
+        );
+    }
 
     #[test]
     fn clamps_session_volume_to_the_core_audio_range() {

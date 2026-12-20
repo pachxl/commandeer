@@ -4,11 +4,55 @@ use std::{borrow::Cow, time::Duration};
 
 use crate::views::layout::scaled_px as px;
 use gpui::{
-    AnyElement, AssetSource, Result, Rgba, SharedString, TimedTransformation, Transformation, div,
-    prelude::*, svg,
+    Animation, AnimationExt, AnyElement, AssetSource, Result, Rgba, SharedString,
+    TimedTransformation, Transformation, div, prelude::*, svg,
 };
 
 const VIEW_BOX: &str = "0 0 24 24";
+
+/// Spinner animation is capped well below high-refresh display rates: a small
+/// 12–18px glyph moving ~12–18° per frame at 30fps reads as smooth while
+/// halving animation presents compared with 60fps. GPUI skips the timed
+/// transformation entirely under reduced motion.
+pub const SPINNER_MAX_FPS: f32 = 30.0;
+
+/// Wait this long before showing a spinner so fast operations never flash one.
+pub const SPINNER_SHOW_DELAY: Duration = Duration::from_millis(120);
+
+/// Reserve the spinner's box immediately and only swap in the animated glyph
+/// once loading has lasted `SPINNER_SHOW_DELAY`. The first step has no
+/// intermediate frames, so the delay adds no animation wakeups; dropping the
+/// loading state cancels the pending wake with the element state.
+pub(crate) fn delayed_spinner(
+    id: &'static str,
+    debug_selector: &'static str,
+    size: f32,
+    fallback: impl Fn() -> AnyElement + 'static,
+    spinner: impl Fn() -> AnyElement + 'static,
+) -> AnyElement {
+    div()
+        .size(px(size))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .with_animation(
+            id,
+            Animation::new(SPINNER_SHOW_DELAY).with_steps(1),
+            move |slot, progress| {
+                if progress > 0.5 {
+                    slot.child(
+                        div()
+                            .debug_selector(move || debug_selector.to_owned())
+                            .child(spinner()),
+                    )
+                } else {
+                    slot.child(fallback())
+                }
+            },
+        )
+        .into_any_element()
+}
 
 /// Inner SVG content copied verbatim from `src/components/Icon.tsx`.
 const ICONS: &[(&str, &str)] = &[
@@ -197,19 +241,35 @@ pub fn icon(name: &str, size: f32, color: Rgba) -> AnyElement {
 
 /// Rotating named icon (PaletteStatePanel loading uses `refresh` at 0.8s).
 pub fn spinning_icon(name: &str, size: f32, color: Rgba, period: Duration) -> AnyElement {
-    match icon_svg_bytes(name) {
-        Some(data) => svg()
-            .data(&data)
-            .size(px(size))
-            .flex_shrink_0()
-            .text_color(color)
-            .with_timed_transformation(TimedTransformation::rotation(
-                period,
-                Transformation::default(),
-            ))
-            .into_any_element(),
-        None => div().size(px(size)).flex_shrink_0().into_any_element(),
-    }
+    let Some(data) = icon_svg_bytes(name) else {
+        return div().size(px(size)).flex_shrink_0().into_any_element();
+    };
+    let fallback_data = data.clone();
+    delayed_spinner(
+        "state-panel-spinner",
+        "state-spinner",
+        size,
+        move || {
+            svg()
+                .data(&fallback_data)
+                .size(px(size))
+                .flex_shrink_0()
+                .text_color(color)
+                .into_any_element()
+        },
+        move || {
+            svg()
+                .data(&data)
+                .size(px(size))
+                .flex_shrink_0()
+                .text_color(color)
+                .with_timed_transformation(
+                    TimedTransformation::rotation(period, Transformation::default())
+                        .with_max_fps(SPINNER_MAX_FPS),
+                )
+                .into_any_element()
+        },
+    )
 }
 
 /// The SearchInput leading glyph (distinct from `Icon.tsx`'s `search`).
@@ -230,16 +290,27 @@ pub fn search_leading_icon(size: f32, color: Rgba) -> AnyElement {
 /// SearchInput loading spinner (14x14 viewBox, 0.7s linear spin).
 pub fn search_spinner(size: f32, color: Rgba) -> AnyElement {
     const SPINNER_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14" fill="none"><circle cx="7" cy="7" r="5" stroke="#000000" stroke-width="1.5" stroke-dasharray="16" stroke-linecap="round"/></svg>"##;
-    svg()
-        .data(SPINNER_SVG)
-        .size(px(size))
-        .flex_shrink_0()
-        .text_color(color)
-        .with_timed_transformation(TimedTransformation::rotation(
-            Duration::from_millis(700),
-            Transformation::default(),
-        ))
-        .into_any_element()
+    delayed_spinner(
+        "search-spinner",
+        "search-spinner",
+        size,
+        move || search_leading_icon(size, color),
+        move || {
+            svg()
+                .data(SPINNER_SVG)
+                .size(px(size))
+                .flex_shrink_0()
+                .text_color(color)
+                .with_timed_transformation(
+                    TimedTransformation::rotation(
+                        Duration::from_millis(700),
+                        Transformation::default(),
+                    )
+                    .with_max_fps(SPINNER_MAX_FPS),
+                )
+                .into_any_element()
+        },
+    )
 }
 
 /// Embedded vector assets for the view library. `icon()` renders embedded SVG
@@ -275,6 +346,120 @@ impl AssetSource for Assets {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    use commandeer_core::perf::{self, Mark};
+    use gpui::{Context, Render, TestAppContext, VisualTestContext, Window};
+
+    use crate::{
+        theme::PaletteTheme,
+        views::{StateKind, state_panel},
+    };
+
+    struct SpinnerView {
+        loading: Arc<AtomicBool>,
+    }
+
+    impl Render for SpinnerView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            perf::mark(Mark::RenderStart, 0, 0);
+            let body = if self.loading.load(Ordering::SeqCst) {
+                div()
+                    .flex()
+                    .child(state_panel(
+                        &PaletteTheme::default(),
+                        StateKind::Loading,
+                        "Loading",
+                        None,
+                    ))
+                    .child(search_spinner(
+                        14.0,
+                        Rgba {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: 1.0,
+                        },
+                    ))
+            } else {
+                div()
+            };
+            div().size_full().child(body)
+        }
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn short_load_never_shows_a_spinner_or_wakes_again(cx: &mut TestAppContext) {
+        let loading = Arc::new(AtomicBool::new(true));
+        let flag = loading.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| SpinnerView { loading: flag });
+        let notifies = Rc::new(Cell::new(0));
+        let counter = notifies.clone();
+        cx.update(|_, cx| {
+            cx.observe(&view, move |_, _| counter.set(counter.get() + 1))
+                .detach();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("state-spinner").is_none());
+        assert!(cx.debug_bounds("search-spinner").is_none());
+
+        loading.store(false, Ordering::SeqCst);
+        cx.update(|window, cx| {
+            view.update(cx, |_, cx| cx.notify());
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("state-spinner").is_none());
+        assert!(cx.debug_bounds("search-spinner").is_none());
+        notifies.set(0);
+
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert_eq!(
+            notifies.get(),
+            0,
+            "short load must cancel the delayed spinner"
+        );
+        draw(cx);
+        assert!(cx.debug_bounds("state-spinner").is_none());
+    }
+
+    #[gpui::test]
+    fn long_load_shows_spinners_only_after_the_delay(cx: &mut TestAppContext) {
+        let loading = Arc::new(AtomicBool::new(true));
+        let flag = loading.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| SpinnerView { loading: flag });
+        draw(cx);
+        assert!(cx.debug_bounds("state-spinner").is_none());
+        assert!(cx.debug_bounds("search-spinner").is_none());
+
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("state-spinner").is_none());
+        assert!(cx.debug_bounds("search-spinner").is_none());
+
+        cx.executor().advance_clock(Duration::from_millis(25));
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("state-spinner").is_some());
+        assert!(cx.debug_bounds("search-spinner").is_some());
+    }
 
     #[test]
     fn covers_every_reference_icon_name() {

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, BoxShadow, Rgba, SharedString, div, ease_out_quint,
+    Animation, AnimationExt, AnyElement, BoxShadow, Rgba, SharedString, Task, div, ease_out_quint,
     prelude::*, relative, rgba,
 };
 
@@ -20,11 +20,13 @@ pub enum ToastKind {
     Info,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ToastMessage {
     pub id: u64,
     pub message: String,
     pub kind: ToastKind,
+    /// Owns the expiry timer so clearing toasts cancels pending wakeups.
+    pub(crate) timer: Option<Task<()>>,
 }
 
 fn kind_color(theme: &PaletteTheme, kind: ToastKind) -> Rgba {
@@ -73,7 +75,9 @@ pub fn toasts(theme: &PaletteTheme, messages: &[ToastMessage]) -> AnyElement {
             .child(message.message.clone())
             .with_animation(
                 SharedString::from(format!("toast-{}", message.id)),
-                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                Animation::new(Duration::from_millis(180))
+                    .with_easing(ease_out_quint())
+                    .with_max_fps(60.0),
                 |toast, progress| {
                     toast
                         .opacity(progress)
