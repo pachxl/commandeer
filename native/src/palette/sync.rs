@@ -60,7 +60,11 @@ pub(crate) struct RedrawState {
 /// Fast equality for async results: identical shared rows plus equal remaining
 /// fields. A different rows Arc is treated as possibly different elsewhere.
 fn same_view_model(a: &ViewModel, b: &ViewModel) -> bool {
+    // Provider snapshots decide what a painted dynamic row runs; a refresh that
+    // changes a command's action but not its row must still be adopted.
     Arc::ptr_eq(&a.rows, &b.rows)
+        && Arc::ptr_eq(&a.provider_commands, &b.provider_commands)
+        && Arc::ptr_eq(&a.provider_results, &b.provider_results)
         && a.total_matches == b.total_matches
         && a.selected_index == b.selected_index
         && a.selection_needs_reconcile == b.selection_needs_reconcile
