@@ -2,8 +2,8 @@
 
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 
-use commandeer_core::palette::PaletteItem;
 use commandeer_core::perf::{self, Mark};
+use commandeer_engine::ViewModelRow;
 use gpui::{
     AnyElement, RenderImage, Role, ScrollStrategy, UniformListScrollHandle, div, prelude::*,
     uniform_list,
@@ -14,32 +14,33 @@ use crate::{
     theme::PaletteTheme,
     views::{
         layout::{RESULTS_LIST_PADDING_X, RESULTS_LIST_PADDING_Y, results_list_height},
-        result_row::{RowSelectCallback, result_row},
+        result_row::{RowDisplays, RowSelectCallback, result_row},
     },
 };
 
 pub type IconMap = Rc<HashMap<String, Arc<RenderImage>>>;
 
 pub fn results_list(
-    items: Vec<PaletteItem>,
+    rows: Arc<Vec<ViewModelRow>>,
+    displays: RowDisplays,
     selected_index: usize,
-    query: Option<String>,
     theme: PaletteTheme,
     icons: IconMap,
     on_select: RowSelectCallback,
     on_hover: RowSelectCallback,
     scroll_handle: &UniformListScrollHandle,
+    scroll_to_selection: bool,
 ) -> AnyElement {
-    let item_count = items.len();
+    let item_count = rows.len();
     if item_count == 0 {
         return div().into_any_element();
     }
     let height = results_list_height(item_count);
     let selected_index = selected_index.min(item_count - 1);
-    perf::mark(Mark::Scroll, selected_index as i64, 0);
-    scroll_handle.scroll_to_item(selected_index, ScrollStrategy::Nearest);
-    let items = Rc::new(items);
-    let query = Rc::new(query);
+    if scroll_to_selection {
+        perf::mark(Mark::Scroll, selected_index as i64, 0);
+        scroll_handle.scroll_to_item(selected_index, ScrollStrategy::Nearest);
+    }
     let scroll_handle = scroll_handle.clone();
     let list = uniform_list(
         "palette-results-list",
@@ -47,13 +48,14 @@ pub fn results_list(
         move |range, _window, _cx| {
             range
                 .map(|index| {
-                    let item = &items[index];
-                    let icon_image = icons.get(item.id.as_str()).cloned();
+                    let row = &rows[index];
+                    let display = &displays[index];
+                    let icon_image = icons.get(row.item.id.as_str()).cloned();
                     result_row(
-                        item,
+                        row,
+                        display,
                         index,
                         index == selected_index,
-                        query.as_deref(),
                         icon_image,
                         &theme,
                         on_select.clone(),
