@@ -5,6 +5,7 @@
 //! maps the host requests and step behavior.
 
 use commandeer_core::palette::{CommandSource, LivePreview};
+use commandeer_core::ranking::js_trim;
 use commandeer_tools::{
     CALCULATOR_COMMAND, TIMEZONES_COMMAND, ToolCommandSpec, ToolEffect, ToolSource, ToolStepResult,
     ToolsContext, calc_preview, calculator_step_commit, time_preview, timezones_step_commit,
@@ -101,7 +102,7 @@ pub fn commit_calculator_query_with_context(
     context: &ToolsContext,
     host: &mut dyn ProviderHost,
 ) -> Result<ProviderStepResult, String> {
-    if query.trim().is_empty() {
+    if js_trim(query).is_empty() {
         return Ok(ProviderStepResult::Pop);
     }
     let mut state = crate::calculator::rates_state_from_host(host);
@@ -114,7 +115,7 @@ pub fn commit_calculator_query(
     query: &str,
     host: &mut dyn ProviderHost,
 ) -> Result<ProviderStepResult, String> {
-    if query.trim().is_empty() {
+    if js_trim(query).is_empty() {
         return Ok(ProviderStepResult::Pop);
     }
     let context = ToolsContext::system();

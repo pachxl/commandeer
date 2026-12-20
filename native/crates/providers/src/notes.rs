@@ -3,6 +3,7 @@
 //! Ported from `src/providers/notes.ts` at reference commit `91a4244`.
 
 use commandeer_core::palette::{CommandSource, ConfirmOptions, ItemPayload, PaletteItem};
+use commandeer_core::ranking::js_trim;
 use commandeer_services::Note;
 
 use crate::host::ProviderHost;
@@ -67,7 +68,7 @@ pub fn note_commands(notes: &[Note]) -> Vec<ProviderCommand> {
 }
 
 pub(crate) fn commit_note_add_title(query: &str) -> Result<ProviderStepResult, String> {
-    let title = query.trim();
+    let title = js_trim(query);
     if title.is_empty() {
         return Ok(ProviderStepResult::Stay);
     }
@@ -81,7 +82,7 @@ pub(crate) fn commit_note_add_content(
     query: &str,
     host: &mut dyn ProviderHost,
 ) -> Result<ProviderStepResult, String> {
-    let content = query.trim();
+    let content = js_trim(query);
     if content.is_empty() {
         return Ok(ProviderStepResult::Stay);
     }
@@ -177,6 +178,26 @@ mod tests {
         assert_eq!(note_preview(&long), "b".repeat(80));
         let emoji = "🚀".repeat(50);
         assert_eq!(note_preview(&emoji), "🚀".repeat(40));
+    }
+
+    #[test]
+    fn add_steps_trim_with_ecmascript_whitespace_rules() {
+        let mut host = MemoryHost::new();
+        let result = commit_note_add_title("\u{feff}  Title\u{00a0}").unwrap();
+        let ProviderStepResult::Replace(content_step) = result else {
+            panic!("expected content step replacement");
+        };
+        assert_eq!(content_step.label, "Note Text");
+        assert_eq!(
+            commit_note_add_content("Title", "\u{feff}\u{3000}", &mut host).unwrap(),
+            ProviderStepResult::Stay
+        );
+        assert!(host.notes.is_empty());
+        // U+0085 is not trimmed by JavaScript String.prototype.trim().
+        assert_eq!(
+            commit_note_add_title("\u{0085}").unwrap(),
+            ProviderStepResult::Replace(ProviderStep::note_add_content("\u{0085}".into()))
+        );
     }
 
     #[test]

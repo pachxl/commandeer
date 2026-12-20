@@ -13,7 +13,7 @@ use commandeer_core::palette::{
 };
 use commandeer_core::ranking::{
     CommandOverride as RankingOverride, FrecencyStore, HighlightSegment, Overrides, SearchRecord,
-    SearchSource, build_query_results, get_highlight_positions, highlight_segments,
+    SearchSource, build_query_results, get_highlight_positions, highlight_segments, js_trim,
     rank_step_items,
 };
 use commandeer_providers::{FeatureFlags, ProviderCommand};
@@ -498,7 +498,7 @@ pub fn compute(input: ViewModelInput<'_>, cache: &mut ViewModelCache) -> ViewMod
     let catalog_cache = ensure_catalog_cache(cache, input.catalog, input.overrides);
     let ranking_overrides = catalog_cache.ranking_overrides.clone();
     let highlight_query = if at.at_raw.is_none() {
-        state.query.trim().to_owned()
+        js_trim(&state.query).to_owned()
     } else if !at.folder_query.is_empty() {
         at.folder_query.clone()
     } else {
@@ -735,7 +735,7 @@ pub fn compute(input: ViewModelInput<'_>, cache: &mut ViewModelCache) -> ViewMod
         && !is_slider_step
         && !is_form_step
         && !is_volume_mixer_step
-        && !(at.find_mode && at.find_query.trim().is_empty())
+        && !(at.find_mode && js_trim(&at.find_query).is_empty())
         && !(at.web_mode && at.web_query.is_empty())
         && !at.calc_mode
         && !at.time_mode

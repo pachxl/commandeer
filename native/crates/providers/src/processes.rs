@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use commandeer_core::palette::{CommandSource, ItemPayload, PaletteItem};
+use commandeer_core::ranking::{is_js_whitespace, js_trim};
 use serde::{Deserialize, Serialize};
 
 use crate::host::ProviderHost;
@@ -196,16 +197,8 @@ pub(crate) fn select_kill(
     Ok(ProviderStepResult::Done)
 }
 
-fn is_js_space(ch: char) -> bool {
-    ch.is_whitespace() || ch == '\u{feff}'
-}
-
 fn is_line_terminator(ch: char) -> bool {
     matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-}
-
-fn js_trim(value: &str) -> &str {
-    value.trim_matches(is_js_space)
 }
 
 /// Port of `/^kill\s+(.{2,})$/i.exec(query.trim())` returning the lowercased
@@ -221,7 +214,7 @@ pub fn parse_kill_query(query: &str) -> Option<String> {
     let mut whitespace_seen = Vec::new();
     let mut boundary = rest.len();
     for (index, ch) in rest.char_indices() {
-        if is_js_space(ch) {
+        if is_js_whitespace(ch) {
             whitespace_seen.push((index, ch));
             boundary = index + ch.len_utf8();
         } else {
@@ -422,6 +415,11 @@ mod tests {
         assert_eq!(parse_kill_query("kill  a"), Some(" a".to_string()));
         assert_eq!(parse_kill_query("killer foo"), None);
         assert_eq!(parse_kill_query(" kill foo "), Some("foo".to_string()));
+        assert_eq!(
+            parse_kill_query("\u{feff}kill\u{feff}foo\u{00a0}"),
+            Some("foo".to_string())
+        );
+        assert_eq!(parse_kill_query("\u{0085}kill foo"), None);
         assert_eq!(parse_kill_query("kill\nfoo"), Some("foo".to_string()));
         assert_eq!(parse_kill_query("kill foo\nbar"), None);
 

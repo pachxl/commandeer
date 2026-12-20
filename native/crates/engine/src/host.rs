@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use async_channel::Sender;
 use commandeer_core::palette::{ConfirmOptions, PaletteAction};
+use commandeer_core::ranking::js_trim;
 use commandeer_providers::host::{HostRequest, HostResponse, ProviderHost};
 use commandeer_providers::settings::theme_catalog_from_store;
 use commandeer_providers::{
@@ -935,8 +936,8 @@ impl NativeHost {
                 game_hotkey,
                 game_mode,
             } => {
-                let the_hotkey = hotkey.trim().to_string();
-                let the_game_hotkey = game_hotkey.trim().to_string();
+                let the_hotkey = js_trim(&hotkey).to_string();
+                let the_game_hotkey = js_trim(&game_hotkey).to_string();
                 let previous = self.merged_config(None)?;
                 let mut next = previous.clone();
                 next.global_hotkey = Some(the_hotkey.clone());
@@ -976,7 +977,7 @@ impl NativeHost {
                 Ok(HostResponse::Unit)
             }
             HostRequest::SetScreenshotHotkey { hotkey } => {
-                let hotkey = hotkey.trim().to_string();
+                let hotkey = js_trim(&hotkey).to_string();
                 let previous = self.merged_config(None)?;
                 let mut next = previous.clone();
                 next.screenshot_hotkey = Some(hotkey.clone());
@@ -1165,7 +1166,7 @@ impl NativeHost {
             }
             HostRequest::SetCommandHotkey { command_id, hotkey } => {
                 let hotkey = hotkey
-                    .map(|value| value.trim().to_string())
+                    .map(|value| js_trim(&value).to_string())
                     .filter(|value| !value.is_empty());
                 let previous = services.store.read_overrides()?;
                 let mut next = previous.clone();

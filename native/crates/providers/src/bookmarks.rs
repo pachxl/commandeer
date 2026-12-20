@@ -5,6 +5,7 @@
 //! rows with the reference metadata and Open URL action.
 
 use commandeer_core::palette::CommandSource;
+use commandeer_core::ranking::js_trim;
 use commandeer_files::Bookmark;
 
 use crate::host::ProviderHost;
@@ -53,7 +54,7 @@ pub fn bookmark_search(
     query: &str,
     host: &mut dyn ProviderHost,
 ) -> Result<Vec<ProviderCommand>, String> {
-    let trimmed = query.trim().to_lowercase();
+    let trimmed = js_trim(query).to_lowercase();
     if trimmed.is_empty() || trimmed.encode_utf16().count() < 2 {
         return Ok(Vec::new());
     }

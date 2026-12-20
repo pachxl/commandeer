@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use commandeer_core::palette::{
     ActionItem, ConfirmOptions, ItemPayload, PaletteItem, can_toggle_show_at_root,
 };
+use commandeer_core::ranking::js_trim;
 use commandeer_files::Bookmark;
 use commandeer_services::{CommandOverride, Note, Quicklink};
 
@@ -668,7 +669,7 @@ pub(crate) fn commit_alias_query(
     query: &str,
     host: &mut dyn ProviderHost,
 ) -> Result<ProviderStepResult, String> {
-    let trimmed = query.trim();
+    let trimmed = js_trim(query);
     let alias = if trimmed.is_empty() {
         None
     } else {
@@ -683,7 +684,7 @@ pub(crate) fn commit_hotkey_query(
     query: &str,
     host: &mut dyn ProviderHost,
 ) -> Result<ProviderStepResult, String> {
-    let trimmed = query.trim();
+    let trimmed = js_trim(query);
     let hotkey = if trimmed.is_empty() {
         None
     } else {
@@ -1474,5 +1475,31 @@ mod tests {
         // Hidden test note: `ProviderStep` built from root factories stays
         // reachable through the public re-exports.
         let _ = crate::model::RootStepFactory::VolumeMixer.build();
+    }
+
+    #[test]
+    fn override_queries_trim_with_ecmascript_whitespace_rules() {
+        let mut host = MemoryHost::new();
+        assert_eq!(
+            commit_alias_query("system:lock", "\u{feff}  locker\u{00a0}", &mut host).unwrap(),
+            ProviderStepResult::Pop
+        );
+        assert_eq!(
+            host.overrides["system:lock"].alias.as_deref(),
+            Some("locker")
+        );
+        assert_eq!(
+            commit_alias_query("system:lock", "\u{feff}\u{3000}", &mut host).unwrap(),
+            ProviderStepResult::Pop
+        );
+        assert!(!host.overrides.contains_key("system:lock"));
+        assert_eq!(
+            commit_hotkey_query("system:lock", "\u{feff} Ctrl+Alt+L\u{00a0}", &mut host).unwrap(),
+            ProviderStepResult::Pop
+        );
+        assert_eq!(
+            host.overrides["system:lock"].hotkey.as_deref(),
+            Some("Ctrl+Alt+L")
+        );
     }
 }

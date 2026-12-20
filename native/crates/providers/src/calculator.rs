@@ -5,6 +5,7 @@
 //! (`calculator_search`, `evaluate_smart`, `CurrencyRatesState`).
 
 use commandeer_core::palette::CommandSource;
+use commandeer_core::ranking::js_trim;
 use commandeer_tools::{
     CurrencyRatesState, ToolEffect, ToolSearchCommand, ToolSource, ToolsContext, calculator_search,
 };
@@ -53,7 +54,7 @@ pub fn calculator_search_commands_with_context(
     context: &ToolsContext,
     host: &mut dyn ProviderHost,
 ) -> Result<Vec<ProviderCommand>, String> {
-    let trimmed = query.trim();
+    let trimmed = js_trim(query);
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
@@ -67,7 +68,7 @@ pub fn calculator_search_commands(
     query: &str,
     host: &mut dyn ProviderHost,
 ) -> Result<Vec<ProviderCommand>, String> {
-    if query.trim().is_empty() {
+    if js_trim(query).is_empty() {
         return Ok(Vec::new());
     }
     let context = ToolsContext::system();

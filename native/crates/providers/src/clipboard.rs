@@ -8,6 +8,7 @@ use chrono::{Datelike, Timelike};
 use commandeer_core::palette::{
     CommandSource, ConfirmOptions, ItemPayload, PaletteAccessory, PaletteItem, PaletteMetadata,
 };
+use commandeer_core::ranking::is_js_whitespace;
 use serde::{Deserialize, Serialize};
 
 use crate::host::ProviderHost;
@@ -49,10 +50,6 @@ impl From<commandeer_services::ClipboardItem> for ClipboardItem {
     }
 }
 
-fn is_js_space(ch: char) -> bool {
-    ch.is_whitespace() || ch == '\u{feff}'
-}
-
 /// Port of `clipboardType(text)`: link, email or text.
 pub fn clipboard_type(text: &str) -> &'static str {
     let lower = text.to_lowercase();
@@ -76,7 +73,7 @@ fn is_email(text: &str) -> bool {
     if parts.next().is_some() || local.is_empty() || domain.is_empty() {
         return false;
     }
-    if local.chars().any(is_js_space) || domain.chars().any(is_js_space) {
+    if local.chars().any(is_js_whitespace) || domain.chars().any(is_js_whitespace) {
         return false;
     }
     let Some(dot) = domain.rfind('.') else {
@@ -272,6 +269,9 @@ mod tests {
         assert_eq!(clipboard_type("a@@b.c"), "text");
         assert_eq!(clipboard_type("a@b"), "text");
         assert_eq!(clipboard_type("plain text"), "text");
+        // JS \s includes FEFF but excludes U+0085.
+        assert_eq!(clipboard_type("user\u{feff}@example.com"), "text");
+        assert_eq!(clipboard_type("user\u{0085}@example.com"), "email");
         assert_eq!(clipboard_type(""), "text");
     }
 

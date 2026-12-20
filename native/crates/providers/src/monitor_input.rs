@@ -77,7 +77,7 @@ fn input_keywords(input: &MonitorInput) -> Vec<String> {
     }
     if label.starts_with("hdmi") {
         words.push("hdmi".to_string());
-        words.push(label.replace(' ', ""));
+        words.push(label.replacen(' ', "", 1));
     }
     words
 }
@@ -251,6 +251,22 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn input_keywords_strip_only_the_first_hdmi_space() {
+        let one = MonitorInput {
+            value: 1,
+            label: "HDMI 1".into(),
+        };
+        assert!(input_keywords(&one).contains(&"hdmi1".to_string()));
+        let two = MonitorInput {
+            value: 2,
+            label: "HDMI 2 1".into(),
+        };
+        let words = input_keywords(&two);
+        assert!(words.contains(&"hdmi2 1".to_string()));
+        assert!(!words.contains(&"hdmi21".to_string()));
     }
 
     #[test]

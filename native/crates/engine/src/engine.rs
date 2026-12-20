@@ -1,7 +1,7 @@
 //! Palette orchestration engine connecting the pure reducer to typed providers
 //! and injected services. GPUI-free.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
@@ -439,7 +439,7 @@ struct EngineShared {
     last_command: RwLock<Option<String>>,
     features: RwLock<FeatureFlags>,
     inline_outputs: RwLock<Arc<HashMap<String, String>>>,
-    inline_in_flight: Mutex<HashSet<String>>,
+    inline_in_flight: Mutex<HashMap<String, usize>>,
     inline_scripts: RwLock<Vec<InlineScript>>,
     inline_poller: InlinePoller,
     interaction: InteractionLane,
@@ -544,7 +544,7 @@ impl Engine {
             last_command: RwLock::new(last_command),
             features: RwLock::new(features),
             inline_outputs: RwLock::new(Arc::new(HashMap::new())),
-            inline_in_flight: Mutex::new(HashSet::new()),
+            inline_in_flight: Mutex::new(HashMap::new()),
             inline_scripts: RwLock::new(Vec::new()),
             inline_poller: InlinePoller::new(),
             interaction: InteractionLane::new(),
@@ -668,16 +668,6 @@ impl Engine {
         event: KeyEvent,
         shown: &ViewModel,
     ) -> KeyResult {
-        if event.ctrl
-            && let Key::Character(character) = event.key
-            && character.eq_ignore_ascii_case(&'r')
-        {
-            self.refresh_now();
-            return KeyResult {
-                handled: true,
-                view_model: shown.clone(),
-            };
-        }
         let visible_items: Vec<PaletteItem> =
             shown.rows.iter().map(|row| row.item.clone()).collect();
         let mut action_items = Vec::new();
@@ -1272,9 +1262,13 @@ impl EngineShared {
                 .inline_in_flight
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !in_flight.insert(path.clone()) {
+            if let Some(waiters) = in_flight.get_mut(&path) {
+                if manual {
+                    *waiters += 1;
+                }
                 return;
             }
+            in_flight.insert(path.clone(), usize::from(manual));
         }
         let shared = Arc::clone(self);
         let _ = thread::Builder::new()
@@ -1324,8 +1318,14 @@ impl EngineShared {
                         output: result.clone(),
                     });
                 }
-                if manual {
-                    match result {
+                let manual_waiters = shared
+                    .inline_in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&path)
+                    .unwrap_or(0);
+                for _ in 0..manual_waiters {
+                    match &result {
                         Ok(_) => shared.emit_ui_request(|reply| UiRequest::Toast {
                             message: "Refreshed".to_string(),
                             tone: ToastTone::Info,
@@ -1338,11 +1338,6 @@ impl EngineShared {
                         }),
                     }
                 }
-                shared
-                    .inline_in_flight
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&path);
             });
     }
 
