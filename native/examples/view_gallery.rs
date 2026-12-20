@@ -13,12 +13,16 @@ mod theme;
 #[path = "../src/views/mod.rs"]
 mod views;
 
-use std::{collections::HashMap, rc::Rc, time::Duration};
+use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
-use commandeer_core::palette::{
-    ActionItem, ConfirmFocus, ConfirmOptions, FormField, FormFieldOption, FormFieldType, FormValue,
-    LivePreview, PaletteAccessory, PaletteItem, PaletteMetadata,
+use commandeer_core::{
+    palette::{
+        ActionItem, ConfirmFocus, ConfirmOptions, FormField, FormFieldOption, FormFieldType,
+        FormValue, LivePreview, PaletteAccessory, PaletteItem, PaletteMetadata,
+    },
+    ranking::{get_highlight_positions, highlight_segments},
 };
+use commandeer_engine::ViewModelRow;
 use gpui::{
     Bounds, Context, Entity, Render, ScrollHandle, SharedString, UniformListScrollHandle, Window,
     WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
@@ -28,7 +32,7 @@ use theme::{FONT_FAMILY, PaletteTheme};
 use views::{
     ActionCallback, BASE_WIDTH, DetailContent, DetailFileInfo, FooterNavigation, FooterProps,
     FormView, HeaderLayout, IconMap, PaletteLayout, ResolveCallback, ResultsLayout,
-    RowSelectCallback, ToastKind, ToastMessage,
+    RowSelectCallback, ToastKind, ToastMessage, result_row::RowDisplays,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,6 +458,28 @@ fn scene_height(scene: Scene) -> f32 {
     }
 }
 
+fn view_rows(
+    items: Vec<PaletteItem>,
+    query: Option<&str>,
+) -> (Arc<Vec<ViewModelRow>>, RowDisplays) {
+    let query = query.unwrap_or("");
+    let rows: Vec<ViewModelRow> = items
+        .into_iter()
+        .map(|item| {
+            let positions = get_highlight_positions(query, &item.label);
+            let segments = highlight_segments(&item.label, &positions);
+            ViewModelRow {
+                item,
+                positions,
+                segments,
+            }
+        })
+        .collect();
+    let rows = Arc::new(rows);
+    let displays = views::result_row::row_displays(&rows);
+    (rows, displays)
+}
+
 struct Gallery {
     scene: Scene,
     theme: PaletteTheme,
@@ -464,7 +490,8 @@ struct Gallery {
     action_scroll: ScrollHandle,
     selected: usize,
     slider_value: f64,
-    items: Vec<PaletteItem>,
+    rows: Arc<Vec<ViewModelRow>>,
+    displays: RowDisplays,
     icons: IconMap,
     height: f32,
 }
@@ -515,6 +542,13 @@ impl Gallery {
             }
             Scene::States | Scene::Slider | Scene::Hud | Scene::Icons => (Vec::new(), None),
         };
+        let query = match scene {
+            Scene::Main => Some("vsc"),
+            Scene::List => Some("code"),
+            Scene::Grid => Some("st"),
+            _ => None,
+        };
+        let (rows, displays) = view_rows(items, query);
         let icons: IconMap = Rc::new(HashMap::new());
         Self {
             scene,
@@ -526,7 +560,8 @@ impl Gallery {
             action_scroll: ScrollHandle::new(),
             selected,
             slider_value: 65.0,
-            items,
+            rows,
+            displays,
             icons,
             height: scene_height(scene),
         }
@@ -560,8 +595,8 @@ impl Gallery {
         views::footer(
             &self.theme,
             &FooterProps {
-                selected_icon: Some("app".into()),
-                primary_action: Some("Select".into()),
+                selected_icon: Some(SharedString::from("app")),
+                primary_action: Some(SharedString::from("Select")),
                 actions_hint: false,
                 settings_visible: true,
                 on_open_settings: Some(noop.clone()),
@@ -570,8 +605,8 @@ impl Gallery {
                 game_mode_enabled: false,
                 on_toggle_game_mode: Some(noop),
                 navigation: Some(FooterNavigation {
-                    title: "Root".into(),
-                    icon: Some("app".into()),
+                    title: SharedString::from("Root"),
+                    icon: Some(SharedString::from("app")),
                 }),
             },
         )
@@ -593,11 +628,6 @@ impl Gallery {
 
         match self.scene {
             Scene::Main | Scene::List | Scene::Actions | Scene::Confirm | Scene::Toasts => {
-                let query = match self.scene {
-                    Scene::Main => Some("vsc".to_owned()),
-                    Scene::List => Some("code".to_owned()),
-                    _ => None,
-                };
                 let columns = div()
                     .flex()
                     .flex_col()
@@ -605,14 +635,15 @@ impl Gallery {
                     .min_h(px(0.))
                     .child(views::search_bar(&theme, self.input.clone(), false, None))
                     .child(views::results_list(
-                        self.items.clone(),
+                        Arc::clone(&self.rows),
+                        Rc::clone(&self.displays),
                         self.selected,
-                        query,
                         theme,
                         self.icons.clone(),
                         on_select,
                         on_hover,
                         &self.list_scroll,
+                        true,
                     ))
                     .child(self.footer());
                 let mut frame = frame.child(columns);
@@ -677,14 +708,15 @@ impl Gallery {
             Scene::Grid => {
                 let grid = views::results_grid(
                     &theme,
-                    &self.items,
+                    &self.rows,
+                    &self.displays,
                     self.selected,
-                    Some("st"),
                     Some(4),
                     &self.icons,
                     on_select,
                     on_hover,
                     &self.grid_scroll,
+                    true,
                 );
                 frame
                     .child(views::search_bar(&theme, self.input.clone(), false, None))
@@ -711,20 +743,21 @@ impl Gallery {
                     demo_detail()
                 };
                 let detail_height = views::detail_pane_height(&detail, BASE_WIDTH);
-                let list_height = views::results_list_height(self.items.len());
+                let list_height = views::results_list_height(self.rows.len());
                 let row = div()
                     .flex()
                     .w_full()
                     .h(px(list_height.max(detail_height)))
                     .child(div().flex_1().min_w(px(0.)).child(views::results_list(
-                        self.items.clone(),
+                        Arc::clone(&self.rows),
+                        Rc::clone(&self.displays),
                         self.selected,
-                        None,
                         theme,
                         self.icons.clone(),
                         on_select,
                         on_hover,
                         &self.list_scroll,
+                        true,
                     )))
                     .child(views::detail_pane(&theme, &detail));
                 frame

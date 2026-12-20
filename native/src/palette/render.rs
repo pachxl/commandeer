@@ -1,7 +1,7 @@
 //! GPUI view for the palette: the ViewModel drives every visible row, label,
 //! selection, footer action, action panel and overlay.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use commandeer_core::{
     palette::{Effect, PaletteAction, StepKind},
@@ -15,8 +15,9 @@ use crate::{
     views::{
         ActionCallback, FooterNavigation, FooterProps, ResolveCallback, RowSelectCallback,
         SliderChangeCallback, StateKind, action_panel, breadcrumb, confirm_overlay, detail_pane,
-        footer, hud, layout::scaled_px as px, results_grid, results_list, search_bar, slider_input,
-        state_panel, toasts,
+        footer, hud,
+        layout::{GRID_COLUMNS, scaled_px as px},
+        results_grid, results_list, search_bar, slider_input, state_panel, toasts,
     },
 };
 
@@ -45,6 +46,7 @@ impl gpui::Render for Palette {
         let geometry = Rc::clone(&self.geometry);
         let results_height = geometry.results_height();
 
+        let pointer_weak = weak.clone();
         let mut root = div()
             .id("palette")
             .role(Role::Application)
@@ -59,7 +61,13 @@ impl gpui::Render for Palette {
             .rounded(px(8.))
             .bg(theme.background)
             .text_color(theme.foreground)
-            .font_family(FONT_FAMILY);
+            .font_family(FONT_FAMILY)
+            .on_mouse_move(move |_: &gpui::MouseMoveEvent, window, cx| {
+                let position = window.mouse_position();
+                let _ = pointer_weak.update(cx, |palette, _| {
+                    palette.record_pointer_position(position);
+                });
+            });
 
         // Header: slider, search bar, or none for form/mixer steps.
         if vm.is_slider_step
@@ -122,14 +130,24 @@ impl gpui::Render for Palette {
             ));
         }
 
+        if self.visible {
+            self.sync_icons(cx);
+        }
         let show_results = !vm.is_input_step
             && !vm.is_slider_step
             && !vm.is_form_step
             && !vm.is_volume_mixer_step
             && !vm.rows.is_empty();
         if show_results {
+            let columns =
+                vm.is_grid_step
+                    .then(|| match self.state.current_step().map(|step| &step.kind) {
+                        Some(StepKind::Grid { columns }) => columns.unwrap_or(GRID_COLUMNS).max(1),
+                        _ => GRID_COLUMNS,
+                    });
+            let scroll_to_selection = self.scroll_gate(&vm, results_height, columns);
+            let displays = self.row_displays(&vm.rows);
             let icons = self.icons.icon_map(&vm.rows);
-            let query_owned = (!vm.highlight_query.is_empty()).then(|| vm.highlight_query.clone());
             let on_select: RowSelectCallback = {
                 let weak = weak.clone();
                 Rc::new(move |index, window, cx| {
@@ -147,33 +165,29 @@ impl gpui::Render for Palette {
                 })
             };
             let list_element = if vm.is_grid_step {
-                let items: Vec<_> = vm.rows.iter().map(|row| row.item.clone()).collect();
-                let columns = match self.state.current_step().map(|step| &step.kind) {
-                    Some(StepKind::Grid { columns }) => *columns,
-                    _ => None,
-                };
                 results_grid(
                     &theme,
-                    &items,
+                    &vm.rows,
+                    &displays,
                     vm.selected_index,
-                    query_owned.as_deref(),
                     columns,
                     &icons,
                     on_select,
                     on_hover,
                     &self.grid_scroll,
+                    scroll_to_selection,
                 )
             } else {
-                let items: Vec<_> = vm.rows.iter().map(|row| row.item.clone()).collect();
                 results_list(
-                    items,
+                    Arc::clone(&vm.rows),
+                    displays,
                     vm.selected_index,
-                    query_owned,
                     theme,
                     icons,
                     on_select,
                     on_hover,
                     &self.list_scroll,
+                    scroll_to_selection,
                 )
             };
             let mut results_row = div()
@@ -187,6 +201,8 @@ impl gpui::Render for Palette {
                 results_row = results_row.child(detail_pane(&theme, &self.detail));
             }
             root = root.child(results_row);
+        } else {
+            self.reset_scroll_gate();
         }
 
         if vm.is_volume_mixer_step {
@@ -221,9 +237,10 @@ impl gpui::Render for Palette {
         // Usage panels render between the body and the footer.
         root = root.child(self.usage_panels.clone());
 
+        let shared_footer = self.shared_footer(&vm.footer);
         let footer_props = FooterProps {
-            selected_icon: vm.footer.selected_icon.clone(),
-            primary_action: vm.footer.primary_action.clone(),
+            selected_icon: shared_footer.selected_icon,
+            primary_action: shared_footer.primary_action,
             actions_hint: false,
             settings_visible: vm.footer.settings_visible,
             on_open_settings: Some({
@@ -252,13 +269,11 @@ impl gpui::Render for Palette {
                     });
                 })
             }),
-            navigation: vm
-                .footer
+            navigation: shared_footer
                 .navigation_title
-                .as_ref()
                 .map(|title| FooterNavigation {
-                    title: title.clone(),
-                    icon: vm.footer.navigation_icon.clone(),
+                    title,
+                    icon: shared_footer.navigation_icon,
                 }),
         };
         root = root.child(footer(&theme, &footer_props));

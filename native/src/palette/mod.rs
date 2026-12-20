@@ -100,7 +100,7 @@ pub struct Palette {
     icons: icons::IconLoader,
     icon_task: Option<Task<()>>,
     icon_worker: Option<Task<()>>,
-    icon_request_signature: String,
+    redraw: sync::RedrawState,
     detail: DetailContent,
     detail_item_id: Option<String>,
     detail_generation: u64,
@@ -125,10 +125,8 @@ pub struct Palette {
 impl Palette {
     fn install_observers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input = self.input.clone();
-        let input_obs = cx.observe_in(&input, window, |this, input, window, cx| {
-            let query = input.read(cx).query().to_owned();
-            let composing = input.read(cx).composing();
-            this.on_query_changed(query, composing, window, cx);
+        let input_obs = cx.observe_in(&input, window, |this, _input, window, cx| {
+            this.on_input_observed(window, cx);
         });
         let panels = self.usage_panels.clone();
         let panels_obs = cx.observe_in(&panels, window, |this, _, window, cx| {
@@ -250,8 +248,9 @@ impl Palette {
     }
 
     fn on_child_layout_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_window_height(window, cx);
-        cx.notify();
+        if self.sync_window_height(window, cx) {
+            cx.notify();
+        }
     }
 
     fn on_mixer_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {

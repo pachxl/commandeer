@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use gpui::{AnyElement, CursorStyle, Role, div, prelude::*};
+use gpui::{AnyElement, CursorStyle, Role, SharedString, div, prelude::*};
 
 use crate::theme::font_family_mono;
 use crate::views::layout::scaled_px as px;
@@ -19,15 +19,15 @@ pub type ActionCallback = Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>;
 
 #[derive(Clone, Debug, Default)]
 pub struct FooterNavigation {
-    pub title: String,
-    pub icon: Option<String>,
+    pub title: SharedString,
+    pub icon: Option<SharedString>,
 }
 
 #[derive(Clone, Default)]
 pub struct FooterProps {
     /// `selectedItem?.icon` from the reference footer.
-    pub selected_icon: Option<String>,
-    pub primary_action: Option<String>,
+    pub selected_icon: Option<SharedString>,
+    pub primary_action: Option<SharedString>,
     /// Optional "Actions Ctrl+K" hint used by the Tauri palette; the reference
     /// React Footer itself does not render this button.
     pub actions_hint: bool,

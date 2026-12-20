@@ -2,7 +2,7 @@
 
 use std::{rc::Rc, sync::Arc};
 
-use commandeer_core::palette::PaletteItem;
+use commandeer_engine::ViewModelRow;
 use gpui::{
     AnyElement, BoxShadow, CursorStyle, FontWeight, RenderImage, Rgba, Role, SharedString, div,
     img, prelude::*, rgba,
@@ -13,7 +13,7 @@ use crate::views::layout::scaled_px as px;
 use crate::{
     theme::{FONT_FAMILY, PaletteTheme, parse_color},
     views::{
-        highlighted_label::highlighted_label,
+        highlighted_label::{HighlightSpan, highlighted_label},
         icons::{has_icon, icon},
         layout::{
             ACCESSORY_FONT_SIZE, ACCESSORY_RADIUS, LABEL_FONT_SIZE, RESULT_ROW_HEIGHT, ROW_GAP,
@@ -24,6 +24,64 @@ use crate::{
 
 pub type RowSelectCallback = Rc<dyn Fn(usize, &mut gpui::Window, &mut gpui::App)>;
 
+/// Styled text and shared strings derived once per row set, so painting a row
+/// does not recompute highlights or clone owned item strings.
+#[derive(Clone)]
+pub struct RowDisplay {
+    pub highlight: HighlightSpan,
+    pub sublabel: Option<SharedString>,
+    pub icon_text: SharedString,
+    pub grid_font: SharedString,
+    pub accessory_texts: Vec<Option<SharedString>>,
+    pub row_id: SharedString,
+    pub grid_id: SharedString,
+}
+
+pub type RowDisplays = Rc<Vec<RowDisplay>>;
+
+pub fn row_displays(rows: &[ViewModelRow]) -> RowDisplays {
+    Rc::new(
+        rows.iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let item = &row.item;
+                let highlight = HighlightSpan::from_segments(&item.label, &row.segments);
+                let sublabel = item.sublabel.as_deref().map(SharedString::from);
+                let icon_text = if item.icon.is_empty()
+                    || item.icon.starts_with("data:")
+                    || has_icon(&item.icon)
+                {
+                    SharedString::default()
+                } else {
+                    SharedString::from(item.icon.as_str())
+                };
+                let grid_font = item
+                    .font_family
+                    .as_deref()
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| SharedString::from(FONT_FAMILY));
+                let accessory_texts = item
+                    .accessories
+                    .iter()
+                    .map(|accessory| accessory.text.as_deref().map(SharedString::from))
+                    .collect();
+                RowDisplay {
+                    highlight,
+                    sublabel,
+                    icon_text,
+                    grid_font,
+                    accessory_texts,
+                    row_id: SharedString::from(format!("result-row-{index}-{}", item.id.as_str())),
+                    grid_id: SharedString::from(format!(
+                        "result-grid-cell-{index}-{}",
+                        item.id.as_str()
+                    )),
+                }
+            })
+            .collect(),
+    )
+}
+
 fn css_color(value: Option<&String>) -> Option<Rgba> {
     value.and_then(|value| parse_color(value))
 }
@@ -31,15 +89,16 @@ fn css_color(value: Option<&String>) -> Option<Rgba> {
 /// Render one Default result row. `icon_image` is an optional pre-resolved
 /// shell/app icon for this item (views perform no I/O).
 pub fn result_row(
-    item: &PaletteItem,
+    row: &ViewModelRow,
+    display: &RowDisplay,
     index: usize,
     selected: bool,
-    query: Option<&str>,
     icon_image: Option<Arc<RenderImage>>,
     theme: &PaletteTheme,
     on_select: RowSelectCallback,
     on_hover: RowSelectCallback,
 ) -> AnyElement {
+    let item = &row.item;
     let background = if selected {
         theme.row_selected_bg
     } else {
@@ -64,7 +123,13 @@ pub fn result_row(
         });
 
     let display_icon = item.icon.as_str();
-    let icon_well = if !display_icon.is_empty() || icon_image.is_some() {
+    let has_icon_slot = !display_icon.is_empty()
+        || item
+            .icon_path
+            .as_deref()
+            .is_some_and(|path| !path.is_empty())
+        || icon_image.is_some();
+    let icon_well = if has_icon_slot {
         let mut well = div()
             .flex()
             .items_center()
@@ -82,7 +147,7 @@ pub fn result_row(
         } else if has_icon(display_icon) {
             well = well.child(icon(display_icon, 16., icon_color));
         } else {
-            well = well.child(display_icon.to_owned());
+            well = well.child(display.icon_text.clone());
         }
         Some(well)
     } else {
@@ -97,8 +162,7 @@ pub fn result_row(
         .gap(px(6.))
         .overflow_hidden()
         .child(highlighted_label(
-            &item.label,
-            query,
+            &display.highlight,
             selected,
             fg,
             theme.accent,
@@ -106,7 +170,7 @@ pub fn result_row(
             LABEL_FONT_SIZE * 1.3,
             FONT_FAMILY,
         ));
-    if let Some(sublabel) = &item.sublabel {
+    if let Some(sublabel) = &display.sublabel {
         content = content.child(
             div()
                 .ml_auto()
@@ -122,14 +186,11 @@ pub fn result_row(
     }
 
     let debug_row = format!("result-row-{index}");
-    let mut row = div()
-        .id(SharedString::from(format!(
-            "result-row-{index}-{}",
-            item.id.as_str()
-        )))
+    let mut row_div = div()
+        .id(display.row_id.clone())
         .debug_selector(move || debug_row)
         .role(Role::ListBoxOption)
-        .aria_label(SharedString::from(item.label.clone()))
+        .aria_label(display.highlight.text.clone())
         .aria_selected(selected)
         .flex()
         .items_center()
@@ -147,7 +208,7 @@ pub fn result_row(
         .text_color(fg);
 
     if let Some(icon_well) = icon_well {
-        row = row.child(icon_well);
+        row_div = row_div.child(icon_well);
     }
     if item.running {
         let mut dot = div()
@@ -164,13 +225,13 @@ pub fn result_row(
                 BoxShadow::new(px(0.), px(0.), rgba(0x30d158e6).into()).blur_radius(px(4.)),
             ]);
         }
-        row = row.child(dot);
+        row_div = row_div.child(dot);
     }
-    row = row.child(content);
+    row_div = row_div.child(content);
 
     if !item.accessories.is_empty() {
         let mut accessories = div().flex().items_center().flex_shrink_0().gap(px(6.));
-        for accessory in &item.accessories {
+        for (accessory_index, accessory) in item.accessories.iter().enumerate() {
             let color = css_color(accessory.color.as_ref()).unwrap_or(sub_fg);
             let mut badge = div()
                 .flex()
@@ -198,16 +259,20 @@ pub fn result_row(
                         .child(icon(icon_name, 10., color)),
                 );
             }
-            if let Some(text) = &accessory.text {
+            if let Some(text) = display
+                .accessory_texts
+                .get(accessory_index)
+                .and_then(|text| text.as_ref())
+            {
                 badge = badge.child(text.clone());
             }
             accessories = accessories.child(badge);
         }
-        row = row.child(accessories);
+        row_div = row_div.child(accessories);
     }
 
     if item.is_folder {
-        row = row.child(
+        row_div = row_div.child(
             div()
                 .flex_shrink_0()
                 .font_family(FONT_FAMILY)
@@ -221,14 +286,12 @@ pub fn result_row(
 
     let select_callback = on_select.clone();
     let hover_callback = on_hover;
-    row = row
+    row_div = row_div
         .on_click(move |_, window, cx| {
             select_callback(index, window, cx);
         })
         .on_mouse_move(move |_, window, cx| {
-            if !selected {
-                hover_callback(index, window, cx);
-            }
+            hover_callback(index, window, cx);
         });
-    row.into_any_element()
+    row_div.into_any_element()
 }

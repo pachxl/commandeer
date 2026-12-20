@@ -52,6 +52,7 @@ fn late_detail_load_updates_the_layout_target(cx: &mut TestAppContext) {
             query: "@find note".into(),
         },
     );
+    world.wait_until(cx, |palette| !palette.state.loading);
     apply(
         &world,
         cx,

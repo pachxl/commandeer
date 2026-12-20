@@ -10,9 +10,12 @@ use std::{
 
 use async_channel::Sender;
 use commandeer_core::palette::{
-    CommandSource, ItemPayload, PaletteAction, PaletteItem, SETTINGS_COMMAND_ID,
+    CacheKey, CommandSource, ItemPayload, PaletteAction, PaletteItem, SETTINGS_COMMAND_ID,
 };
-use commandeer_core::ranking::FrecencyStore;
+use commandeer_core::{
+    perf::{self, Mark},
+    ranking::FrecencyStore,
+};
 use commandeer_engine::{
     AppsBackend, AudioBackend, AutostartBackend, BookmarkBackend, ClipboardBackend, Clock,
     ConfigBackend, Engine, FileSearchBackend, HostServices, MonitorBackend, PreferenceBackend,
@@ -413,18 +416,23 @@ pub(super) fn open_world(
         auto_hide: AutoHidePolicy::Enabled,
     };
     let (palette, vcx) = cx.add_window_view(move |window, cx| Palette::new(window, init, cx));
-    (
-        World {
-            _dir: dir,
-            palette,
-            config,
-            scripts,
-            shell,
-            prefs,
-            intents,
-        },
-        vcx,
-    )
+    let world = World {
+        _dir: dir,
+        palette,
+        config,
+        scripts,
+        shell,
+        prefs,
+        intents,
+    };
+    // The first catalog load runs on an engine thread. Adopt it before the
+    // test starts; later refreshes with the same commands send nothing.
+    world.wait_until(vcx, |palette| {
+        !palette.state.cached_items(&CacheKey::RootFlat).is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(5));
+    vcx.run_until_parked();
+    (world, vcx)
 }
 
 struct TestClock;
@@ -495,6 +503,23 @@ impl World {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Wait until the engine's own threads (catalog, rates) stop sending
+    /// events, so a test can count the work one action causes.
+    pub(super) fn settle(&self, cx: &mut VisualTestContext) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut adopted = perf::count(Mark::Adopt);
+        let mut quiet = 0;
+        while quiet < 20 {
+            assert!(Instant::now() < deadline, "the engine never went quiet");
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+            let now = perf::count(Mark::Adopt);
+            quiet = if now == adopted { quiet + 1 } else { 0 };
+            adopted = now;
+        }
+        self.draw(cx);
     }
 
     pub(super) fn view<T>(&self, cx: &mut VisualTestContext, f: impl FnOnce(&Palette) -> T) -> T {
