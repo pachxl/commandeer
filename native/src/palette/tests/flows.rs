@@ -3,6 +3,8 @@
 use commandeer_core::palette::{
     CacheKey, CommandSource, ConfirmOptions, ItemPayload, PaletteAction,
 };
+use commandeer_engine::ViewModel;
+use commandeer_providers::{CommandAction, ProcessInfo};
 use gpui::{
     EntityInputHandler, InputPreference, Keystroke, KeystrokeEvent, Modifiers, TestAppContext,
     VisualTestContext, point, px,
@@ -168,6 +170,249 @@ fn open_painted_file_rows(
         },
     );
     world.settle(cx);
+}
+
+fn process(pid: u32, name: &str) -> ProcessInfo {
+    ProcessInfo {
+        pid,
+        name: name.to_string(),
+        memory_bytes: 1024 * 1024,
+        exe_path: None,
+    }
+}
+
+fn process_kill_pids(vm: &ViewModel) -> Option<Vec<u32>> {
+    vm.provider_results
+        .iter()
+        .find(|command| command.id == "process:kill:demo")
+        .and_then(|command| match &command.action {
+            Some(CommandAction::KillProcess { pids, .. }) => Some(pids.clone()),
+            _ => None,
+        })
+}
+
+/// Trigger a background process snapshot refresh and apply its provider
+/// refresh in the same update as `after`, before GPUI can paint the new rows.
+fn refresh_process_before_paint<T>(
+    world: &World,
+    cx: &mut VisualTestContext,
+    mut ready: impl FnMut(&crate::palette::Palette) -> bool,
+    after: impl FnOnce(
+        &mut crate::palette::Palette,
+        &mut gpui::Window,
+        &mut gpui::Context<crate::palette::Palette>,
+    ) -> T,
+) -> T {
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.engine.palette_shown(None);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                palette.on_engine_event(
+                    commandeer_engine::EngineEvent::Action(PaletteAction::RefreshProviderSearch),
+                    window,
+                    cx,
+                );
+                if ready(palette) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "process snapshot refresh did not apply"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            after(palette, window, cx)
+        })
+    })
+}
+
+fn open_painted_process_row(
+    world: &World,
+    cx: &mut VisualTestContext,
+    processes: Vec<ProcessInfo>,
+) {
+    world.processes.set(processes);
+    world.show(cx);
+    cx.simulate_input("kill demo");
+    world.wait_until(cx, |palette| {
+        process_kill_pids(&palette.vm) == Some(vec![1])
+            && palette
+                .vm
+                .rows
+                .iter()
+                .any(|row| row.item.id.as_str() == "process:kill:demo")
+    });
+    world.settle(cx);
+    assert_eq!(
+        world.view(cx, |palette| process_kill_pids(&palette.shown_vm)),
+        Some(vec![1])
+    );
+}
+
+#[gpui::test]
+fn unhandled_key_does_not_desync_selection_before_paint(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    let a = file_item("C:/painted-a.txt");
+    let b = file_item("C:/painted-b.txt");
+    let c = file_item("C:/painted-c.txt");
+    open_painted_file_rows(&world, cx, vec![a.clone(), b.clone()]);
+    cx.simulate_keystrokes("down");
+    world.settle(cx);
+    assert_eq!(world.view(cx, |palette| palette.state.selected_index), 1);
+    assert_eq!(
+        world.view(cx, |palette| palette
+            .shown_vm
+            .selected_item
+            .as_ref()
+            .map(|item| item.id.clone())),
+        Some("file:C:/painted-b.txt".into())
+    );
+
+    // Async replacement removes the selected row B and resets selection to 0
+    // in a new two-row list. Ctrl+A is unhandled: it must not move state's
+    // selection to the removed painted index.
+    let (ctrl_a_handled, state_after, generation_before, generation_after) =
+        cx.update(|window, cx| {
+            world.palette.update(cx, |palette, cx| {
+                palette.on_engine_event(
+                    commandeer_engine::EngineEvent::Action(PaletteAction::SetItems {
+                        target: CacheKey::Global,
+                        items: vec![a, c],
+                        preserve_selection: false,
+                    }),
+                    window,
+                    cx,
+                );
+                let generation_before = palette.state.view_generation;
+                let handled = palette.on_keystroke(&keystroke_event("ctrl-a"), window, cx);
+                (
+                    handled,
+                    palette.state.selected_index,
+                    generation_before,
+                    palette.state.view_generation,
+                )
+            })
+        });
+    assert!(!ctrl_a_handled);
+    assert_eq!(state_after, 0);
+    assert_eq!(generation_after, generation_before);
+
+    // Rendering adopts the new two-row list; Enter must run the highlighted
+    // row, not the stale index that used to point at B.
+    world.draw(cx);
+    let (highlighted, selected_index, vm_index, state_index) = world.view(cx, |palette| {
+        let vm = &palette.rendered_vm;
+        (
+            vm.rows[vm.selected_index].item.id.clone(),
+            vm.selected_index,
+            palette.vm.selected_index,
+            palette.state.selected_index,
+        )
+    });
+    assert_eq!(highlighted.as_str(), "file:C:/painted-a.txt");
+    assert_eq!(selected_index, 0);
+    assert_eq!(vm_index, 0);
+    assert_eq!(state_index, 0);
+
+    cx.simulate_keystrokes("enter");
+    world.wait_until(cx, |_| !world.shell.opened_paths.lock().unwrap().is_empty());
+    assert_eq!(
+        world.shell.opened_paths.lock().unwrap().as_slice(),
+        ["C:/painted-a.txt"]
+    );
+}
+
+#[gpui::test]
+fn enter_before_paint_runs_painted_process_pids(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    open_painted_process_row(&world, cx, vec![process(1, "demo")]);
+
+    world
+        .processes
+        .set(vec![process(1, "demo"), process(2, "demo")]);
+
+    let handled = refresh_process_before_paint(
+        &world,
+        cx,
+        |palette| process_kill_pids(&palette.vm) == Some(vec![1, 2]),
+        |palette, window, cx| {
+            assert_eq!(process_kill_pids(&palette.shown_vm), Some(vec![1]));
+            palette.on_keystroke(&keystroke_event("enter"), window, cx)
+        },
+    );
+    assert!(handled);
+    let processes = world.processes.clone();
+    world.wait_until(cx, |_| !processes.killed.lock().unwrap().is_empty());
+    assert_eq!(processes.killed.lock().unwrap().as_slice(), &[1]);
+}
+
+#[gpui::test]
+fn enter_before_paint_runs_removed_dynamic_command(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    open_painted_process_row(&world, cx, vec![process(1, "demo")]);
+
+    // The provider snapshot loses the row while the painted view still holds
+    // the command; restore the live process list before Enter so its kill
+    // verification can prove the painted command actually ran.
+    world.processes.set(Vec::new());
+
+    let handled = refresh_process_before_paint(
+        &world,
+        cx,
+        |palette| process_kill_pids(&palette.vm).is_none(),
+        |palette, window, cx| {
+            assert_eq!(process_kill_pids(&palette.shown_vm), Some(vec![1]));
+            world.processes.set(vec![process(1, "demo")]);
+            palette.on_keystroke(&keystroke_event("enter"), window, cx)
+        },
+    );
+    assert!(handled);
+    let processes = world.processes.clone();
+    world.wait_until(cx, |_| !processes.killed.lock().unwrap().is_empty());
+    assert_eq!(processes.killed.lock().unwrap().as_slice(), &[1]);
+}
+
+#[gpui::test]
+fn ctrl_k_before_paint_opens_actions_for_painted_command(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    open_painted_process_row(&world, cx, vec![process(1, "demo")]);
+
+    world
+        .processes
+        .set(vec![process(1, "demo"), process(2, "demo")]);
+
+    let (ctrl_k, opened, action_items, entered) = refresh_process_before_paint(
+        &world,
+        cx,
+        |palette| process_kill_pids(&palette.vm) == Some(vec![1, 2]),
+        |palette, window, cx| {
+            assert_eq!(process_kill_pids(&palette.shown_vm), Some(vec![1]));
+            let ctrl_k = palette.on_keystroke(&keystroke_event("ctrl-k"), window, cx);
+            let opened = palette.state.action_panel.open;
+            let items = palette.vm.action_panel.as_ref().map(|panel| {
+                panel
+                    .items
+                    .iter()
+                    .map(|item| item.id.clone())
+                    .collect::<Vec<_>>()
+            });
+            let entered = palette.on_keystroke(&keystroke_event("enter"), window, cx);
+            (ctrl_k, opened, items, entered)
+        },
+    );
+    assert!(ctrl_k);
+    assert!(opened);
+    assert_eq!(action_items, Some(vec!["run".to_string()]));
+    assert!(entered);
+    let processes = world.processes.clone();
+    world.wait_until(cx, |_| !processes.killed.lock().unwrap().is_empty());
+    assert_eq!(processes.killed.lock().unwrap().as_slice(), &[1]);
 }
 
 #[gpui::test]

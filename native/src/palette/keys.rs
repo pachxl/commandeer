@@ -12,7 +12,7 @@
 //! - `Tab` toggles controls only in the confirmation dialog and moves fields
 //!   only inside `FormView`; at the root it is not a navigation key.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use commandeer_core::{
     palette::{Effect, Key, KeyEvent, PaletteAction, StepKind},
@@ -21,13 +21,35 @@ use commandeer_core::{
 use commandeer_engine::ViewModel;
 use gpui::{Context, KeystrokeEvent, Pixels, Point, Window};
 
+use commandeer_providers::ProviderCommand;
+
 use crate::{
-    palette::Palette,
+    palette::{ActionPanelSnapshot, Palette},
     views::layout::{
         GRID_COLUMNS, GRID_GAP, GRID_PADDING_Y, RESULT_ROW_HEIGHT, RESULTS_LIST_PADDING_Y,
         ResultsLayout, palette_scale, results_list_height,
     },
 };
+
+fn with_provider_snapshots(
+    vm: Rc<ViewModel>,
+    provider_commands: &Arc<Vec<Arc<commandeer_core::palette::Command>>>,
+    provider_results: &Arc<Vec<Arc<ProviderCommand>>>,
+) -> Rc<ViewModel> {
+    if Arc::ptr_eq(&vm.provider_commands, provider_commands)
+        && Arc::ptr_eq(&vm.provider_results, provider_results)
+    {
+        return vm;
+    }
+    let mut view = (*vm).clone();
+    view.provider_commands = Arc::clone(provider_commands);
+    view.provider_results = Arc::clone(provider_results);
+    Rc::new(view)
+}
+
+fn with_painted_snapshots(vm: Rc<ViewModel>, painted: &ViewModel) -> Rc<ViewModel> {
+    with_provider_snapshots(vm, &painted.provider_commands, &painted.provider_results)
+}
 
 impl Palette {
     pub(crate) fn install_key_interceptor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -136,23 +158,49 @@ impl Palette {
         self.dispatch_key_event(key_event, window, cx)
     }
 
+    /// Whether a key can target or consume the selected row. Keys that cannot
+    /// (typing, Ctrl+A, Ctrl+G, dismissal, ...) must not reconcile/rewrite
+    /// `state.selected_index` or force an extra view-model computation before
+    /// the next paint; a rejected reconciliation is restored in the caller.
+    fn key_consumes_selection(&self, event: &KeyEvent) -> bool {
+        if self.state.confirmation.pending.is_some() {
+            return false;
+        }
+        if self.state.action_panel.open {
+            return !matches!(event.key, Key::Escape);
+        }
+        match event.key {
+            Key::Enter
+            | Key::ArrowUp
+            | Key::ArrowDown
+            | Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::PageUp
+            | Key::PageDown => true,
+            Key::Home | Key::End => event.ctrl,
+            Key::Character(character) => event.ctrl && character.eq_ignore_ascii_case(&'k'),
+            _ => false,
+        }
+    }
+
     /// Resolve the view model handed to the engine for a key event. Async
     /// updates can advance `vm` (rows and `state.selected_index`) before the
     /// next paint; keyboard activation and navigation must still start from
-    /// the row identity painted as selected in `shown_vm`.
+    /// the row identity painted as selected in `shown_vm`, and dynamic
+    /// commands must resolve against the provider snapshots painted there.
     fn keyboard_view_model(&mut self) -> Rc<ViewModel> {
         if Rc::ptr_eq(&self.shown_vm, &self.vm) {
             return Rc::clone(&self.shown_vm);
         }
-        let shown = Rc::clone(&self.shown_vm);
-        let painted_id = shown
+        let painted = Rc::clone(&self.shown_vm);
+        let painted_id = painted
             .selected_item
             .as_ref()
             .map(|item| item.id.clone())
             .or_else(|| {
-                shown
+                painted
                     .rows
-                    .get(shown.selected_index)
+                    .get(painted.selected_index)
                     .map(|row| row.item.id.clone())
             });
         if let Some(id) = painted_id.as_ref()
@@ -169,22 +217,29 @@ impl Palette {
                     .as_ref()
                     .is_some_and(|item| item.id == *id)
             {
-                return Rc::clone(&self.vm);
+                return with_painted_snapshots(Rc::clone(&self.vm), &painted);
             }
-            return Rc::new(self.engine.view_model(&self.state));
+            let mut vm = self.engine.view_model(&self.state);
+            vm.provider_commands = Arc::clone(&painted.provider_commands);
+            vm.provider_results = Arc::clone(&painted.provider_results);
+            return Rc::new(vm);
         }
         // The painted selection is no longer present in the current rows.
         // Keep targeting the painted row at its painted index, which is the
         // row list the engine receives through `shown`.
         let painted_index = painted_id
             .as_ref()
-            .and_then(|id| shown.rows.iter().position(|row| row.item.id == *id))
-            .unwrap_or_else(|| shown.selected_index.min(shown.rows.len().saturating_sub(1)));
+            .and_then(|id| painted.rows.iter().position(|row| row.item.id == *id))
+            .unwrap_or_else(|| {
+                painted
+                    .selected_index
+                    .min(painted.rows.len().saturating_sub(1))
+            });
         if self.state.selected_index != painted_index {
             self.state.selected_index = painted_index;
             self.state.view_generation = self.state.view_generation.wrapping_add(1);
         }
-        shown
+        painted
     }
 
     fn dispatch_key_event(
@@ -194,7 +249,21 @@ impl Palette {
         cx: &mut Context<Self>,
     ) -> bool {
         perf::mark(Mark::KeyInput, 0, 0);
-        let shown = self.keyboard_view_model();
+        let consumes_selection = self.key_consumes_selection(&key_event);
+        let panel_was_open = self.state.action_panel.open;
+        let saved_selection = (self.state.selected_index, self.state.view_generation);
+        let mut shown = if consumes_selection {
+            self.keyboard_view_model()
+        } else {
+            Rc::clone(&self.shown_vm)
+        };
+        if panel_was_open && let Some(snapshot) = self.action_panel_snapshot.as_ref() {
+            shown = with_provider_snapshots(
+                shown,
+                &snapshot.provider_commands,
+                &snapshot.provider_results,
+            );
+        }
         if matches!(key_event.key, Key::PageUp | Key::PageDown) {
             let (page_size, grid_columns) = self.keyboard_page_size(&shown, window);
             key_event.page_size = page_size;
@@ -214,16 +283,35 @@ impl Palette {
         let previous_selection = shown.selected_index;
         let result = self.engine.handle_key(&mut self.state, key_event, &shown);
         if !result.handled {
+            if consumes_selection {
+                self.state.selected_index = saved_selection.0;
+                self.state.view_generation = saved_selection.1;
+            }
             return false;
         }
-        if self.already_shows(&result.view_model, cx) {
+        let next_vm = result.view_model;
+        if consumes_selection && self.state.selected_index != next_vm.selected_index {
+            self.state.selected_index = next_vm.selected_index;
+            self.state.view_generation = self.state.view_generation.wrapping_add(1);
+        }
+        if next_vm.action_panel.is_some() {
+            if !panel_was_open || self.action_panel_snapshot.is_none() {
+                self.action_panel_snapshot = Some(ActionPanelSnapshot {
+                    provider_commands: Arc::clone(&shown.provider_commands),
+                    provider_results: Arc::clone(&shown.provider_results),
+                });
+            }
+        } else {
+            self.action_panel_snapshot = None;
+        }
+        if self.already_shows(&next_vm, cx) {
             self.shown_vm = Rc::clone(&self.vm);
             return true;
         }
-        if keyboard_navigation && result.view_model.selected_index != previous_selection {
+        if keyboard_navigation && next_vm.selected_index != previous_selection {
             self.note_keyboard_selection();
         }
-        let vm = Rc::new(result.view_model);
+        let vm = Rc::new(next_vm);
         self.vm = Rc::clone(&vm);
         self.shown_vm = vm;
         self.sync_ui(window, cx);
@@ -261,6 +349,7 @@ impl Palette {
             let _ = self
                 .engine
                 .apply_action(&mut self.state, PaletteAction::CloseActionPanel);
+            self.action_panel_snapshot = None;
         }
         if self.rendered_vm.rows.get(index).is_none() {
             return;
