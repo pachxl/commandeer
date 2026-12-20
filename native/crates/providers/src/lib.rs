@@ -48,8 +48,8 @@ pub use actions::{
 };
 pub use apps::{AppInfo, app_command, app_commands, load_app_commands};
 pub use bookmarks::{
-    bookmark_command, bookmark_commands, bookmark_search, bookmark_search_from,
-    load_bookmark_commands,
+    PreparedBookmark, PreparedBookmarks, bookmark_command, bookmark_commands, bookmark_search,
+    bookmark_search_from, load_bookmark_commands,
 };
 pub use calculator::{
     calculator_search_commands, calculator_search_commands_with_context,
@@ -82,10 +82,12 @@ pub use quicklinks::{
 };
 pub use registry::{
     ALL_PROVIDERS, APPS_PROVIDER, BOOKMARKS_PROVIDER, CALCULATOR_PROVIDER, CLIPBOARD_PROVIDER,
-    MONITOR_INPUT_PROVIDER, NOTES_PROVIDER, PROCESSES_PROVIDER, ProviderBucket, ProviderSearchCost,
-    ProviderSearchSnapshot, ProviderSpec, QUICKLINKS_PROVIDER, SCREENSHOT_PROVIDER,
-    SYSTEM_PROVIDER, TOOLS_PROVIDER, VOLUME_PROVIDER, build_root_catalog, load_root_catalog,
-    ordered_providers, search_providers, search_providers_from_snapshot, validate_provider_order,
+    MONITOR_INPUT_PROVIDER, NOTES_PROVIDER, PROCESSES_PROVIDER, PreparedProviderSearchSnapshot,
+    ProviderBucket, ProviderSearchCost, ProviderSearchRow, ProviderSearchSnapshot, ProviderSpec,
+    QUICKLINKS_PROVIDER, SCREENSHOT_PROVIDER, SYSTEM_PROVIDER, TOOLS_PROVIDER, VOLUME_PROVIDER,
+    build_root_catalog, load_root_catalog, ordered_providers,
+    search_provider_rows_from_prepared_snapshot, search_providers, search_providers_from_snapshot,
+    validate_provider_order,
 };
 pub use screenshot::{screenshot_command, screenshot_commands};
 pub use scripts::{

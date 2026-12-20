@@ -1559,10 +1559,10 @@ fn engine_bench_harness() -> Harness {
                 "search",
             );
             command.keywords = vec!["script".into(), "provider".into()];
-            command.to_core_command()
+            Arc::new(command.to_core_command())
         })
         .collect();
-    harness.state.provider_commands = provider_commands;
+    harness.state.provider_commands = Arc::new(provider_commands);
     let warm = harness.engine.view_model(&harness.state);
     assert!(!warm.rows.is_empty());
     harness

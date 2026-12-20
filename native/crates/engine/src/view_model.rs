@@ -175,7 +175,7 @@ struct GlobalItemsCache {
 
 #[derive(Default)]
 struct ProviderCache {
-    snapshot: Vec<Command>,
+    snapshot: Arc<Vec<Arc<Command>>>,
     revision: u64,
     prepared: Vec<PreparedRootRecord>,
     items: Vec<PaletteItem>,
@@ -541,18 +541,22 @@ fn ensure_global_items(cache: &mut ViewModelCache, raw: &[PaletteItem]) -> u64 {
         .revision
 }
 
-fn sync_provider_snapshot(cache: &mut ViewModelCache, provider_commands: &[Command]) {
-    if cache.provider.snapshot.as_slice() == provider_commands {
+fn sync_provider_snapshot(cache: &mut ViewModelCache, provider_commands: &Arc<Vec<Arc<Command>>>) {
+    if Arc::ptr_eq(&cache.provider.snapshot, provider_commands) {
         return;
     }
-    cache.provider.snapshot = provider_commands.to_vec();
+    if cache.provider.snapshot.as_slice() == provider_commands.as_slice() {
+        cache.provider.snapshot = Arc::clone(provider_commands);
+        return;
+    }
+    cache.provider.snapshot = Arc::clone(provider_commands);
     let revision = next_revision(cache);
     cache.provider.revision = revision;
 }
 
 fn ensure_dynamic_provider(
     cache: &mut ViewModelCache,
-    provider_commands: &[Command],
+    provider_commands: &[Arc<Command>],
     overrides: &HashMap<String, StoreCommandOverride>,
     catalog_revision: u64,
     override_revision: u64,
@@ -1058,7 +1062,7 @@ fn compute_impl(
         ensure_catalog_cache(cache, input.catalog, input.overrides, override_revision);
         ensure_dynamic_provider(
             cache,
-            &state.provider_commands,
+            state.provider_commands.as_slice(),
             input.overrides,
             catalog_revision,
             override_revision,
@@ -1632,10 +1636,10 @@ mod tests {
         let mut provider_kill = ProviderCommand::new("process:kill:demo", "Kill demo", "trash");
         provider_kill.keywords = vec!["dup".into()];
         provider_kill.action = Some(CommandAction::RunApp { path: "x".into() });
-        state.provider_commands = vec![
-            provider_dup.to_core_command(),
-            provider_kill.to_core_command(),
-        ];
+        state.provider_commands = Arc::new(vec![
+            Arc::new(provider_dup.to_core_command()),
+            Arc::new(provider_kill.to_core_command()),
+        ]);
         let vm = compute(
             input(&state, &catalog, &overrides, &frecency, &inline),
             &mut cache,
@@ -1645,7 +1649,7 @@ mod tests {
         assert_eq!(vm.rows[0].item.label, "Duplicate Root");
 
         // No match -> three actionable fallback rows with curly quotes.
-        state.provider_commands.clear();
+        state.provider_commands = Arc::new(Vec::new());
         state.apply(PaletteAction::SetQuery {
             query: "zzzz".into(),
         });
@@ -1989,7 +1993,7 @@ mod tests {
         state.apply(PaletteAction::SetQuery {
             query: "note".into(),
         });
-        state.provider_commands = Vec::new();
+        state.provider_commands = Arc::new(Vec::new());
         // Root query selects a provider row from the catalog flat list.
         let vm = compute(
             input(&state, &catalog, &overrides, &frecency, &inline),
@@ -2481,11 +2485,11 @@ mod tests {
         let mut provider_one_dup =
             ProviderCommand::new("provider:one", "Provider Second", "search");
         provider_one_dup.keywords = vec!["dup".into()];
-        state.provider_commands = vec![
-            provider_dup.to_core_command(),
-            provider_one.to_core_command(),
-            provider_one_dup.to_core_command(),
-        ];
+        state.provider_commands = Arc::new(vec![
+            Arc::new(provider_dup.to_core_command()),
+            Arc::new(provider_one.to_core_command()),
+            Arc::new(provider_one_dup.to_core_command()),
+        ]);
         let mut cache = ViewModelCache::default();
         let merged = compute(
             input(&state, &catalog, &overrides, &frecency, &inline),
@@ -2497,7 +2501,7 @@ mod tests {
         assert_eq!(merged.rows[1].item.label, "Provider Alpha");
 
         let rank_before = perf::count(Mark::RankStart);
-        state.provider_commands = vec![provider_one_dup.to_core_command()];
+        state.provider_commands = Arc::new(vec![Arc::new(provider_one_dup.to_core_command())]);
         let changed = compute(
             input(&state, &catalog, &overrides, &frecency, &inline),
             &mut cache,

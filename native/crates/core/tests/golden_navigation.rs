@@ -1,6 +1,7 @@
 mod common;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use commandeer_core::palette::{
     self, Effect, PaletteAction, PaletteState, RequestId, StepKind, StepResult,
@@ -346,9 +347,9 @@ impl LateHarness {
                     .is_some_and(|active| {
                         active.id == request && active.session == self.state.session_id
                     });
-                let commands: Vec<palette::Command> = array_field(event, "commands")
+                let commands: Vec<Arc<palette::Command>> = array_field(event, "commands")
                     .iter()
-                    .map(palette_command)
+                    .map(|command| Arc::new(palette_command(command)))
                     .collect();
                 self.apply(PaletteAction::CompleteProviderSearch {
                     request,

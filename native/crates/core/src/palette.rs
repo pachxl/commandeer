@@ -27,6 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use crate::ranking::{js_trim, js_trim_start};
 
@@ -1353,7 +1354,7 @@ pub enum PaletteAction {
     },
     CompleteProviderSearch {
         request: RequestId,
-        result: Result<Vec<Command>, String>,
+        result: Result<Vec<Arc<Command>>, String>,
     },
     CompleteSliderLoad {
         request: RequestId,
@@ -1417,7 +1418,7 @@ pub struct PaletteState {
     pub step_instances: Vec<StepInstanceId>,
     pub next_step_instance: u64,
     pub requests: RequestBook,
-    pub provider_commands: Vec<Command>,
+    pub provider_commands: Arc<Vec<Arc<Command>>>,
     pub folder_loaded: bool,
     pub action_panel: ActionPanelState,
     pub confirmation: ConfirmationState,
@@ -1445,7 +1446,7 @@ pub fn initial_state() -> PaletteState {
         step_instances: Vec::new(),
         next_step_instance: 0,
         requests: RequestBook::default(),
-        provider_commands: Vec::new(),
+        provider_commands: Arc::new(Vec::new()),
         folder_loaded: false,
         action_panel: ActionPanelState::default(),
         confirmation: ConfirmationState::default(),
@@ -1632,7 +1633,7 @@ impl PaletteState {
         self.selected_index = 0;
         self.loading = false;
         self.error = None;
-        self.provider_commands.clear();
+        self.provider_commands = Arc::new(Vec::new());
         self.folder_loaded = false;
         self.item_cache.remove(&CacheKey::Folder);
         self.slider_value = 0.0;
@@ -1921,9 +1922,9 @@ impl PaletteState {
                 }
                 self.requests.provider_search.take();
                 if let Ok(commands) = result
-                    && self.provider_commands != commands
+                    && self.provider_commands.as_slice() != commands.as_slice()
                 {
-                    self.provider_commands = commands;
+                    self.provider_commands = Arc::new(commands);
                     self.bump_view_generation();
                 }
             }
@@ -2366,7 +2367,7 @@ impl PaletteState {
                 }
                 None => {
                     if !self.provider_commands.is_empty() {
-                        self.provider_commands.clear();
+                        self.provider_commands = Arc::new(Vec::new());
                         self.bump_view_generation();
                     }
                 }
@@ -2442,15 +2443,17 @@ impl PaletteState {
     }
 
     fn resolve_command_cloned(&self, id: &str, view: &PaletteView<'_>) -> Option<Command> {
-        view.commands
+        if let Some(command) = view
+            .commands
             .iter()
             .find(|command| command.id.as_str() == id)
-            .or_else(|| {
-                self.provider_commands
-                    .iter()
-                    .find(|command| command.id.as_str() == id)
-            })
-            .cloned()
+        {
+            return Some(command.clone());
+        }
+        self.provider_commands
+            .iter()
+            .find(|command| command.id.as_str() == id)
+            .map(|command| command.as_ref().clone())
     }
 
     fn start_commit_query(&mut self, step: &Step, effects: &mut Vec<Effect>) {
@@ -4439,7 +4442,7 @@ mod tests {
         let p1 = provider_request(&effects);
         state.apply(PaletteAction::CompleteProviderSearch {
             request: p1,
-            result: Ok(vec![command("row")]),
+            result: Ok(vec![Arc::new(command("row"))]),
         });
         state.apply(PaletteAction::SetSelection { index: 1 });
         let effects = state.apply(PaletteAction::RefreshProviderSearch);
@@ -4449,7 +4452,7 @@ mod tests {
         assert_eq!(state.selected_index, 1);
         state.apply(PaletteAction::CompleteProviderSearch {
             request: p2,
-            result: Ok(vec![command("row2")]),
+            result: Ok(vec![Arc::new(command("row2"))]),
         });
         assert_eq!(state.provider_commands[0].id.as_str(), "row2");
 
@@ -4488,12 +4491,12 @@ mod tests {
         // Provider failure/results are gated by request id.
         state.apply(PaletteAction::CompleteProviderSearch {
             request: p1,
-            result: Ok(vec![command("stale")]),
+            result: Ok(vec![Arc::new(command("stale"))]),
         });
         assert!(state.provider_commands.is_empty());
         state.apply(PaletteAction::CompleteProviderSearch {
             request: p2,
-            result: Ok(vec![command("fresh")]),
+            result: Ok(vec![Arc::new(command("fresh"))]),
         });
         assert_eq!(state.provider_commands.len(), 1);
         assert_eq!(state.provider_commands[0].id.as_str(), "fresh");
@@ -4515,7 +4518,7 @@ mod tests {
         assert!(state.provider_commands.is_empty());
         state.apply(PaletteAction::CompleteProviderSearch {
             request: p3,
-            result: Ok(vec![command("late")]),
+            result: Ok(vec![Arc::new(command("late"))]),
         });
         assert!(state.provider_commands.is_empty());
 
@@ -4961,7 +4964,7 @@ mod tests {
         let confirmation = state.confirmation.pending.as_ref().unwrap().request_id;
         state.apply(PaletteAction::CompleteProviderSearch {
             request: provider_request,
-            result: Ok(vec![command("test:another-result")]),
+            result: Ok(vec![Arc::new(command("test:another-result"))]),
         });
         assert_eq!(
             state.pending_operation.as_ref().unwrap().request_id(),

@@ -115,12 +115,20 @@ fn default_location_resolver() -> LocationResolver {
     }
 }
 
+#[derive(Default)]
+struct ExplorerState {
+    generation: u64,
+    location: Option<String>,
+}
+
 /// Per-session foreground Explorer snapshot. `capture_*` clears the snapshot
 /// synchronously — so readers can never see a stale folder from the previous
-/// palette show — then resolves the new folder on a worker thread.
+/// palette show — then resolves the new folder on a worker thread. Each clear
+/// and capture advances a generation so a slower worker from an earlier
+/// session can never overwrite the current folder.
 #[derive(Clone, Default)]
 pub struct ExplorerSession {
-    last_location: Arc<Mutex<Option<String>>>,
+    state: Arc<Mutex<ExplorerState>>,
 }
 
 impl ExplorerSession {
@@ -131,12 +139,14 @@ impl ExplorerSession {
     /// Folder open in the File Explorer window that was focused when the
     /// palette was shown. Instant: returns the snapshot taken at show time.
     pub fn location(&self) -> Option<String> {
-        self.last_location.lock().unwrap().clone()
+        self.state.lock().unwrap().location.clone()
     }
 
-    /// Clear the snapshot synchronously.
+    /// Clear the snapshot synchronously and invalidate any in-flight capture.
     pub fn clear(&self) {
-        *self.last_location.lock().unwrap() = None;
+        let mut state = self.state.lock().unwrap();
+        state.generation = state.generation.wrapping_add(1);
+        state.location = None;
     }
 
     /// Called right before the palette is shown with the captured foreground
@@ -149,14 +159,22 @@ impl ExplorerSession {
     /// Deterministic variant of [`Self::capture_hwnd`] taking an injected
     /// resolver. Returns the worker handle when a worker was spawned.
     pub fn capture_with(&self, hwnd: isize, resolver: LocationResolver) -> Option<JoinHandle<()>> {
-        self.clear();
+        let generation = {
+            let mut state = self.state.lock().unwrap();
+            state.generation = state.generation.wrapping_add(1);
+            state.location = None;
+            state.generation
+        };
         if hwnd == 0 {
             return None;
         }
-        let last_location = Arc::clone(&self.last_location);
+        let state = Arc::clone(&self.state);
         Some(std::thread::spawn(move || {
             let loc = resolver(hwnd);
-            *last_location.lock().unwrap() = loc;
+            let mut state = state.lock().unwrap();
+            if state.generation == generation {
+                state.location = loc;
+            }
         }))
     }
 }
@@ -317,6 +335,39 @@ mod tests {
         release_tx.send(()).unwrap();
         handle.join().unwrap();
         assert_eq!(session.location().as_deref(), Some("C:\\second-456"));
+    }
+
+    #[test]
+    fn stale_capture_generation_cannot_overwrite_newer_folder() {
+        let session = ExplorerSession::new();
+        let (a_started_tx, a_started_rx) = mpsc::channel();
+        let (a_release_tx, a_release_rx) = mpsc::channel::<()>();
+        let a_release_rx = Mutex::new(a_release_rx);
+        let handle_a = session
+            .capture_with(
+                111,
+                Arc::new(move |_| {
+                    a_started_tx.send(()).unwrap();
+                    let _ = a_release_rx.lock().unwrap().recv();
+                    Some("C:\\from-a".to_string())
+                }),
+            )
+            .unwrap();
+        a_started_rx.recv().unwrap();
+
+        // A new session clears the old snapshot and resolves a newer folder
+        // while the earlier worker is still blocked.
+        session.clear();
+        let handle_b = session
+            .capture_with(222, Arc::new(|_| Some("C:\\from-b".to_string())))
+            .unwrap();
+        handle_b.join().unwrap();
+        assert_eq!(session.location().as_deref(), Some("C:\\from-b"));
+
+        // The earlier worker finishes last and must not publish over B.
+        a_release_tx.send(()).unwrap();
+        handle_a.join().unwrap();
+        assert_eq!(session.location().as_deref(), Some("C:\\from-b"));
     }
 
     #[test]

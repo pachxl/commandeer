@@ -423,6 +423,9 @@ fn inline_poll_worker(weak: Weak<EngineShared>, state: Arc<(Mutex<InlinePollStat
     }
 }
 
+#[cfg(test)]
+type ProviderSearchHook = Box<dyn FnOnce(&EngineShared) + Send>;
+
 #[derive(Default)]
 struct HighlightTracker {
     instance: Option<StepInstanceId>,
@@ -446,7 +449,7 @@ pub(crate) struct EngineShared {
     interaction: InteractionLane,
     steps: Mutex<HashMap<StepInstanceId, ProviderStep>>,
     pending_steps: Mutex<HashMap<String, ProviderStep>>,
-    pub(crate) provider_results: RwLock<Arc<Vec<ProviderCommand>>>,
+    pub(crate) provider_results: RwLock<Arc<Vec<Arc<ProviderCommand>>>>,
     pub(crate) search_context: Mutex<SearchContext>,
     pub(crate) snapshots: ProviderSnapshots,
     pub(crate) search_lanes: SearchLanes,
@@ -455,11 +458,14 @@ pub(crate) struct EngineShared {
     view_cache: Mutex<ViewModelCache>,
     pub(crate) rates: RwLock<Option<commandeer_tools::CurrencyRates>>,
     rates_refresh: Mutex<RatesRefreshState>,
+    rates_refresh_done: Condvar,
     highlight_tracker: Mutex<HighlightTracker>,
     pref_writes: Mutex<Vec<JoinHandle<()>>>,
     revision: AtomicU64,
     overrides_revision: AtomicU64,
     frecency_revision: AtomicU64,
+    #[cfg(test)]
+    provider_search_hook: Mutex<Option<ProviderSearchHook>>,
 }
 
 impl Drop for EngineShared {
@@ -566,11 +572,14 @@ impl Engine {
             view_cache: Mutex::new(ViewModelCache::default()),
             rates: RwLock::new(None),
             rates_refresh: Mutex::new(RatesRefreshState::default()),
+            rates_refresh_done: Condvar::new(),
             highlight_tracker: Mutex::new(HighlightTracker::default()),
             pref_writes: Mutex::new(Vec::new()),
             revision: AtomicU64::new(0),
             overrides_revision: AtomicU64::new(0),
             frecency_revision: AtomicU64::new(0),
+            #[cfg(test)]
+            provider_search_hook: Mutex::new(None),
         });
 
         shared.inline_poller.start(&shared);
@@ -979,6 +988,58 @@ impl EngineShared {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn request_flag_count(&self) -> usize {
+        self.request_state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .flags
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_provider_search_hook(
+        &self,
+        hook: impl FnOnce(&EngineShared) + Send + 'static,
+    ) {
+        *self
+            .provider_search_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    fn run_provider_search_hook(&self) {
+        let hook = self
+            .provider_search_hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook(self);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_rates_refresh_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .rates_refresh
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while state.running {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (guard, _) = self
+                .rates_refresh_done
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            state = guard;
+        }
+        true
+    }
+
     pub(crate) fn request_flag(&self, request: RequestId, lane: RequestLane) -> Arc<AtomicBool> {
         let flag = Arc::new(AtomicBool::new(false));
         let mut state = self.request_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1030,15 +1091,28 @@ impl EngineShared {
                 let Some(shared) = shared.upgrade() else {
                     return;
                 };
+                let mut updated = false;
+                {
+                    let mut state = shared
+                        .rates_refresh
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Ok(Ok(rates)) = rates {
+                        state.loaded_day = Some(today);
+                        *shared.rates.write().unwrap_or_else(|e| e.into_inner()) = Some(rates);
+                        updated = true;
+                    }
+                }
+                if updated {
+                    shared.snapshots.note_rates_changed();
+                    shared.maybe_emit_provider_refresh(crate::search_lane::SnapshotSource::Rates);
+                }
                 let mut state = shared
                     .rates_refresh
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 state.running = false;
-                if let Ok(Ok(rates)) = rates {
-                    state.loaded_day = Some(today);
-                    *shared.rates.write().unwrap_or_else(|e| e.into_inner()) = Some(rates);
-                }
+                shared.rates_refresh_done.notify_all();
             });
     }
 
@@ -1291,7 +1365,10 @@ impl EngineShared {
             return Some(command);
         }
         let results = self.provider_results();
-        results.iter().find(|command| command.id == id).cloned()
+        results
+            .iter()
+            .find(|command| command.id == id)
+            .map(|command| command.as_ref().clone())
     }
 
     fn record_use_direct(self: &Arc<Self>, id: &str) {
@@ -1438,9 +1515,13 @@ impl EngineShared {
                     session: _,
                     query,
                 } => {
-                    let result = self.compute_provider_search(&query);
-                    let follow_up =
-                        state.apply(PaletteAction::CompleteProviderSearch { request, result });
+                    let computation = self.compute_provider_search(&query);
+                    #[cfg(test)]
+                    self.run_provider_search_hook();
+                    let follow_up = state.apply(PaletteAction::CompleteProviderSearch {
+                        request,
+                        result: computation.result,
+                    });
                     let root_query = if state.current_step().is_none()
                         && state.at_mode().at_raw.is_none()
                         && !js_trim(&state.query).is_empty()
@@ -1452,9 +1533,11 @@ impl EngineShared {
                     let selected_item_id = self.selected_item_id();
                     self.update_search_context(
                         root_query,
-                        &state.provider_commands,
+                        Arc::clone(&state.provider_commands),
                         selected_item_id,
+                        Some(computation.revisions),
                     );
+                    self.recheck_provider_refresh();
                     searched_query = Some(query);
                     for effect in follow_up.into_iter().rev() {
                         queue.push_front(effect);
@@ -1502,9 +1585,11 @@ impl EngineShared {
         }
         self.update_search_context(
             root_provider_mode.then(|| state.query.clone()),
-            &state.provider_commands,
+            Arc::clone(&state.provider_commands),
             vm.selected_item.as_ref().map(|item| item.id.clone()),
+            None,
         );
+        self.recheck_provider_refresh();
         if vm.selection_needs_reconcile {
             let _ = self.emit_action(PaletteAction::ReconcileSelection {
                 visible_len: vm.rows.len(),
@@ -1628,8 +1713,11 @@ impl EngineShared {
                 session: _,
                 query,
             } => {
-                let result = self.compute_provider_search(&query);
-                let _ = self.emit_action(PaletteAction::CompleteProviderSearch { request, result });
+                let computation = self.compute_provider_search(&query);
+                let _ = self.emit_action(PaletteAction::CompleteProviderSearch {
+                    request,
+                    result: computation.result,
+                });
                 self.refresh_after_provider_query(&query);
             }
             Effect::LoadSliderValue {

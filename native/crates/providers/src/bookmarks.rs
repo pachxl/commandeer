@@ -4,7 +4,9 @@
 //! provider reads `Vec<Bookmark>` through the host and builds commands/search
 //! rows with the reference metadata and Open URL action.
 
-use commandeer_core::palette::CommandSource;
+use std::sync::Arc;
+
+use commandeer_core::palette::{Command as CoreCommand, CommandSource};
 use commandeer_core::ranking::js_trim;
 use commandeer_files::Bookmark;
 
@@ -63,6 +65,97 @@ pub fn bookmark_search_from(bookmarks: &[Bookmark], query: &str) -> Vec<Provider
         })
         .map(bookmark_command)
         .collect()
+}
+
+/// Prepared bookmark record with lowercase match fields and ready provider/core
+/// commands shared by Arc. The snapshot builds these once off the UI thread so
+/// searches only perform substring checks and share matching rows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedBookmark {
+    name_lower: String,
+    url_lower: String,
+    command: Arc<ProviderCommand>,
+    core_command: Arc<CoreCommand>,
+}
+
+impl PreparedBookmark {
+    pub fn new(bookmark: &Bookmark) -> Self {
+        let command = bookmark_command(bookmark);
+        let core_command = Arc::new(command.to_core_command());
+        Self {
+            name_lower: bookmark.name.to_lowercase(),
+            url_lower: bookmark.url.to_lowercase(),
+            command: Arc::new(command),
+            core_command,
+        }
+    }
+
+    fn matches(&self, trimmed_lower: &str) -> bool {
+        self.name_lower.contains(trimmed_lower) || self.url_lower.contains(trimmed_lower)
+    }
+
+    pub fn provider_command(&self) -> &ProviderCommand {
+        &self.command
+    }
+
+    pub fn provider_command_arc(&self) -> Arc<ProviderCommand> {
+        Arc::clone(&self.command)
+    }
+
+    pub fn core_command(&self) -> &CoreCommand {
+        &self.core_command
+    }
+
+    pub fn core_command_arc(&self) -> Arc<CoreCommand> {
+        Arc::clone(&self.core_command)
+    }
+}
+
+/// Warmed bookmark snapshot prepared for repeated synchronous searches.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PreparedBookmarks {
+    entries: Vec<Arc<PreparedBookmark>>,
+}
+
+impl PreparedBookmarks {
+    pub fn new(bookmarks: &[Bookmark]) -> Self {
+        Self {
+            entries: bookmarks
+                .iter()
+                .map(|bookmark| Arc::new(PreparedBookmark::new(bookmark)))
+                .collect(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Lowercase substring match over prepared name/url fields, preserving the
+    /// exact row order, ids and output of [`bookmark_search_from`].
+    pub fn search(&self, query: &str) -> Vec<Arc<PreparedBookmark>> {
+        let trimmed = js_trim(query).to_lowercase();
+        if trimmed.is_empty() || trimmed.encode_utf16().count() < 2 {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .filter(|bookmark| bookmark.matches(&trimmed))
+            .cloned()
+            .collect()
+    }
+
+    /// Owned provider rows for tests and legacy callers; shares prepared data.
+    pub fn search_commands(&self, query: &str) -> Vec<ProviderCommand> {
+        self.search(query)
+            .iter()
+            .map(|bookmark| bookmark.provider_command().clone())
+            .collect()
+    }
 }
 
 /// Port of `bookmarksProvider.search(query, config)`: lowercase substring
@@ -183,5 +276,77 @@ mod tests {
         ];
         assert_eq!(bookmark_search_from(&snapshot, "  ALPHA "), matches);
         assert!(bookmark_search_from(&snapshot, " a ").is_empty());
+    }
+
+    #[test]
+    fn prepared_search_matches_legacy_bookmark_search_exactly() {
+        let bookmarks = vec![
+            bookmark("Alpha", "https://alpha.test/", "Chrome"),
+            bookmark("ßeta Straße", "https://BETA.test/STRASSE", "Firefox"),
+            bookmark("Éclair", "https://éclair.test/café", "Edge"),
+            bookmark("Duplicate", "https://alpha.test/", "Edge"),
+            bookmark("Another", "https://github.com/example/project", "Chrome"),
+            bookmark("HTTPS", "HTTPS://UPPER.TEST/HT", "Chrome"),
+        ];
+        let queries = [
+            "  ALPHA ",
+            " a ",
+            "",
+            "ht",
+            "HT",
+            "  ",
+            "straße",
+            "STRASSE",
+            "éclair",
+            "ÉCLAIR",
+            "github",
+            "https://alpha.test/",
+            "d",
+            "\u{feff}ht",
+            " no-match ",
+        ];
+        let prepared = PreparedBookmarks::new(&bookmarks);
+        assert_eq!(prepared.len(), bookmarks.len());
+
+        let mut host = MemoryHost::new();
+        host.bookmarks = bookmarks.clone();
+        for query in queries {
+            let expected = bookmark_search(query, &mut host).unwrap();
+            assert_eq!(
+                prepared.search_commands(query),
+                expected,
+                "prepared provider rows differ for query {query:?}"
+            );
+            assert_eq!(
+                bookmark_search_from(&bookmarks, query),
+                expected,
+                "reference snapshot rows differ for query {query:?}"
+            );
+            let matches = prepared.search(query);
+            let provider: Vec<ProviderCommand> = matches
+                .iter()
+                .map(|bookmark| bookmark.provider_command().clone())
+                .collect();
+            assert_eq!(provider, expected, "provider rows differ for {query:?}");
+            let core: Vec<Arc<CoreCommand>> = matches
+                .iter()
+                .map(|bookmark| bookmark.core_command_arc())
+                .collect();
+            let expected_core: Vec<Arc<CoreCommand>> = expected
+                .iter()
+                .map(|command| Arc::new(command.to_core_command()))
+                .collect();
+            assert_eq!(core, expected_core, "core rows differ for {query:?}");
+        }
+        // Repeated searches share the prepared records rather than rebuilding.
+        let first = prepared.search("alpha");
+        let second = prepared.search("alpha");
+        assert_eq!(first.len(), second.len());
+        assert!(
+            first
+                .iter()
+                .zip(&second)
+                .all(|(left, right)| Arc::ptr_eq(left, right))
+        );
     }
 }

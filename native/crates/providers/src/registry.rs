@@ -8,10 +8,14 @@
 //! 3. provider commands sorted by descending priority with stable ties,
 //! 4. `builtin:settings` last.
 
+use std::sync::Arc;
+
+use commandeer_core::palette::Command as CoreCommand;
 use commandeer_files::Bookmark;
 use commandeer_services::{Note, Quicklink, ScriptInfo};
 use commandeer_tools::{CurrencyRates, ToolsContext};
 
+use crate::bookmarks::PreparedBookmarks;
 use crate::host::ProviderHost;
 use crate::model::{FeatureFlags, ProviderCommand};
 use crate::notes::note_commands;
@@ -319,6 +323,92 @@ pub fn search_providers_from_snapshot(
         commands.append(&mut rows);
     }
     commands
+}
+
+/// Prepared in-memory snapshots for the shared-row search path. Bookmark rows
+/// carry ready provider/core commands shared via Arc so broad queries avoid
+/// per-row rebuilds on the UI thread.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PreparedProviderSearchSnapshot<'a> {
+    pub process_groups: Option<&'a [ProcessGroup]>,
+    pub bookmarks: Option<&'a PreparedBookmarks>,
+}
+
+/// One provider search row with both representations ready for the engine:
+/// the typed provider command for activation and the core command for state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderSearchRow {
+    provider_command: Arc<ProviderCommand>,
+    core_command: Arc<CoreCommand>,
+}
+
+impl ProviderSearchRow {
+    fn owned(command: ProviderCommand) -> Self {
+        let core_command = Arc::new(command.to_core_command());
+        Self {
+            provider_command: Arc::new(command),
+            core_command,
+        }
+    }
+
+    fn prepared(bookmark: &crate::bookmarks::PreparedBookmark) -> Self {
+        Self {
+            provider_command: bookmark.provider_command_arc(),
+            core_command: bookmark.core_command_arc(),
+        }
+    }
+
+    pub fn provider_command(&self) -> &Arc<ProviderCommand> {
+        &self.provider_command
+    }
+
+    pub fn core_command(&self) -> &Arc<CoreCommand> {
+        &self.core_command
+    }
+
+    pub fn into_parts(self) -> (Arc<ProviderCommand>, Arc<CoreCommand>) {
+        (self.provider_command, self.core_command)
+    }
+}
+
+/// Pure provider search over prepared snapshots, preserving provider order,
+/// row order, ids and output of [`search_providers_from_snapshot`] while
+/// sharing prepared bookmark commands via Arc.
+pub fn search_provider_rows_from_prepared_snapshot(
+    query: &str,
+    snapshot: &PreparedProviderSearchSnapshot<'_>,
+    rates: Option<&CurrencyRates>,
+    context: &ToolsContext,
+) -> Vec<ProviderSearchRow> {
+    let mut rows = Vec::new();
+    for provider in ordered_providers() {
+        match provider.id {
+            "processes" => {
+                for command in crate::processes::process_search_from_groups(
+                    snapshot.process_groups.unwrap_or(&[]),
+                    query,
+                ) {
+                    rows.push(ProviderSearchRow::owned(command));
+                }
+            }
+            "calculator" => {
+                for command in
+                    crate::calculator::calculator_search_commands_with_rates(query, context, rates)
+                {
+                    rows.push(ProviderSearchRow::owned(command));
+                }
+            }
+            "bookmarks" => {
+                if let Some(bookmarks) = snapshot.bookmarks {
+                    for bookmark in bookmarks.search(query) {
+                        rows.push(ProviderSearchRow::prepared(&bookmark));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    rows
 }
 
 /// Port of `searchAllProviders(query, config)`: descending provider priority
@@ -796,6 +886,93 @@ mod tests {
             Some(ProviderSearchCost::Snapshot)
         );
         assert_eq!(APPS_PROVIDER.search_cost(), None);
+    }
+
+    #[test]
+    fn prepared_snapshot_search_matches_raw_snapshot_output_and_order() {
+        let processes = vec![
+            crate::processes::ProcessInfo {
+                pid: 1,
+                name: "demo".to_string(),
+                memory_bytes: 1024 * 1024,
+                exe_path: None,
+            },
+            crate::processes::ProcessInfo {
+                pid: 2,
+                name: "demo-helper".to_string(),
+                memory_bytes: 512 * 1024,
+                exe_path: None,
+            },
+        ];
+        let bookmarks = vec![
+            Bookmark {
+                name: "Rhino Docs".to_string(),
+                url: "https://rhino.test/".to_string(),
+                browser: "Edge".to_string(),
+            },
+            Bookmark {
+                name: "Kill Demo".to_string(),
+                url: "https://demo.test/".to_string(),
+                browser: "Chrome".to_string(),
+            },
+            Bookmark {
+                name: "HTTPS Reference".to_string(),
+                url: "https://HTTPS-demo.test/".to_string(),
+                browser: "Firefox".to_string(),
+            },
+        ];
+        let groups = crate::processes::load_process_groups_from(&processes);
+        let prepared = PreparedBookmarks::new(&bookmarks);
+        let raw = ProviderSearchSnapshot {
+            process_groups: Some(&groups),
+            bookmarks: Some(&bookmarks),
+        };
+        let prepared_snapshot = PreparedProviderSearchSnapshot {
+            process_groups: Some(&groups),
+            bookmarks: Some(&prepared),
+        };
+        let context = ToolsContext::new(1_797_681_600_000, "America/New_York");
+        let mut rates_map = std::collections::HashMap::new();
+        rates_map.insert("USD".to_string(), 1.0);
+        rates_map.insert("EUR".to_string(), 0.92);
+        rates_map.insert("HTB".to_string(), 2.0);
+        let rates = CurrencyRates {
+            base: "USD".to_string(),
+            date: "2026-12-20".to_string(),
+            rates: rates_map,
+        };
+
+        for query in [
+            "kill demo",
+            "rhino",
+            "ht",
+            "HT",
+            "100 usd in eur",
+            "6*7",
+            " a ",
+        ] {
+            let expected = search_providers_from_snapshot(query, &raw, Some(&rates), &context);
+            let actual_rows = search_provider_rows_from_prepared_snapshot(
+                query,
+                &prepared_snapshot,
+                Some(&rates),
+                &context,
+            );
+            let actual: Vec<ProviderCommand> = actual_rows
+                .iter()
+                .map(|row| row.provider_command().as_ref().clone())
+                .collect();
+            assert_eq!(actual, expected, "provider rows differ for {query:?}");
+            let actual_core: Vec<CoreCommand> = actual_rows
+                .iter()
+                .map(|row| row.core_command().as_ref().clone())
+                .collect();
+            let expected_core: Vec<CoreCommand> = expected
+                .iter()
+                .map(ProviderCommand::to_core_command)
+                .collect();
+            assert_eq!(actual_core, expected_core, "core rows differ for {query:?}");
+        }
     }
 
     #[test]

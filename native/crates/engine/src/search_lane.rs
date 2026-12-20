@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 use commandeer_core::palette::{
     Command, FIND_DEBOUNCE_MS, ItemId, PaletteAction, RequestId, RequestLane,
 };
-use commandeer_files::Bookmark;
 use commandeer_providers::{
-    ProcessGroup, ProviderCommand, ProviderSearchSnapshot, load_process_groups_from,
-    parse_kill_query, search_providers_from_snapshot,
+    PreparedBookmarks, PreparedProviderSearchSnapshot, ProcessGroup, ProviderCommand,
+    ProviderSearchRow, load_process_groups_from, parse_kill_query,
+    search_provider_rows_from_prepared_snapshot,
 };
 use commandeer_tools::ToolsContext;
 
@@ -37,25 +37,32 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// A replaceable lane job retires its request bookkeeping when it is replaced,
+/// skipped after cancellation or dropped during shutdown.
+pub(crate) trait ReplaceableJob: Send + 'static {
+    fn retire(self, shared: &EngineShared);
+}
+
 /// One long-lived worker with at most one replaceable pending job. A newer
 /// enqueue cancels and replaces the pending job; the running job observes its
 /// shared cancellation flag and drops its result. Shutdown never joins a
 /// worker that is still inside a stalled job.
-pub(crate) struct ReplaceableLane<J: Send + 'static> {
+pub(crate) struct ReplaceableLane<J: ReplaceableJob> {
     state: Arc<LaneState<J>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
-struct LaneState<J: Send + 'static> {
+struct LaneState<J: ReplaceableJob> {
     inner: Mutex<LaneInner<J>>,
     cv: Condvar,
 }
 
-struct LaneInner<J: Send + 'static> {
+struct LaneInner<J: ReplaceableJob> {
     pending: Option<PendingJob<J>>,
     running: Option<Arc<AtomicBool>>,
     shutdown: bool,
     worker_id: Option<ThreadId>,
+    owner: Option<Weak<EngineShared>>,
 }
 
 struct PendingJob<J> {
@@ -63,12 +70,12 @@ struct PendingJob<J> {
     cancel: Arc<AtomicBool>,
 }
 
-pub(crate) struct LaneControl<J: Send + 'static> {
+pub(crate) struct LaneControl<J: ReplaceableJob> {
     state: Arc<LaneState<J>>,
     cancel: Arc<AtomicBool>,
 }
 
-impl<J: Send + 'static> LaneControl<J> {
+impl<J: ReplaceableJob> LaneControl<J> {
     pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.cancel)
     }
@@ -103,7 +110,7 @@ impl<J: Send + 'static> LaneControl<J> {
     }
 }
 
-impl<J: Send + 'static> ReplaceableLane<J> {
+impl<J: ReplaceableJob> ReplaceableLane<J> {
     pub(crate) fn new() -> Self {
         Self {
             state: Arc::new(LaneState {
@@ -112,6 +119,7 @@ impl<J: Send + 'static> ReplaceableLane<J> {
                     running: None,
                     shutdown: false,
                     worker_id: None,
+                    owner: None,
                 }),
                 cv: Condvar::new(),
             }),
@@ -125,6 +133,10 @@ impl<J: Send + 'static> ReplaceableLane<J> {
     {
         let state = Arc::clone(&self.state);
         let weak = Arc::downgrade(shared);
+        {
+            let mut inner = lock(&state.inner);
+            inner.owner = Some(weak.clone());
+        }
         let spawned = thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
@@ -139,18 +151,33 @@ impl<J: Send + 'static> ReplaceableLane<J> {
     /// Queue a job, replacing any pending job (and cancelling it). The running
     /// job is not interrupted directly; callers cancel its shared flag first.
     pub(crate) fn enqueue(&self, job: J, cancel: Arc<AtomicBool>) -> bool {
-        let mut inner = lock(&self.state.inner);
-        if inner.shutdown {
-            cancel.store(true, Ordering::SeqCst);
-            return false;
+        let (displaced, owner) = {
+            let mut inner = lock(&self.state.inner);
+            if inner.shutdown {
+                cancel.store(true, Ordering::SeqCst);
+                let owner = inner.owner.clone();
+                drop(inner);
+                if let Some(shared) = owner.as_ref().and_then(Weak::upgrade) {
+                    job.retire(&shared);
+                }
+                return false;
+            }
+            let old = inner.pending.replace(PendingJob {
+                job,
+                cancel: Arc::clone(&cancel),
+            });
+            if let Some(old) = old.as_ref() {
+                old.cancel.store(true, Ordering::SeqCst);
+            }
+            let owner = inner.owner.clone();
+            self.state.cv.notify_all();
+            (old, owner)
+        };
+        if let Some(old) = displaced
+            && let Some(shared) = owner.as_ref().and_then(Weak::upgrade)
+        {
+            old.job.retire(&shared);
         }
-        if let Some(old) = inner.pending.replace(PendingJob {
-            job,
-            cancel: Arc::clone(&cancel),
-        }) {
-            old.cancel.store(true, Ordering::SeqCst);
-        }
-        self.state.cv.notify_all();
         true
     }
 
@@ -164,23 +191,33 @@ impl<J: Send + 'static> ReplaceableLane<J> {
     /// Cancel the pending job and the running job (used when the palette hides
     /// or snapshots are invalidated).
     pub(crate) fn cancel_all(&self) {
-        let mut inner = lock(&self.state.inner);
-        if let Some(pending) = inner.pending.take() {
-            pending.cancel.store(true, Ordering::SeqCst);
+        let (pending, owner) = {
+            let mut inner = lock(&self.state.inner);
+            let pending = inner.pending.take();
+            if let Some(pending) = pending.as_ref() {
+                pending.cancel.store(true, Ordering::SeqCst);
+            }
+            if let Some(running) = inner.running.as_ref() {
+                running.store(true, Ordering::SeqCst);
+            }
+            self.state.cv.notify_all();
+            (pending, inner.owner.clone())
+        };
+        if let Some(pending) = pending
+            && let Some(shared) = owner.as_ref().and_then(Weak::upgrade)
+        {
+            pending.job.retire(&shared);
         }
-        if let Some(running) = inner.running.as_ref() {
-            running.store(true, Ordering::SeqCst);
-        }
-        self.state.cv.notify_all();
     }
 
     /// Stop the lane without hanging on a stalled job. An idle worker is
     /// joined; a busy worker is detached and exits as soon as its job returns.
     pub(crate) fn stop(&self) {
-        let handle = {
+        let (pending, owner, handle) = {
             let mut inner = lock(&self.state.inner);
             inner.shutdown = true;
-            if let Some(pending) = inner.pending.take() {
+            let pending = inner.pending.take();
+            if let Some(pending) = pending.as_ref() {
                 pending.cancel.store(true, Ordering::SeqCst);
             }
             if let Some(running) = inner.running.as_ref() {
@@ -188,10 +225,11 @@ impl<J: Send + 'static> ReplaceableLane<J> {
             }
             let busy = inner.running.is_some();
             let worker_id = inner.worker_id;
+            let owner = inner.owner.clone();
             self.state.cv.notify_all();
             drop(inner);
             let handle = lock(&self.worker).take();
-            if busy
+            let handle = if busy
                 || worker_id == Some(thread::current().id())
                 || handle
                     .as_ref()
@@ -201,8 +239,14 @@ impl<J: Send + 'static> ReplaceableLane<J> {
                 None
             } else {
                 handle
-            }
+            };
+            (pending, owner, handle)
         };
+        if let Some(pending) = pending
+            && let Some(shared) = owner.as_ref().and_then(Weak::upgrade)
+        {
+            pending.job.retire(&shared);
+        }
         if let Some(handle) = handle {
             let _ = handle.join();
         }
@@ -227,7 +271,7 @@ impl<J: Send + 'static> ReplaceableLane<J> {
     }
 }
 
-fn lane_worker<J: Send + 'static, F>(weak: Weak<EngineShared>, state: Arc<LaneState<J>>, handle: F)
+fn lane_worker<J: ReplaceableJob, F>(weak: Weak<EngineShared>, state: Arc<LaneState<J>>, handle: F)
 where
     F: Fn(Weak<EngineShared>, J, &LaneControl<J>),
 {
@@ -238,6 +282,11 @@ where
                 if let Some(pending) = inner.pending.take() {
                     if pending.cancel.load(Ordering::SeqCst) || inner.shutdown {
                         pending.cancel.store(true, Ordering::SeqCst);
+                        drop(inner);
+                        if let Some(shared) = weak.upgrade() {
+                            pending.job.retire(&shared);
+                        }
+                        inner = lock(&state.inner);
                         continue;
                     }
                     inner.running = Some(Arc::clone(&pending.cancel));
@@ -439,13 +488,47 @@ fn stale<T>(state: &SnapshotState<T>, now_ms: u64, max_age_ms: u64) -> bool {
 pub(crate) enum SnapshotSource {
     Bookmarks,
     Processes,
+    Rates,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ProviderSnapshotRevisions {
+    bookmarks: u64,
+    processes: u64,
+    rates: u64,
+}
+
+impl ProviderSnapshotRevisions {
+    fn source_newer_than(&self, consumed: Self, source: SnapshotSource) -> bool {
+        match source {
+            SnapshotSource::Bookmarks => self.bookmarks > consumed.bookmarks,
+            SnapshotSource::Processes => self.processes > consumed.processes,
+            SnapshotSource::Rates => self.rates > consumed.rates,
+        }
+    }
+
+    fn affects_query(&self, consumed: Self, query: &str) -> bool {
+        self.bookmarks > consumed.bookmarks
+            || self.rates > consumed.rates
+            || (self.processes > consumed.processes && parse_kill_query(query).is_some())
+    }
+
+    fn merge_newer(self, other: Self) -> Self {
+        Self {
+            bookmarks: self.bookmarks.max(other.bookmarks),
+            processes: self.processes.max(other.processes),
+            rates: self.rates.max(other.rates),
+        }
+    }
 }
 
 pub(crate) struct ProviderSnapshots {
-    bookmarks: SnapshotCell<Vec<Bookmark>>,
+    bookmarks: SnapshotCell<PreparedBookmarks>,
     processes: SnapshotCell<Vec<ProcessGroup>>,
     visible: AtomicBool,
-    revision: AtomicU64,
+    bookmarks_revision: AtomicU64,
+    processes_revision: AtomicU64,
+    rates_revision: AtomicU64,
 }
 
 impl ProviderSnapshots {
@@ -454,7 +537,9 @@ impl ProviderSnapshots {
             bookmarks: SnapshotCell::new(),
             processes: SnapshotCell::new(),
             visible: AtomicBool::new(false),
-            revision: AtomicU64::new(0),
+            bookmarks_revision: AtomicU64::new(0),
+            processes_revision: AtomicU64::new(0),
+            rates_revision: AtomicU64::new(0),
         }
     }
 
@@ -466,7 +551,7 @@ impl ProviderSnapshots {
         self.visible.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn bookmarks(&self) -> Option<Arc<Vec<Bookmark>>> {
+    pub(crate) fn bookmarks(&self) -> Option<Arc<PreparedBookmarks>> {
         self.bookmarks.snapshot()
     }
 
@@ -474,9 +559,22 @@ impl ProviderSnapshots {
         self.processes.snapshot()
     }
 
+    pub(crate) fn revisions(&self) -> ProviderSnapshotRevisions {
+        ProviderSnapshotRevisions {
+            bookmarks: self.bookmarks_revision.load(Ordering::SeqCst),
+            processes: self.processes_revision.load(Ordering::SeqCst),
+            rates: self.rates_revision.load(Ordering::SeqCst),
+        }
+    }
+
+    pub(crate) fn note_rates_changed(&self) {
+        self.rates_revision.fetch_add(1, Ordering::SeqCst);
+    }
+
     #[cfg(test)]
     pub(crate) fn revision(&self) -> u64 {
-        self.revision.load(Ordering::SeqCst)
+        let revisions = self.revisions();
+        revisions.bookmarks + revisions.processes + revisions.rates
     }
 
     fn begin_bookmark_refresh(&self, now_ms: u64, force: bool) -> Option<(u64, Arc<AtomicBool>)> {
@@ -492,12 +590,12 @@ impl ProviderSnapshots {
     fn finish_bookmark_refresh(
         &self,
         generation: u64,
-        result: Result<Vec<Bookmark>, String>,
+        result: Result<PreparedBookmarks, String>,
         now_ms: u64,
     ) -> SnapshotFinish {
         let outcome = self.bookmarks.finish(generation, result, now_ms);
         if outcome == SnapshotFinish::Changed {
-            self.revision.fetch_add(1, Ordering::SeqCst);
+            self.bookmarks_revision.fetch_add(1, Ordering::SeqCst);
         }
         outcome
     }
@@ -510,7 +608,7 @@ impl ProviderSnapshots {
     ) -> SnapshotFinish {
         let outcome = self.processes.finish(generation, result, now_ms);
         if outcome == SnapshotFinish::Changed {
-            self.revision.fetch_add(1, Ordering::SeqCst);
+            self.processes_revision.fetch_add(1, Ordering::SeqCst);
         }
         outcome
     }
@@ -524,6 +622,7 @@ impl ProviderSnapshots {
         match source {
             SnapshotSource::Bookmarks => self.bookmarks.cancel_generation(generation),
             SnapshotSource::Processes => self.processes.cancel_generation(generation),
+            SnapshotSource::Rates => {}
         }
     }
 
@@ -550,8 +649,23 @@ pub(crate) struct GlobalFindJob {
     pub(crate) query: String,
 }
 
+impl ReplaceableJob for GlobalFindJob {
+    fn retire(self, shared: &EngineShared) {
+        shared.finish_request(self.request, RequestLane::GlobalFind);
+    }
+}
+
 pub(crate) struct SnapshotJob {
+    source: SnapshotSource,
     generation: u64,
+}
+
+impl ReplaceableJob for SnapshotJob {
+    fn retire(self, shared: &EngineShared) {
+        shared
+            .snapshots
+            .cancel_generation(self.source, self.generation);
+    }
 }
 
 pub(crate) struct SearchLanes {
@@ -612,7 +726,7 @@ fn run_snapshot_job(
                 shared.services.bookmarks.list_bookmarks()
             }));
             let result = match result {
-                Ok(result) => result,
+                Ok(result) => result.map(|bookmarks| PreparedBookmarks::new(&bookmarks)),
                 Err(payload) => Err(format!(
                     "Provider snapshot panicked: {}",
                     panic_text(payload.as_ref())
@@ -659,6 +773,7 @@ fn run_snapshot_job(
                 shared.maybe_emit_provider_refresh(SnapshotSource::Processes);
             }
         }
+        SnapshotSource::Rates => {}
     }
 }
 
@@ -715,12 +830,31 @@ fn run_global_find_job(
 
 /// Latest observed provider context, used by snapshot refresh workers to
 /// decide whether a changed snapshot would actually change visible rows.
-#[derive(Default)]
+/// `consumed_revisions` records which bookmark/process/rates revisions the
+/// visible provider rows were computed from.
 pub(crate) struct SearchContext {
     pub(crate) query: Option<String>,
-    pub(crate) provider_commands: Vec<Command>,
+    pub(crate) provider_commands: Arc<Vec<Arc<Command>>>,
     pub(crate) selected_item_id: Option<ItemId>,
+    consumed_revisions: ProviderSnapshotRevisions,
     refresh_pending: bool,
+}
+
+impl Default for SearchContext {
+    fn default() -> Self {
+        Self {
+            query: None,
+            provider_commands: Arc::new(Vec::new()),
+            selected_item_id: None,
+            consumed_revisions: ProviderSnapshotRevisions::default(),
+            refresh_pending: false,
+        }
+    }
+}
+
+pub(crate) struct ProviderSearchComputation {
+    pub(crate) result: Result<Vec<Arc<Command>>, String>,
+    pub(crate) revisions: ProviderSnapshotRevisions,
 }
 
 /// Cached local zone/locale for the calculator context; only the current time
@@ -767,10 +901,13 @@ impl EngineShared {
     fn refresh_bookmarks_if_needed(&self, force: bool) {
         let now = self.services.clock.now_ms();
         if let Some((generation, cancel)) = self.snapshots.begin_bookmark_refresh(now, force)
-            && !self
-                .search_lanes
-                .bookmark_refresh
-                .enqueue(SnapshotJob { generation }, cancel)
+            && !self.search_lanes.bookmark_refresh.enqueue(
+                SnapshotJob {
+                    source: SnapshotSource::Bookmarks,
+                    generation,
+                },
+                cancel,
+            )
         {
             self.snapshots
                 .cancel_generation(SnapshotSource::Bookmarks, generation);
@@ -780,10 +917,13 @@ impl EngineShared {
     fn refresh_process_if_needed(&self, force: bool) {
         let now = self.services.clock.now_ms();
         if let Some((generation, cancel)) = self.snapshots.begin_process_refresh(now, force)
-            && !self
-                .search_lanes
-                .process_refresh
-                .enqueue(SnapshotJob { generation }, cancel)
+            && !self.search_lanes.process_refresh.enqueue(
+                SnapshotJob {
+                    source: SnapshotSource::Processes,
+                    generation,
+                },
+                cancel,
+            )
         {
             self.snapshots
                 .cancel_generation(SnapshotSource::Processes, generation);
@@ -797,11 +937,16 @@ impl EngineShared {
     }
 
     /// Pure in-memory provider search over the warmed snapshots and rates. No
-    /// disk or process enumeration happens here; panics stay isolated.
+    /// disk or process enumeration happens here; panics stay isolated. Reads
+    /// the combined snapshot revision before the data it describes.
     pub(crate) fn search_provider_commands(
         &self,
         query: &str,
-    ) -> Result<Vec<ProviderCommand>, String> {
+    ) -> (
+        Result<Vec<ProviderSearchRow>, String>,
+        ProviderSnapshotRevisions,
+    ) {
+        let revisions = self.snapshots.revisions();
         let groups = self.snapshots.process_groups();
         let bookmarks = self.snapshots.bookmarks();
         let rates = self
@@ -811,38 +956,56 @@ impl EngineShared {
             .clone();
         let context = calculator_context(self.services.clock.now_ms());
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            search_providers_from_snapshot(
+            search_provider_rows_from_prepared_snapshot(
                 query,
-                &ProviderSearchSnapshot {
+                &PreparedProviderSearchSnapshot {
                     process_groups: groups.as_deref().map(Vec::as_slice),
-                    bookmarks: bookmarks.as_deref().map(Vec::as_slice),
+                    bookmarks: bookmarks.as_deref(),
                 },
                 rates.as_ref(),
                 &context,
             )
         }));
-        match result {
-            Ok(commands) => Ok(commands),
+        let result = match result {
+            Ok(rows) => Ok(rows),
             Err(payload) => Err(format!(
                 "Provider panicked: {}",
                 panic_text(payload.as_ref())
             )),
-        }
+        };
+        (result, revisions)
+    }
+
+    fn search_provider_candidates(
+        &self,
+        query: &str,
+    ) -> Option<(Vec<Arc<Command>>, ProviderSnapshotRevisions)> {
+        let (result, revisions) = self.search_provider_commands(query);
+        result.ok().map(|rows| {
+            let commands = rows.into_iter().map(|row| row.into_parts().1).collect();
+            (commands, revisions)
+        })
     }
 
     /// Compute one atomic provider result and remember the full commands for
     /// activation lookups by id.
-    pub(crate) fn compute_provider_search(&self, query: &str) -> Result<Vec<Command>, String> {
-        let commands = self.search_provider_commands(query)?;
-        let core_commands: Vec<Command> = commands
-            .iter()
-            .map(ProviderCommand::to_core_command)
-            .collect();
-        *self
-            .provider_results
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = Arc::new(commands);
-        Ok(core_commands)
+    pub(crate) fn compute_provider_search(&self, query: &str) -> ProviderSearchComputation {
+        let (result, revisions) = self.search_provider_commands(query);
+        let result = result.map(|rows| {
+            let mut provider_commands = Vec::with_capacity(rows.len());
+            let mut core_commands = Vec::with_capacity(rows.len());
+            for row in rows {
+                let (provider, core) = row.into_parts();
+                provider_commands.push(provider);
+                core_commands.push(core);
+            }
+            *self
+                .provider_results
+                .write()
+                .unwrap_or_else(|error| error.into_inner()) = Arc::new(provider_commands);
+            core_commands
+        });
+        ProviderSearchComputation { result, revisions }
     }
 
     pub(crate) fn clear_provider_results(&self) {
@@ -852,7 +1015,7 @@ impl EngineShared {
             .unwrap_or_else(|error| error.into_inner()) = Arc::new(Vec::new());
     }
 
-    pub(crate) fn provider_results(&self) -> Arc<Vec<ProviderCommand>> {
+    pub(crate) fn provider_results(&self) -> Arc<Vec<Arc<ProviderCommand>>> {
         Arc::clone(
             &self
                 .provider_results
@@ -864,16 +1027,23 @@ impl EngineShared {
     pub(crate) fn update_search_context(
         &self,
         query: Option<String>,
-        provider_commands: &[Command],
+        provider_commands: Arc<Vec<Arc<Command>>>,
         selected_item_id: Option<ItemId>,
+        consumed_revisions: Option<ProviderSnapshotRevisions>,
     ) {
         let mut context = lock(&self.search_context);
         if context.query != query {
             context.refresh_pending = false;
             context.query = query;
+            if context.query.is_none() {
+                context.consumed_revisions = self.snapshots.revisions();
+            }
         }
-        if context.provider_commands.as_slice() != provider_commands {
-            context.provider_commands = provider_commands.to_vec();
+        if let Some(revisions) = consumed_revisions {
+            context.consumed_revisions = revisions;
+        }
+        if !Arc::ptr_eq(&context.provider_commands, &provider_commands) {
+            context.provider_commands = provider_commands;
         }
         context.selected_item_id = selected_item_id;
     }
@@ -883,12 +1053,26 @@ impl EngineShared {
     }
 
     pub(crate) fn clear_refresh_pending(&self) {
-        lock(&self.search_context).refresh_pending = false;
+        {
+            let mut context = lock(&self.search_context);
+            context.refresh_pending = false;
+        }
+        self.recheck_provider_refresh();
+    }
+
+    /// Re-check the snapshot revisions after publishing the search context so
+    /// a completion that landed before or during publication cannot be lost.
+    pub(crate) fn recheck_provider_refresh(&self) {
+        self.emit_provider_refresh_if_changed(None);
     }
 
     /// When a changed snapshot lands, emit one light refresh action only if the
     /// currently visible root query would actually render different rows.
     pub(crate) fn maybe_emit_provider_refresh(&self, source: SnapshotSource) {
+        self.emit_provider_refresh_if_changed(Some(source));
+    }
+
+    fn emit_provider_refresh_if_changed(&self, source: Option<SnapshotSource>) {
         let (query, current_commands) = {
             let context = lock(&self.search_context);
             if context.refresh_pending {
@@ -897,33 +1081,50 @@ impl EngineShared {
             let Some(query) = context.query.clone() else {
                 return;
             };
-            if matches!(source, SnapshotSource::Processes) && parse_kill_query(&query).is_none() {
+            let current_revisions = self.snapshots.revisions();
+            let changed = match source {
+                Some(source) => {
+                    current_revisions.source_newer_than(context.consumed_revisions, source)
+                }
+                None => current_revisions.affects_query(context.consumed_revisions, &query),
+            };
+            if !changed {
                 return;
             }
-            (query, context.provider_commands.clone())
+            if matches!(source, Some(SnapshotSource::Processes))
+                && parse_kill_query(&query).is_none()
+            {
+                return;
+            }
+            (query, Arc::clone(&context.provider_commands))
         };
-        let Ok(commands) = self.search_provider_commands(&query) else {
+        let Some((candidate, candidate_revisions)) = self.search_provider_candidates(&query) else {
             return;
         };
-        let candidate: Vec<Command> = commands
-            .iter()
-            .map(ProviderCommand::to_core_command)
-            .collect();
-        if candidate == current_commands {
+        if candidate.as_slice() == current_commands.as_slice() {
+            let mut context = lock(&self.search_context);
+            if !context.refresh_pending
+                && context.query.as_deref() == Some(query.as_str())
+                && context.provider_commands.as_slice() == current_commands.as_slice()
+            {
+                context.consumed_revisions =
+                    context.consumed_revisions.merge_newer(candidate_revisions);
+            }
             return;
         }
         {
             let mut context = lock(&self.search_context);
             if context.refresh_pending
                 || context.query.as_deref() != Some(query.as_str())
-                || context.provider_commands != current_commands
+                || context.provider_commands.as_slice() != current_commands.as_slice()
             {
                 return;
             }
             context.refresh_pending = true;
         }
         if !self.emit_action(PaletteAction::RefreshProviderSearch) {
-            self.clear_refresh_pending();
+            let mut context = lock(&self.search_context);
+            context.refresh_pending = false;
         }
     }
 }
