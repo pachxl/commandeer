@@ -67,6 +67,7 @@ fn footer_button(
         .py(px(2.))
         .rounded(px(4.))
         .cursor(CursorStyle::PointingHand)
+        .debug_selector(move || format!("debug-{id}"))
         .font_family(font_family_mono())
         .text_size(px(11.))
         .line_height(px(mono_normal_line(11.)))

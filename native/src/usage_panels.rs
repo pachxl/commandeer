@@ -478,6 +478,8 @@ pub struct UsagePanels {
     clock_task: Option<Task<()>>,
     stats: Option<SystemStats>,
     last_views: Option<Views>,
+    #[cfg(test)]
+    test_claude: Option<ClaudeView>,
 }
 
 impl UsagePanels {
@@ -522,6 +524,8 @@ impl UsagePanels {
             clock_task: None,
             stats: None,
             last_views: None,
+            #[cfg(test)]
+            test_claude: None,
         };
         let initial = panels.views();
         panels.last_views = Some(initial);
@@ -597,6 +601,37 @@ impl UsagePanels {
         self.notify_if_changed(cx);
     }
 
+    /// Render synthetic system stats without spawning the polling worker.
+    #[cfg(test)]
+    pub(crate) fn set_test_system_stats(&mut self, stats: SystemStats, cx: &mut Context<Self>) {
+        self.visibility.system_stats = true;
+        self.stats_generation = self.stats_generation.wrapping_add(1);
+        self.stats = Some(stats);
+        self.last_views = None;
+        cx.notify();
+    }
+
+    /// Render a synthetic Claude limit row (including its tooltip path)
+    /// without reading credentials or starting a poll worker.
+    #[cfg(test)]
+    pub(crate) fn set_test_claude_limit(&mut self, cx: &mut Context<Self>) {
+        self.visibility.claude = true;
+        self.test_claude = Some(ClaudeView {
+            loading: false,
+            limits: vec![LimitView {
+                label: "Current session".into(),
+                percent: 42,
+                reset: String::new(),
+                color: TrafficColor::Blue,
+                description: Some("Synthetic usage detail".into()),
+            }],
+            rate_notice: None,
+            error_notice: None,
+        });
+        self.last_views = None;
+        cx.notify();
+    }
+
     pub fn set_theme(&mut self, theme: PaletteTheme, cx: &mut Context<Self>) {
         let changed = self.theme.background != theme.background
             || self.theme.foreground != theme.foreground
@@ -630,6 +665,15 @@ impl UsagePanels {
     }
 
     fn views(&self) -> Views {
+        #[cfg(test)]
+        if let Some(claude) = self.test_claude.clone() {
+            return Views {
+                claude: Some(claude),
+                codex: None,
+                antigravity: None,
+                system_stats: self.stats_view(),
+            };
+        }
         Views {
             claude: self.claude_view(),
             codex: self.codex_view(),
@@ -1017,6 +1061,7 @@ fn brand(brand: &'static str, theme: PaletteTheme) -> Div {
 fn panel_root(id: &'static str, label: &'static str, theme: PaletteTheme) -> Stateful<Div> {
     div()
         .id(id)
+        .debug_selector(move || id.into())
         .role(Role::Region)
         .aria_label(label)
         .flex()
@@ -1033,8 +1078,11 @@ fn render_limit_row(id: String, limit: &LimitView, theme: PaletteTheme) -> State
     let color = limit.color.rgba();
     let reset = limit.reset.clone();
     let description = limit.description.clone();
+    let debug_row = id.clone();
+    let debug_track = format!("{id}-track");
     let row = div()
         .id(SharedString::from(id.clone()))
+        .debug_selector(move || debug_row)
         .flex()
         .flex_col()
         .h(px(LIMIT_ROW_H))
@@ -1088,6 +1136,7 @@ fn render_limit_row(id: String, limit: &LimitView, theme: PaletteTheme) -> State
         .child(
             div()
                 .id(SharedString::from(format!("{id}-track")))
+                .debug_selector(move || debug_track)
                 .role(Role::ProgressIndicator)
                 .aria_label(SharedString::from(format!("{} usage", limit.label)))
                 .aria_min_numeric_value(0.0)
@@ -1282,6 +1331,7 @@ fn render_antigravity(view: &AntigravityView, theme: PaletteTheme) -> Stateful<D
 fn render_stats(view: &StatsView, theme: PaletteTheme) -> Stateful<Div> {
     div()
         .id("system-stats")
+        .debug_selector(|| "system-stats".into())
         .role(Role::Region)
         .aria_label("System utilization")
         .flex()
@@ -1386,6 +1436,7 @@ impl Render for UsagePanels {
         let views = self.views();
         div()
             .id("usage-panels")
+            .debug_selector(|| "usage-panels".into())
             .flex()
             .flex_col()
             .w_full()

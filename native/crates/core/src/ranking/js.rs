@@ -20,7 +20,7 @@ pub(crate) fn nfc(text: &str) -> String {
 /// ECMAScript `WhiteSpace` and `LineTerminator` code points used by
 /// `String.prototype.trim()`. This differs from Rust's `char::is_whitespace`:
 /// U+FEFF is whitespace in JavaScript while U+0085 is not.
-pub(crate) fn is_js_whitespace(c: char) -> bool {
+pub fn is_js_whitespace(c: char) -> bool {
     matches!(
         c,
         '\u{0009}'
@@ -40,8 +40,12 @@ pub(crate) fn is_js_whitespace(c: char) -> bool {
     ) || ('\u{2000}'..='\u{200A}').contains(&c)
 }
 
-pub(crate) fn js_trim(text: &str) -> &str {
+pub fn js_trim(text: &str) -> &str {
     text.trim_matches(is_js_whitespace)
+}
+
+pub fn js_trim_start(text: &str) -> &str {
+    text.trim_start_matches(is_js_whitespace)
 }
 
 fn is_cased(c: char) -> bool {

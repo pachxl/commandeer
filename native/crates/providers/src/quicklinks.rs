@@ -7,6 +7,7 @@
 use commandeer_core::palette::{
     CommandSource, ConfirmOptions, ItemPayload, PaletteItem, encode_uri_component,
 };
+use commandeer_core::ranking::js_trim;
 use commandeer_services::Quicklink;
 
 use crate::host::ProviderHost;
@@ -25,7 +26,7 @@ pub fn quicklink_has_template(url: &str) -> bool {
 /// Port of `quicklink.url.replace('{query}', encodeURIComponent(trimmed))`.
 /// String-pattern `String.prototype.replace` only replaces the first match.
 pub fn expand_quicklink_template(url: &str, query: &str) -> String {
-    let encoded = encode_uri_component(query.trim());
+    let encoded = encode_uri_component(js_trim(query));
     url.replacen(QUICKLINK_QUERY_PLACEHOLDER, &encoded, 1)
 }
 
@@ -99,7 +100,7 @@ pub(crate) fn commit_quicklink_input(
     query: &str,
     host: &mut dyn ProviderHost,
 ) -> Result<ProviderStepResult, String> {
-    let trimmed = query.trim();
+    let trimmed = js_trim(query);
     if trimmed.is_empty() {
         return Ok(ProviderStepResult::Pop);
     }
@@ -109,7 +110,7 @@ pub(crate) fn commit_quicklink_input(
 }
 
 pub(crate) fn commit_quicklink_add_name(query: &str) -> Result<ProviderStepResult, String> {
-    let name = query.trim();
+    let name = js_trim(query);
     if name.is_empty() {
         return Ok(ProviderStepResult::Stay);
     }
@@ -123,7 +124,7 @@ pub(crate) fn commit_quicklink_add_url(
     query: &str,
     host: &mut dyn ProviderHost,
 ) -> Result<ProviderStepResult, String> {
-    let url = query.trim();
+    let url = js_trim(query);
     if url.is_empty() {
         return Ok(ProviderStepResult::Stay);
     }
@@ -295,6 +296,18 @@ mod tests {
             })
         );
         assert_eq!(plain.root_step, None);
+    }
+
+    #[test]
+    fn template_queries_trim_with_ecmascript_whitespace_rules() {
+        assert_eq!(
+            expand_quicklink_template("https://example.test/?q={query}", "\u{feff} a b \u{3000}"),
+            "https://example.test/?q=a%20b"
+        );
+        assert_eq!(
+            expand_quicklink_template("https://example.test/?q={query}", "\u{0085}x"),
+            "https://example.test/?q=%C2%85x"
+        );
     }
 
     #[test]

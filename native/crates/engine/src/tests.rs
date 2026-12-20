@@ -104,6 +104,10 @@ struct TestScripts {
     captures: Mutex<HashMap<String, String>>,
     capture_calls: Mutex<Vec<String>>,
     run_calls: Mutex<Vec<String>>,
+    block_first: AtomicBool,
+    first_entered: Mutex<bool>,
+    first_release: Mutex<bool>,
+    cv: Condvar,
 }
 
 impl Default for TestScripts {
@@ -113,7 +117,31 @@ impl Default for TestScripts {
             captures: Mutex::new(HashMap::new()),
             capture_calls: Mutex::new(Vec::new()),
             run_calls: Mutex::new(Vec::new()),
+            block_first: AtomicBool::new(false),
+            first_entered: Mutex::new(false),
+            first_release: Mutex::new(false),
+            cv: Condvar::new(),
         }
+    }
+}
+
+impl TestScripts {
+    fn wait_until_first_entered(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut entered = self.first_entered.lock().unwrap();
+        while !*entered {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!("first script capture did not start");
+            }
+            let (guard, _) = self.cv.wait_timeout(entered, remaining).unwrap();
+            entered = guard;
+        }
+    }
+
+    fn release_first(&self) {
+        *self.first_release.lock().unwrap() = true;
+        self.cv.notify_all();
     }
 }
 
@@ -126,7 +154,19 @@ impl ScriptBackend for TestScripts {
         Ok(())
     }
     fn run_script_capture(&self, path: &str) -> Result<String, String> {
-        self.capture_calls.lock().unwrap().push(path.to_string());
+        let index = {
+            let mut calls = self.capture_calls.lock().unwrap();
+            calls.push(path.to_string());
+            calls.len() - 1
+        };
+        if index == 0 && self.block_first.load(Ordering::SeqCst) {
+            *self.first_entered.lock().unwrap() = true;
+            self.cv.notify_all();
+            let mut release = self.first_release.lock().unwrap();
+            while !*release {
+                release = self.cv.wait(release).unwrap();
+            }
+        }
         self.captures
             .lock()
             .unwrap()
@@ -1279,6 +1319,87 @@ fn palette_show_refreshes_catalog_and_visible_inline_scripts_only() {
         .find(|row| row.item.id.as_str() == "script:C:/scripts/live.ps1")
         .map(|row| row.item.sublabel.clone());
     assert_eq!(live_item, Some(Some("12:00".into())));
+}
+
+#[test]
+fn manual_inline_refresh_joining_automatic_refresh_still_reports_result() {
+    let world = World::new();
+    world.scripts.scripts.lock().unwrap().push(ScriptInfo {
+        name: "live".into(),
+        path: "C:/scripts/live.ps1".into(),
+        ext: "ps1".into(),
+        icon: None,
+        folder: None,
+        is_folder: false,
+        metadata: Some(commandeer_services::ScriptMetadata {
+            mode: Some("inline".into()),
+            refresh_seconds: Some(60),
+            ..Default::default()
+        }),
+    });
+    world
+        .scripts
+        .captures
+        .lock()
+        .unwrap()
+        .insert("C:/scripts/live.ps1".into(), "12:00".into());
+    world.scripts.block_first.store(true, Ordering::SeqCst);
+    let scripts = world.scripts.clone();
+    let mut harness = Harness::new(world.services());
+    harness.wait_catalog();
+    harness.engine.refresh_inline_scripts();
+    scripts.wait_until_first_entered(Duration::from_secs(2));
+    harness.dispatch(vec![Effect::RefreshInlineOutput {
+        key: "C:/scripts/live.ps1".into(),
+    }]);
+    harness.pump_for(Duration::from_millis(30));
+    assert_eq!(
+        scripts.capture_calls.lock().unwrap().len(),
+        1,
+        "manual refresh must join the in-flight capture"
+    );
+    scripts.release_first();
+    harness.pump_until(Duration::from_secs(2), |h| {
+        h.ui_log
+            .iter()
+            .any(|entry| entry == "Toast:\"Refreshed\":Info")
+    });
+    assert_eq!(scripts.capture_calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn ctrl_r_in_confirmation_does_not_refresh_or_swallow_remember_toggle() {
+    let mut harness = Harness::new(World::new().services());
+    harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::RequestConfirm {
+            options: commandeer_core::palette::ConfirmOptions {
+                key: Some("synthetic-confirm".into()),
+                message: "Proceed?".into(),
+                detail: None,
+                confirm_label: None,
+                cancel_label: None,
+                danger: false,
+            },
+        },
+    );
+    let shown = harness.engine.view_model(&harness.state);
+    let result = harness.engine.handle_key(
+        &mut harness.state,
+        KeyEvent::ctrl(Key::Character('r')),
+        &shown,
+    );
+    assert!(result.handled);
+    assert!(
+        harness
+            .state
+            .confirmation
+            .pending
+            .as_ref()
+            .unwrap()
+            .remember
+    );
+    assert!(harness.state.confirmation.pending.is_some());
 }
 
 // Keep unused imports exercised only through helper signatures in tests.

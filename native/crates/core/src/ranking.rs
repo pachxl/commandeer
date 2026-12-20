@@ -27,6 +27,8 @@ mod fzf;
 mod js;
 mod normalized;
 
+pub use js::{is_js_whitespace, js_trim, js_trim_start};
+
 #[cfg(test)]
 mod tests;
 

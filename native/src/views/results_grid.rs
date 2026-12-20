@@ -129,6 +129,7 @@ pub fn results_grid(
                 "result-grid-cell-{index}-{}",
                 item.id.as_str()
             )))
+            .debug_selector(move || format!("result-grid-cell-{index}"))
             .role(Role::ListBoxOption)
             .aria_label(SharedString::from(item.label.clone()))
             .aria_selected(selected)

@@ -90,6 +90,7 @@ pub fn confirm_overlay(
         card = card.child(
             div()
                 .id("confirm-remember")
+                .debug_selector(|| "confirm-remember".into())
                 .role(Role::CheckBox)
                 .aria_label("Don't ask again")
                 .aria_toggled(if remember {
@@ -146,6 +147,7 @@ pub fn confirm_overlay(
     let resolve_confirm = on_resolve;
     let cancel = div()
         .id("confirm-cancel")
+        .debug_selector(|| "confirm-cancel".into())
         .role(Role::Button)
         .aria_label(cancel_label.clone())
         .px(px(14.))
@@ -167,6 +169,7 @@ pub fn confirm_overlay(
         .child(cancel_label);
     let confirm = div()
         .id("confirm-confirm")
+        .debug_selector(|| "confirm-confirm".into())
         .role(Role::Button)
         .aria_label(confirm_label.clone())
         .px(px(14.))
@@ -195,6 +198,7 @@ pub fn confirm_overlay(
 
     div()
         .id("confirm-overlay")
+        .debug_selector(|| "confirm-overlay".into())
         // The rows behind the dialog must not see its clicks or hovers.
         .occlude()
         .role(Role::Dialog)

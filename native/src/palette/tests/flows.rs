@@ -3,7 +3,10 @@
 use commandeer_core::palette::{
     CacheKey, CommandSource, ConfirmOptions, ItemPayload, PaletteAction,
 };
-use gpui::{InputPreference, Keystroke, KeystrokeEvent, Modifiers, TestAppContext, point, px};
+use gpui::{
+    EntityInputHandler, InputPreference, Keystroke, KeystrokeEvent, Modifiers, TestAppContext,
+    point, px,
+};
 
 use super::support::*;
 use crate::palette::PaletteIntent;
@@ -502,7 +505,15 @@ fn overlays_keep_the_mouse_from_the_rows_behind(cx: &mut TestAppContext) {
         },
     );
     world.draw(cx);
-    let backdrop = point(px(6.), row_point(1).y);
+    let overlay = cx
+        .debug_bounds("confirm-overlay")
+        .expect("confirm overlay must paint");
+    let row_bounds = cx
+        .debug_bounds("result-row-1")
+        .expect("result row must paint");
+    let backdrop = point(overlay.left() + px(8.), row_bounds.center().y);
+    assert!(overlay.contains(&backdrop));
+    assert!(row_bounds.contains(&backdrop));
     cx.simulate_mouse_move(backdrop, None, Modifiers::default());
     cx.simulate_click(backdrop, Modifiers::default());
     assert!(world.view(cx, |palette| palette.state.confirmation.pending.is_some()));
@@ -510,14 +521,104 @@ fn overlays_keep_the_mouse_from_the_rows_behind(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     world.draw(cx);
 
+    // Use a row without a detail pane so its hitbox spans under the panel.
+    apply(
+        &world,
+        cx,
+        PaletteAction::SetQuery {
+            query: "@find payload".into(),
+        },
+    );
+    apply(
+        &world,
+        cx,
+        PaletteAction::SetItems {
+            target: commandeer_core::palette::CacheKey::Global,
+            items: vec![file_item("C:/synthetic/payload.bin")],
+            preserve_selection: false,
+        },
+    );
+    world.draw(cx);
+    assert!(!world.view(cx, |palette| palette.vm.detail_visible));
     cx.simulate_keystrokes("ctrl-k");
     world.draw(cx);
     assert!(world.view(cx, |palette| palette.state.action_panel.open));
-    let panel = cx.update(|window, _| window.viewport_size().width) - px(3.);
-    cx.simulate_click(point(panel, row_point(1).y), Modifiers::default());
-    // A row click would close the panel and start the row's script.
+    let panel_bounds = cx
+        .debug_bounds("palette-action-panel")
+        .expect("action panel must paint");
+    let row_bounds = cx
+        .debug_bounds("result-row-0")
+        .expect("result row must paint");
+    // The point is inside the panel's left padding (no action-row child) and
+    // also inside the result row behind it. Only the panel's `.occlude()`
+    // hitbox keeps the click from reaching that row.
+    let overlap = point(panel_bounds.left() + px(2.), row_bounds.center().y);
+    assert!(
+        panel_bounds.contains(&overlap),
+        "overlap={overlap:?} panel={panel_bounds:?} row={row_bounds:?}"
+    );
+    assert!(
+        row_bounds.contains(&overlap),
+        "overlap={overlap:?} panel={panel_bounds:?} row={row_bounds:?}"
+    );
+    cx.simulate_click(overlap, Modifiers::default());
+    // A row click would close the panel and open the file.
     assert!(world.view(cx, |palette| palette.state.action_panel.open));
     assert!(world.view(cx, |palette| palette.state.pending_operation.is_none()));
+    assert!(world.shell.opened_paths.lock().unwrap().is_empty());
+}
+
+#[gpui::test]
+fn text_delivered_before_shown_intent_is_kept(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(
+        cx,
+        vec![
+            script("Alpha", "C:/synthetic/alpha.ps1"),
+            script("Beta", "C:/synthetic/beta.ps1"),
+        ],
+    );
+    world.wait_until(cx, |palette| {
+        palette
+            .engine
+            .catalog()
+            .find("script:C:/synthetic/alpha.ps1")
+            .is_some()
+    });
+    // Emulate the hotkey callback: the native window is already shown and
+    // focused, the `Shown` intent is still queued, and a character message
+    // reaches the focused text input first.
+    world.view(cx, |palette| {
+        palette.runtime.set_pending_show(None);
+    });
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.input.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "alp", window, cx);
+            });
+        });
+    });
+    assert!(!world.view(cx, |palette| palette.visible));
+    world.intents.try_send(PaletteIntent::Shown(None)).unwrap();
+    world.wait_until(cx, |palette| {
+        palette.visible && palette.state.query == "alp"
+    });
+    let state_query = world.view(cx, |palette| palette.state.query.clone());
+    let input_query = cx.read(|app| {
+        let palette = world.palette.read(app);
+        palette.input.read(app).query().to_owned()
+    });
+    assert_eq!(input_query, "alp");
+    assert_eq!(state_query, "alp");
+    world.draw(cx);
+    assert_eq!(
+        world.view(cx, |palette| palette
+            .vm
+            .rows
+            .first()
+            .map(|row| row.item.label.clone())),
+        Some("Alpha".to_owned())
+    );
 }
 
 #[gpui::test]

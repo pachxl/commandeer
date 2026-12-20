@@ -195,7 +195,6 @@ impl Palette {
     ) {
         if !self.visible
             || self.input.read(cx).composing()
-            || self.action_panel_open()
             || self.state.confirmation.pending.is_some()
             || self.state.selected_index == index
         {

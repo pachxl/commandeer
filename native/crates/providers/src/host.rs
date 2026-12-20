@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use commandeer_core::palette::ConfirmOptions;
+use commandeer_core::ranking::js_trim;
 use commandeer_files::Bookmark;
 use commandeer_services::{AppConfig, CommandOverride, Note, Quicklink, default_quicklinks};
 use commandeer_tools::CurrencyRates;
@@ -933,7 +934,7 @@ impl ProviderHost for MemoryHost {
             }
             HostRequest::SetCommandHotkey { command_id, hotkey } => {
                 let hotkey = hotkey
-                    .map(|binding| binding.trim().to_string())
+                    .map(|binding| js_trim(&binding).to_string())
                     .filter(|binding| !binding.is_empty());
                 let mut ov = self.overrides.get(&command_id).cloned().unwrap_or_default();
                 ov.hotkey = hotkey;

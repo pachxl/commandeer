@@ -28,6 +28,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use crate::ranking::{js_trim, js_trim_start};
+
 // ── Constants ───────────────────────────────────────────────────────────────
 
 /// Maximum number of matched rows rendered/addressable at once.
@@ -750,7 +752,7 @@ pub fn commands_to_flat_items(commands: &[Command]) -> Vec<PaletteItem> {
 
 /// Actionable fallback rows shown when a root query matches nothing.
 pub fn build_fallback_items(query: &str) -> Vec<PaletteItem> {
-    let q = query.trim();
+    let q = js_trim(query);
     if q.is_empty() {
         return Vec::new();
     }
@@ -851,31 +853,31 @@ pub fn parse_at_query(query: &str, has_step: bool) -> AtModeState {
         at_suggest_mode,
         folder_mode,
         folder_query: if folder_mode {
-            at_rest.trim_start().to_owned()
+            js_trim_start(&at_rest).to_owned()
         } else {
             String::new()
         },
         find_mode,
         find_query: if find_mode {
-            at_rest.trim_start().to_owned()
+            js_trim_start(&at_rest).to_owned()
         } else {
             String::new()
         },
         web_mode,
         web_query: if web_mode {
-            at_rest.trim().to_owned()
+            js_trim(&at_rest).to_owned()
         } else {
             String::new()
         },
         calc_mode,
         calc_query: if calc_mode {
-            at_rest.trim().to_owned()
+            js_trim(&at_rest).to_owned()
         } else {
             String::new()
         },
         time_mode,
         time_query: if time_mode {
-            at_rest.trim().to_owned()
+            js_trim(&at_rest).to_owned()
         } else {
             String::new()
         },
@@ -1574,7 +1576,8 @@ impl PaletteState {
                     has_load: step.capabilities.has_load,
                     has_on_exit: step.capabilities.has_on_exit,
                 });
-        let provider_query = if !has_step && at.at_raw.is_none() && !self.query.trim().is_empty() {
+        let provider_query = if !has_step && at.at_raw.is_none() && !js_trim(&self.query).is_empty()
+        {
             Some(self.query.clone())
         } else {
             None
@@ -2275,7 +2278,7 @@ impl PaletteState {
                 self.error = None;
             }
             if let Some(find_query) = after.find_query.clone() {
-                if find_query.trim().is_empty() {
+                if js_trim(&find_query).is_empty() {
                     self.item_cache.insert(CacheKey::Global, Vec::new());
                     self.selected_index = 0;
                     self.bump_view_generation();
@@ -3643,6 +3646,28 @@ mod tests {
 
         let not_at = parse_at_query("hello @find x", false);
         assert_eq!(not_at.at_raw, None);
+    }
+
+    #[test]
+    fn js_whitespace_trimming_matches_reference_queries() {
+        let fallback = build_fallback_items("\u{feff}  hello\u{00a0}");
+        assert_eq!(fallback.len(), 3);
+        assert_eq!(fallback[0].label, "Search the web for “hello”");
+        assert_eq!(fallback[1].label, "Search files for “hello”");
+        assert_eq!(fallback[2].label, "Search GitHub for “hello”");
+        assert!(build_fallback_items("\u{feff} \u{3000}").is_empty());
+
+        let web = parse_at_query("@web \u{feff}hi\u{00a0}", false);
+        assert_eq!(web.web_query, "hi");
+        let calc = parse_at_query("@calc \u{3000}1+2\u{2028}", false);
+        assert_eq!(calc.calc_query, "1+2");
+        let find = parse_at_query("@find \u{feff} report", false);
+        assert_eq!(find.find_query, "report");
+        let folder = parse_at_query("@search \u{3000} abc", false);
+        assert_eq!(folder.folder_query, "abc");
+        // U+0085 is not ECMAScript whitespace.
+        let nel = parse_at_query("@web \u{0085}x", false);
+        assert_eq!(nel.web_query, "\u{0085}x");
     }
 
     #[test]

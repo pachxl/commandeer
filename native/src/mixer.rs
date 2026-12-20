@@ -45,7 +45,6 @@ const MIXER_BODY_PAD: f32 = 14.0;
 const MIXER_ROW_H: f32 = 52.0;
 const MIXER_MAX_BODY_H: f32 = 350.0;
 const MIXER_EMPTY_BLOCK_H: f32 = 97.0;
-const MIXER_ERROR_H: f32 = 27.0;
 
 const VOLUME_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>"##;
 const VOLUME_OFF_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/></svg>"##;
@@ -217,6 +216,8 @@ pub struct Mixer {
     icon_service: Arc<IconService>,
     icons: HashMap<String, Option<Icon>>,
     icon_pending: HashSet<String>,
+    #[cfg(test)]
+    test_sessions: Option<Vec<AudioSession>>,
 }
 
 impl EventEmitter<Closed> for Mixer {}
@@ -239,7 +240,38 @@ impl Mixer {
             )),
             icons: HashMap::new(),
             icon_pending: HashSet::new(),
+            #[cfg(test)]
+            test_sessions: None,
         }
+    }
+
+    /// Seed synthetic sessions instead of spawning the Core Audio worker.
+    #[cfg(test)]
+    pub(crate) fn set_test_sessions(&mut self, sessions: Vec<AudioSession>) {
+        self.test_sessions = Some(sessions);
+    }
+
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        self.error = error;
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_selected_id(&self) -> Option<String> {
+        self.selected_id.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_session_state(&self, id: &str) -> Option<(f32, bool)> {
+        self.sessions
+            .iter()
+            .find(|session| session.id == id)
+            .map(|session| (session.volume, session.muted))
     }
 
     pub fn set_theme(&mut self, theme: PaletteTheme, cx: &mut Context<Self>) {
@@ -256,6 +288,18 @@ impl Mixer {
 
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.is_some() {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(sessions) = self.test_sessions.take() {
+            window.focus(&self.focus, cx);
+            self.loading = false;
+            self.error = None;
+            self.sessions = sessions;
+            self.selected_id = self.sessions.first().map(|session| session.id.clone());
+            self.pending.clear();
+            self.ensure_icons(cx);
+            cx.notify();
             return;
         }
         window.focus(&self.focus, cx);
@@ -556,7 +600,7 @@ pub fn next_mixer_index(current: usize, count: usize, direction: i8) -> usize {
     next.clamp(0, count as isize - 1) as usize
 }
 
-fn content_height(session_count: usize, loading: bool, has_error: bool) -> f32 {
+fn content_height(session_count: usize, loading: bool, _has_error: bool) -> f32 {
     let body = if session_count == 0 {
         if loading {
             MIXER_BODY_PAD
@@ -566,7 +610,7 @@ fn content_height(session_count: usize, loading: bool, has_error: bool) -> f32 {
     } else {
         (MIXER_BODY_PAD + MIXER_ROW_H * session_count as f32).min(MIXER_MAX_BODY_H)
     };
-    MIXER_HEADER_H + if has_error { MIXER_ERROR_H } else { 0.0 } + body
+    MIXER_HEADER_H + body
 }
 
 fn run_worker(requests: mpsc::Receiver<Request>, events: async_channel::Sender<WorkerEvent>) {
@@ -755,11 +799,15 @@ impl Mixer {
             format!("Mute {}", session.name)
         };
         let slider_label = format!("{} volume", session.name);
+        let debug_row = format!("mixer-row-{row_id}");
+        let debug_slider = format!("mixer-slider-{slider_id}");
+        let debug_mute = format!("mixer-mute-{mute_id}");
         let active_shadow = (session.active && !selected).then(|| {
             vec![BoxShadow::new(px(0.0), px(0.0), ACTIVE_INDICATOR.into()).blur_radius(px(4.0))]
         });
         div()
             .id(SharedString::from(format!("mixer-row-{row_id}")))
+            .debug_selector(move || debug_row)
             .accessibility_id(SharedString::from(format!("mixer-session-{row_id}")))
             .flex()
             .items_center()
@@ -814,6 +862,7 @@ impl Mixer {
             .child(
                 div()
                     .id(SharedString::from(format!("mixer-slider-{slider_id}")))
+                    .debug_selector(move || debug_slider)
                     .role(Role::Slider)
                     .aria_label(SharedString::from(slider_label))
                     .aria_min_numeric_value(0.0)
@@ -902,6 +951,7 @@ impl Mixer {
                 div().w(px(28.0)).flex_none().flex().items_center().child(
                     div()
                         .id(SharedString::from(format!("mixer-mute-{mute_id}")))
+                        .debug_selector(move || debug_mute)
                         .role(Role::Button)
                         .aria_label(SharedString::from(mute_label))
                         .aria_description(if session.muted {
@@ -1071,17 +1121,6 @@ impl Render for Mixer {
                             .child(loading_label),
                     ),
             )
-            .children(self.error.as_ref().map(|error| {
-                div()
-                    .id("mixer-error")
-                    .role(Role::Alert)
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .text_size(px(11.0))
-                    .line_height(px(15.0))
-                    .text_color(MUTE_ACCENT)
-                    .child(error.clone())
-            }))
             .child(
                 div()
                     .id("mixer-sessions")
@@ -1188,6 +1227,9 @@ mod tests {
         assert_eq!(content_height(1, false, false), 57.0 + 14.0 + 52.0);
         assert_eq!(content_height(6, false, false), 57.0 + 14.0 + 6.0 * 52.0);
         assert_eq!(content_height(7, false, false), 57.0 + 350.0);
-        assert_eq!(content_height(7, false, true), 57.0 + 27.0 + 350.0);
+        // Mixer errors render in the palette error panel, not inside the
+        // mixer body, so they never add rows or height here.
+        assert_eq!(content_height(7, false, true), 57.0 + 350.0);
+        assert_eq!(content_height(0, false, true), 57.0 + 14.0 + 97.0);
     }
 }

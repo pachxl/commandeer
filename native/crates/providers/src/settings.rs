@@ -7,6 +7,7 @@
 //! Linux-only gates are omitted on the Windows target.
 
 use commandeer_core::palette::{FormField, FormFieldType, FormValue, PaletteItem};
+use commandeer_core::ranking::js_trim;
 use commandeer_services::{AppConfig, Theme};
 
 use crate::host::ProviderHost;
@@ -137,7 +138,7 @@ fn unquote(value: &str) -> String {
         let first = bytes[0] as char;
         let last = bytes[bytes.len() - 1] as char;
         if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
-            return value[1..value.len() - 1].trim().to_string();
+            return js_trim(&value[1..value.len() - 1]).to_string();
         }
     }
     value.to_string()
@@ -172,7 +173,7 @@ fn is_windows_absolute(value: &str) -> bool {
 /// Port of `normalizeAbsolutePath`: strips one matching quote pair, rejects
 /// empty/NUL/relative paths, and preserves separators and case.
 pub fn normalize_absolute_path(raw: &str, platform: PathPlatform) -> Option<String> {
-    let value = unquote(raw.trim());
+    let value = unquote(js_trim(raw));
     if value.is_empty() || value.contains('\0') {
         return None;
     }
@@ -191,11 +192,11 @@ pub fn parse_search_roots(raw: &str, platform: PathPlatform) -> ParsedPaths {
     let mut seen = std::collections::HashSet::new();
     for line in raw.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.trim().is_empty() {
+        if js_trim(line).is_empty() {
             continue;
         }
         let Some(path) = normalize_absolute_path(line, platform) else {
-            invalid.push(line.trim().to_string());
+            invalid.push(js_trim(line).to_string());
             continue;
         };
         let key = match platform {
@@ -1064,7 +1065,7 @@ pub(crate) fn commit_hotkey_query(
     query: &str,
     host: &mut dyn ProviderHost,
 ) -> Result<ProviderStepResult, String> {
-    let binding = query.trim();
+    let binding = js_trim(query);
     if binding.is_empty() {
         return Ok(ProviderStepResult::Pop);
     }
@@ -1103,7 +1104,7 @@ pub(crate) fn commit_screenshot_hotkey_query(
     query: &str,
     host: &mut dyn ProviderHost,
 ) -> Result<ProviderStepResult, String> {
-    let binding = query.trim();
+    let binding = js_trim(query);
     if binding.is_empty() {
         return Ok(ProviderStepResult::Pop);
     }
@@ -1675,6 +1676,19 @@ mod tests {
         );
         assert_eq!(parsed.paths, vec!["C:\\Projects", "D:\\Work"]);
         assert_eq!(parsed.invalid, vec!["relative\\nope"]);
+
+        // ECMAScript trim: FEFF is whitespace, U+0085 is not.
+        let parsed = parse_search_roots(
+            "\u{feff}C:\\Projects\u{00a0}\n\u{feff}\n\u{0085}",
+            PathPlatform::Windows,
+        );
+        assert_eq!(parsed.paths, vec!["C:\\Projects"]);
+        assert_eq!(parsed.invalid, vec!["\u{0085}"]);
+        assert_eq!(
+            normalize_absolute_path("\u{feff}\"C:\\Quoted\"\u{3000}", PathPlatform::Windows)
+                .as_deref(),
+            Some("C:\\Quoted")
+        );
     }
 
     #[test]

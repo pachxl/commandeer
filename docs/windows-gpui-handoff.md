@@ -30,29 +30,18 @@ Windows services, hotkeys, tray, residents, updater, single instance, installer
 with rollback, every Default view, volume mixer, usage panels, the palette and
 its engine, the screenshot overlay and the visual parity harness.
 
-## In progress
-
-- The task "Finish GPUI parity audit and release check" (DeepSeek, its own
-  worktree): row-by-row command parity, remaining pointer handling, ledger and
-  docs, and a compiled release package. Merge its branch with
-  `git merge --no-ff`.
-
 ## Next
 
-1. Review and merge the branch above.
-2. First keystrokes: with no delay after the hotkey, 22 of 25 synthetic runs
-   kept every key against 25 of 25 in the Tauri app. Fix this or show that the
-   final palette no longer has it.
-3. Side-by-side run with `native/bench/windows-parity.ps1`. It needs about 30
+1. Side-by-side run with `native/bench/windows-parity.ps1`. It needs about 30
    minutes with Commandeer closed and the PC left alone, so ask the owner.
-4. Live checks that tests cannot cover: clipboard history, Explorer and
+2. Live checks that tests cannot cover: clipboard history, Explorer and
    Everything search, audio, monitor brightness, tray, transparency, mixed DPI
    and the screenshot overlay.
-5. Real install, upgrade from the Tauri version, rollback and update in a spare
+3. Real install, upgrade from the Tauri version, rollback and update in a spare
    Windows profile or virtual machine. Ask the owner first.
-6. Update the ledger rows and the subsystem docs, then remove merged worktrees
+4. Update the ledger rows and the subsystem docs, then remove merged worktrees
    and their branches.
-7. Ship only when the owner says so. The change that ships the first native
+5. Ship only when the owner says so. The change that ships the first native
    release must also stop the Tauri release workflow.
 
 ## Checking a merge
@@ -71,7 +60,7 @@ cargo test --workspace
 powershell -File packaging/validate.ps1
 ```
 
-The last full run, after the palette review's fixes, had 696 passing tests. The C: drive has only
+The last full run, after the final parity audit, had 715 passing tests. The C: drive has only
 about 8 GB free, so avoid release builds and extra target directories.
 
 ## Keeping this document current

@@ -65,11 +65,15 @@ ranking, modes and navigation on synthetic data.
 
 - The isolated native app opened the palette, accepted a Character Map query,
   launched the selected application with Enter, and reopened after dismissal.
-- A 25-trial zero-delay GPUI run observed the first character in 22 query
-  fields, in the previous editor twice, and in neither accessible field once.
-  All 25 trials delivered the character after a 40 ms delay. These traces are
-  local under `%TEMP%/commandeer-gpui-probe-deps`. The failures still block
-  lossless activation parity.
+- The earlier 25-trial zero-delay GPUI trace observed the first character in 22
+  query fields, in the previous editor twice, and in neither accessible field
+  once. The startup audit found a real Windows message-order race: the hotkey
+  callback shows/focuses the window before the queued `Shown` intent marks the
+  palette visible, so a `WM_CHAR` delivered in that gap reached `TextInput`
+  while hidden. `Palette::begin_show` now adopts text already present in the
+  input before syncing state, covered by
+  `palette::tests::flows::text_delivered_before_shown_intent_is_kept`. A fresh
+  live zero-delay trace has not been rerun in this environment.
 - The in-memory desktop capture passed two Escape/cancel cycles and showed a
   changed synthetic fixture on the second capture. The report includes DWM
   visibility and foreground observations. Displayed-frame timing, the saved
@@ -86,6 +90,31 @@ ranking, modes and navigation on synthetic data.
 - The GPUI editor has an Apache-2.0 notice in
   [LICENSE-GPUI-EXAMPLE](../native/LICENSE-GPUI-EXAMPLE). The ranker's
   fzf port includes upstream attribution in its source.
+
+## Parity audit evidence
+
+- Row/step parity fixes in the 2026-12-20 audit: ECMAScript whitespace trimming
+  across root modes, fallback rows, calculator/time inputs, notes, quick links,
+  paths/hotkeys, bookmarks, processes, clipboard classification and action
+  overrides; first-space-only HDMI search keyword removal; action-panel row
+  hover now closes the panel like the reference selection-change effect;
+  Ctrl+R no longer bypasses confirmation/action handling as a palette shortcut;
+  manual inline-script refresh joins an in-flight capture and still reports
+  `Refreshed` or `Refresh failed`; and mixer failures render in the palette
+  error panel instead of an inline mixer row.
+- Real GPUI pointer-event coverage added in
+  `native/src/palette/tests/pointer.rs`: footer buttons, slider drag, action
+  panel entries/submenu/back header/hover, confirmation buttons and remember
+  checkbox, grid cells, form field/submit, mixer row/slider/mute and usage
+  panels, plus a standalone `FormView` pointer test. The form dropdown menu is
+  deferred and occluding so an option click cannot also activate a control
+  behind it.
+- `palette::tests::flows::overlays_keep_the_mouse_from_the_rows_behind` now
+  clicks a point inside both the action panel and the result row behind it
+  (verified against painted debug bounds). Removing `.occlude()` from the action
+  panel makes the test fail because the row click closes the panel.
+- Release view-model benchmark with 5,000 synthetic commands (240 samples):
+  median 6.550 ms, p95 11.369 ms, max 11.656 ms.
 
 ## File-search performance work
 
@@ -126,89 +155,94 @@ the same change that ships the first native release.
 
 ## Installer evidence
 
-On 2026-12-19 `build.ps1 -BuildNative` built the `production-profile` executable
-and preflight helper and compiled a 5.8 MB installer with NSIS 3.13. The result
-was not executed. Legacy upgrades close the old app before the preflight, since
-the running app locks the preference store, and start it again if setup fails.
+On 2026-12-20 `native/packaging/build.ps1 -BuildNative -Version 1.0.0` built the
+`production-profile` executable (28,891,648 bytes) and packaged it with the
+release preflight helper (807,936 bytes) using NSIS 3.13. The installer is
+`commandeer-1.0.0-windows-x64-setup.exe`, 7,985,961 bytes, sha256
+`e3b0838a37b54295a40ddb1a4c04c54815bdc5907a01e347d9c12283d39a5f5b`.
+Compilation completed without NSIS errors or warnings. The result was not
+executed. Legacy upgrades close the old app before the preflight, since the
+running app locks the preference store, and start it again if setup fails.
 Install, upgrade, rollback and uninstall still need a disposable Windows profile.
 
 ## Command inventory
 
-The 71 rows match the live reference's `generate_handler!` order. Record the
-implementation symbol, focused test, Windows observation and reviewer before
-marking behavior verified. Retained behavior may move behind a direct Rust API
-or an internal UI event.
+The 71 rows match the live reference's `generate_handler!` order. The third
+column names the native owner symbol or scope disposition. `Wired` means the
+merged code connects the composition root and has service or headless test
+coverage; `Needs live check` is reserved for behavior that cannot be verified
+without a real Windows desktop, hardware, or foreground input session.
 
-|  ID | Reference registration                            | Native implementation or disposition          | Evidence                                      | Status            |
-| --: | ------------------------------------------------- | --------------------------------------------- | --------------------------------------------- | ----------------- |
-|   1 | `commands::appearance::set_dark_mode`             | `windows::appearance::set_dark_mode`          | Compile verified                              | Service extracted |
-|   2 | `commands::config::read_config`                   | `ConfigService::read_config`                  | Profile fixtures                              | Service extracted |
-|   3 | `commands::config::write_config`                  | `ConfigService::write_config`                 | Atomic save and legacy fixtures               | Service extracted |
-|   4 | `commands::fs::list_scripts`                      | `scripts::list_scripts`                       | Synthetic script fixtures                     | Service extracted |
-|   5 | `commands::fs::run_script`                        | `scripts::run_script`                         | Compile verified                              | Service extracted |
-|   6 | `commands::fs::run_script_capture`                | `scripts::run_script_capture`                 | Synthetic command capture                     | Service extracted |
-|   7 | `commands::fs::reveal_path`                       | `scripts::reveal_path`                        | Compile verified                              | Service extracted |
-|   8 | `commands::antigravity::antigravity_usage`        | `usage::antigravity::fetch_antigravity_usage` | Synthetic CLI output tests                    | Service extracted |
-|   9 | `commands::claude::claude_usage`                  | `usage::claude::fetch_claude_usage`           | Synthetic credentials and local HTTP fixtures | Service extracted |
-|  10 | `commands::codex::codex_usage`                    | `usage::codex::fetch_codex_usage`             | Synthetic credentials and local HTTP fixtures | Service extracted |
-|  11 | `commands::store::data_dir`                       | `AppPaths::data_dir_string`                   | Isolated paths tests                          | Service extracted |
-|  12 | `commands::store::read_quicklinks`                | `StoreService::read_quicklinks`               | Isolated store fixtures                       | Service extracted |
-|  13 | `commands::store::write_quicklinks`               | `StoreService::write_quicklinks`              | Isolated store fixtures                       | Service extracted |
-|  14 | `commands::store::read_notes`                     | `StoreService::read_notes`                    | Isolated store fixtures                       | Service extracted |
-|  15 | `commands::store::write_notes`                    | `StoreService::write_notes`                   | Isolated store fixtures                       | Service extracted |
-|  16 | `commands::store::read_overrides`                 | `StoreService::read_overrides`                | Isolated store fixtures                       | Service extracted |
-|  17 | `commands::store::write_overrides`                | `StoreService::write_overrides`               | Isolated store fixtures                       | Service extracted |
-|  18 | `commands::store::read_themes`                    | `StoreService::read_themes`                   | Isolated store fixtures                       | Service extracted |
-|  19 | `commands::paste::paste_to_previous`              | `Foreground::paste`                           | Headless missing-window request test          | In progress       |
-|  20 | `commands::permissions::permission_status`        | macOS permissions status                      | —                                             | Retired by scope  |
-|  21 | `commands::permissions::open_permission_settings` | macOS privacy panes                           | —                                             | Retired by scope  |
-|  22 | `commands::clipboard::read_clipboard_history`     | `ClipboardDb::read_all`                       | Synthetic DPAPI SQLite tests                  | Service extracted |
-|  23 | `commands::clipboard::clear_clipboard_history`    | `ClipboardDb::clear`                          | Synthetic DPAPI SQLite tests                  | Service extracted |
-|  24 | `commands::clipboard::write_clipboard_text`       | `clipboard::write_clipboard_text`             | Compile verified                              | Service extracted |
-|  25 | `commands::rates::get_rates`                      | `RatesService`                                | Injected fetch and stale cache fixtures       | Service extracted |
-|  26 | `commands::explorer::explorer_location`           | `ExplorerSession::capture_hwnd`               | Session and synthetic location tests          | In progress       |
-|  27 | `commands::explorer::list_files_recursive`        | `explorer::list_files_recursive`              | Injected directory tests                      | In progress       |
-|  28 | `commands::launcher::list_apps`                   | `HostServices::windows` apps cache            | `host::tests::app_cache_*`                    | In progress       |
-|  29 | `commands::launcher::running_app_paths`           | `match_running_apps_windows` + TTL refresh    | `host::tests::running_apps_never_block_*`     | In progress       |
-|  30 | `commands::launcher::run_app`                     | `WindowsApps::run_app` via engine host        | Compile verified                              | In progress       |
-|  31 | `commands::bookmarks::list_bookmarks`             | `BookmarkService::list_bookmarks`             | Synthetic Chromium and Firefox fixtures       | Service extracted |
-|  32 | `commands::search::search_files`                  | `FileSearchService::search_files`             | FTS5, Everything adapter and walk tests       | In progress       |
-|  33 | `commands::search::file_info`                     | `search::file_info`                           | Synthetic file fixtures                       | Service extracted |
-|  34 | `commands::search::path_icon`                     | `IconService::path_icon`                      | Synthetic cache reuse tests                   | Service extracted |
-|  35 | `commands::fs::read_text_preview`                 | `scripts::read_text_preview`                  | Synthetic preview tests                       | Service extracted |
-|  36 | `commands::process::list_processes`               | `process::list_processes`                     | Windows snapshot smoke                        | Service extracted |
-|  37 | `commands::process::kill_process`                 | `process::kill_process`                       | Compile verified                              | Service extracted |
-|  38 | `commands::stats::system_stats`                   | `stats::system_stats`                         | Windows stats smoke                           | Service extracted |
-|  39 | `commands::system::system_action`                 | `system::system_action`                       | Compile verified                              | Service extracted |
-|  40 | `commands::audio::list_audio_devices`             | `audio::list_audio_devices`                   | Windows Core Audio smoke                      | Service extracted |
-|  41 | `commands::audio::get_volume`                     | `audio::get_volume`                           | Windows Core Audio smoke                      | Service extracted |
-|  42 | `commands::audio::set_volume`                     | `audio::set_volume`                           | Windows Core Audio smoke                      | Service extracted |
-|  43 | `commands::audio::list_audio_sessions`            | `audio::list_audio_sessions`                  | Windows Core Audio smoke and GPUI mixer path  | In progress       |
-|  44 | `commands::audio::set_audio_session_volume`       | `audio::set_audio_session_volume`             | Windows Core Audio smoke and GPUI mixer path  | In progress       |
-|  45 | `commands::audio::toggle_audio_session_mute`      | `audio::toggle_audio_session_mute`            | GPUI mixer path                               | In progress       |
-|  46 | `commands::audio::toggle_mute`                    | `audio::toggle_mute`                          | Compile verified                              | Service extracted |
-|  47 | `commands::monitor_input::cached_monitor_inputs`  | `monitor_input::cached_monitor_inputs`        | Capability parser tests                       | Service extracted |
-|  48 | `commands::monitor_input::list_monitor_inputs`    | `monitor_input::list_monitor_inputs`          | Capability parser tests                       | Service extracted |
-|  49 | `commands::monitor_input::set_monitor_input`      | `monitor_input::set_monitor_input`            | Compile verified                              | Service extracted |
-|  50 | `commands::palette_surface::set_palette_surface`  | Onix native surface handoff                   | —                                             | Retired by scope  |
-|  51 | `commands::window::resize_palette_window`         | macOS animated Onix resize                    | —                                             | Retired by scope  |
-|  52 | `commands::window::set_window_transparency`       | `shell::set_transparency` via `UiRequest`     | Headless request test; layered probe          | In progress       |
-|  53 | `commands::window_drag::set_window_drag`          | `window_drag::set_window_drag`                | Geometry, overlay and on/off toggle tests     | Service extracted |
-|  54 | `commands::alt_tab::set_per_monitor_alt_tab`      | `alt_tab::set_per_monitor_alt_tab`            | Switcher and selection tests                  | Service extracted |
-|  55 | `commands::alt_tab::set_alt_tab_theme`            | `theme::alt_tab_theme` + set at apply         | `theme::tests::alt_tab_theme_*`; preview      | In progress       |
-|  56 | `commands::screenshot::start_screenshot`          | `Overlay::start` via `UiRequest` timer        | Headless reply test; synthetic smoke          | In progress       |
-|  57 | `commands::screenshot::show_screenshot_overlay`   | `show_cloaked`                                | DWM and focus smoke                           | In progress       |
-|  58 | `commands::screenshot::reveal_screenshot_overlay` | `cloak`                                       | DWM and focus smoke                           | In progress       |
-|  59 | `commands::screenshot::hide_screenshot_overlay`   | `shell::hide`                                 | Escape and recapture smoke                    | In progress       |
-|  60 | `commands::screenshot::finish_screenshot`         | `DesktopFrame::save_and_copy`                 | File reservation and stroke tests             | In progress       |
-|  61 | `commands::screenshot::pick_frame_color`          | `DesktopFrame::color`                         | Native raw frame sampling                     | In progress       |
-|  62 | `commands::screenshot::cancel_screenshot`         | `Overlay::cancel`                             | Escape and recapture smoke                    | In progress       |
-|  63 | `commands::shortcuts::set_global_hotkey`          | `Hotkeys::set_global` + persist/rollback      | Mock binding tests; headless failure          | In progress       |
-|  64 | `commands::shortcuts::set_screenshot_hotkey`      | `Hotkeys::set_screenshot` + persist/rollback  | Mock binding tests; headless failure          | In progress       |
-|  65 | `commands::shortcuts::set_command_hotkey`         | `Hotkeys::set_command` + persist/rollback     | Mock binding tests; headless failure          | In progress       |
-|  66 | `set_autostart`                                   | `Autostart::set` via tray/host service        | Throwaway registry key tests                  | In progress       |
-|  67 | `get_autostart`                                   | `Autostart::is_enabled` startup/tray          | Throwaway registry key tests                  | In progress       |
-|  68 | `set_game_mode`                                   | `UiRequest::SetGameMode` + game-mode swap     | `hotkeys::tests::game_mode_swaps_*`           | In progress       |
-|  69 | `resize_palette`                                  | Wayland layer-shell sizing                    | —                                             | Retired by scope  |
-|  70 | `recenter_palette`                                | `shell::show_scaled` recenter on width change | `shell::tests::palette_width_*`               | In progress       |
-|  71 | `env_info`                                        | —                                             | —                                             | Open              |
+|  ID | Reference registration                            | Native owner or disposition                        | Evidence                                                                  | Status                |
+| --: | ------------------------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------------- | --------------------- |
+|   1 | `commands::appearance::set_dark_mode`             | `windows::appearance::set_dark_mode`               | Provider action wired; OS theme change not run in tests                   | Needs live check      |
+|   2 | `commands::config::read_config`                   | `ConfigService::read_config`                       | Profile defaults, corrupt-file and round-trip tests                       | Wired                 |
+|   3 | `commands::config::write_config`                  | `ConfigService::write_config`                      | Atomic save, read-only and concurrency tests                              | Wired                 |
+|   4 | `commands::fs::list_scripts`                      | `scripts::list_scripts`                            | Synthetic script discovery fixtures                                       | Wired                 |
+|   5 | `commands::fs::run_script`                        | `scripts::run_script`                              | Script provider action tests; process launch compile-tested               | Wired                 |
+|   6 | `commands::fs::run_script_capture`                | `scripts::run_script_capture`                      | Synthetic capture and inline-refresh tests                                | Wired                 |
+|   7 | `commands::fs::reveal_path`                       | `scripts::reveal_path`                             | Shell host requests tested                                                | Wired                 |
+|   8 | `commands::antigravity::antigravity_usage`        | `usage::antigravity::fetch_antigravity_usage`      | Synthetic CLI output and usage-panel tests                                | Wired                 |
+|   9 | `commands::claude::claude_usage`                  | `usage::claude::fetch_claude_usage`                | Synthetic credentials, local HTTP and panel tests                         | Wired                 |
+|  10 | `commands::codex::codex_usage`                    | `usage::codex::fetch_codex_usage`                  | Synthetic credentials, local HTTP and panel tests                         | Wired                 |
+|  11 | `commands::store::data_dir`                       | `AppPaths::data_dir_string`                        | Isolated paths tests                                                      | Wired                 |
+|  12 | `commands::store::read_quicklinks`                | `StoreService::read_quicklinks`                    | Isolated store fixtures                                                   | Wired                 |
+|  13 | `commands::store::write_quicklinks`               | `StoreService::write_quicklinks`                   | Isolated store fixtures                                                   | Wired                 |
+|  14 | `commands::store::read_notes`                     | `StoreService::read_notes`                         | Isolated store fixtures                                                   | Wired                 |
+|  15 | `commands::store::write_notes`                    | `StoreService::write_notes`                        | Isolated store fixtures                                                   | Wired                 |
+|  16 | `commands::store::read_overrides`                 | `StoreService::read_overrides`                     | Isolated store fixtures                                                   | Wired                 |
+|  17 | `commands::store::write_overrides`                | `StoreService::write_overrides`                    | Isolated store fixtures                                                   | Wired                 |
+|  18 | `commands::store::read_themes`                    | `StoreService::read_themes`                        | Isolated store fixtures                                                   | Wired                 |
+|  19 | `commands::paste::paste_to_previous`              | `UiRequest::PasteToPrevious` + `Foreground::paste` | Headless missing-window test; real paste needs desktop                    | Needs live check      |
+|  20 | `commands::permissions::permission_status`        | macOS permissions status                           | —                                                                         | Retired by scope      |
+|  21 | `commands::permissions::open_permission_settings` | macOS privacy panes                                | —                                                                         | Retired by scope      |
+|  22 | `commands::clipboard::read_clipboard_history`     | `ClipboardDb::read_all`                            | Synthetic DPAPI SQLite and clipboard-provider tests                       | Wired                 |
+|  23 | `commands::clipboard::clear_clipboard_history`    | `ClipboardDb::clear`                               | Synthetic DPAPI SQLite and destructive-confirm tests                      | Wired                 |
+|  24 | `commands::clipboard::write_clipboard_text`       | `clipboard::write_clipboard_text`                  | Clipboard host requests and provider copy tests                           | Wired                 |
+|  25 | `commands::rates::get_rates`                      | `RatesService`                                     | Injected fetch and stale-cache fixtures                                   | Wired                 |
+|  26 | `commands::explorer::explorer_location`           | `ExplorerSession::capture_hwnd`                    | Synthetic location tests; active Explorer needs desktop                   | Needs live check      |
+|  27 | `commands::explorer::list_files_recursive`        | `explorer::list_files_recursive`                   | Injected directory tests                                                  | Wired                 |
+|  28 | `commands::launcher::list_apps`                   | `HostServices` apps cache + `WindowsApps`          | `host::tests::app_cache_*`; shell enumeration needs desktop               | Needs live check      |
+|  29 | `commands::launcher::running_app_paths`           | `match_running_apps_windows` + TTL refresh         | `host::tests::running_apps_never_block_*`                                 | Wired                 |
+|  30 | `commands::launcher::run_app`                     | `WindowsApps::run_app` via engine host             | Provider action tests; launching real app needs desktop                   | Needs live check      |
+|  31 | `commands::bookmarks::list_bookmarks`             | `BookmarkService::list_bookmarks`                  | Synthetic Chromium and Firefox fixtures                                   | Wired                 |
+|  32 | `commands::search::search_files`                  | `FileSearchService::search_files`                  | FTS5, Everything adapter and walk tests                                   | Wired                 |
+|  33 | `commands::search::file_info`                     | `search::file_info`                                | Synthetic file fixtures                                                   | Wired                 |
+|  34 | `commands::search::path_icon`                     | `IconService::path_icon`                           | Synthetic cache reuse tests                                               | Wired                 |
+|  35 | `commands::fs::read_text_preview`                 | `scripts::read_text_preview`                       | Synthetic preview tests                                                   | Wired                 |
+|  36 | `commands::process::list_processes`               | `process::list_processes`                          | Windows snapshot smoke and provider grouping tests                        | Wired                 |
+|  37 | `commands::process::kill_process`                 | `process::kill_process`                            | Compile verified; provider `kill_all` error tests                         | Wired                 |
+|  38 | `commands::stats::system_stats`                   | `stats::system_stats`                              | Windows stats smoke and usage-panel tests                                 | Wired                 |
+|  39 | `commands::system::system_action`                 | `system::system_action`                            | Provider requests tested; power/session actions need desktop              | Needs live check      |
+|  40 | `commands::audio::list_audio_devices`             | `audio::list_audio_devices`                        | Windows Core Audio smoke                                                  | Wired                 |
+|  41 | `commands::audio::get_volume`                     | `audio::get_volume`                                | Windows Core Audio smoke                                                  | Wired                 |
+|  42 | `commands::audio::set_volume`                     | `audio::set_volume`                                | Windows Core Audio smoke                                                  | Wired                 |
+|  43 | `commands::audio::list_audio_sessions`            | `audio::list_audio_sessions`                       | Core Audio smoke; mixer pointer/error tests                               | Wired                 |
+|  44 | `commands::audio::set_audio_session_volume`       | `audio::set_audio_session_volume`                  | Core Audio smoke; mixer slider pointer tests                              | Wired                 |
+|  45 | `commands::audio::toggle_audio_session_mute`      | `audio::toggle_audio_session_mute`                 | Core Audio smoke; mixer mute pointer tests                                | Wired                 |
+|  46 | `commands::audio::toggle_mute`                    | `audio::toggle_mute`                               | Provider mute request test; Core Audio compile-tested                     | Wired                 |
+|  47 | `commands::monitor_input::cached_monitor_inputs`  | `monitor_input::cached_monitor_inputs`             | Capability parser and cached command tests                                | Wired                 |
+|  48 | `commands::monitor_input::list_monitor_inputs`    | `monitor_input::list_monitor_inputs`               | Capability parser tests; DDC query needs real monitor                     | Needs live check      |
+|  49 | `commands::monitor_input::set_monitor_input`      | `monitor_input::set_monitor_input`                 | Provider request tests; DDC switch needs real monitor                     | Needs live check      |
+|  50 | `commands::palette_surface::set_palette_surface`  | Onix native surface handoff                        | —                                                                         | Retired by scope      |
+|  51 | `commands::window::resize_palette_window`         | macOS animated Onix resize                         | —                                                                         | Retired by scope      |
+|  52 | `commands::window::set_window_transparency`       | `shell::set_transparency` via `UiRequest`          | Headless request test; pointer slider test; needs desktop                 | Needs live check      |
+|  53 | `commands::window_drag::set_window_drag`          | `window_drag::set_window_drag`                     | Geometry, overlay and toggle tests; live drag needs desktop               | Needs live check      |
+|  54 | `commands::alt_tab::set_per_monitor_alt_tab`      | `alt_tab::set_per_monitor_alt_tab`                 | Switcher/selection tests; live overlay needs desktop                      | Needs live check      |
+|  55 | `commands::alt_tab::set_alt_tab_theme`            | `theme::alt_tab_theme` + set at apply              | `theme::tests::alt_tab_theme_*`; preview requests                         | Wired                 |
+|  56 | `commands::screenshot::start_screenshot`          | `Overlay::start` via `UiRequest` timer             | Headless reply test; synthetic smoke; needs desktop                       | Needs live check      |
+|  57 | `commands::screenshot::show_screenshot_overlay`   | `show_cloaked`                                     | DWM/focus smoke; displayed capture needs desktop                          | Needs live check      |
+|  58 | `commands::screenshot::reveal_screenshot_overlay` | `cloak`                                            | DWM/focus smoke; displayed capture needs desktop                          | Needs live check      |
+|  59 | `commands::screenshot::hide_screenshot_overlay`   | `shell::hide`                                      | Escape/recapture smoke; live overlay needs desktop                        | Needs live check      |
+|  60 | `commands::screenshot::finish_screenshot`         | `DesktopFrame::save_and_copy`                      | File reservation/stroke tests; live save/copy needs desktop               | Needs live check      |
+|  61 | `commands::screenshot::pick_frame_color`          | `DesktopFrame::color`                              | Raw frame sampling tests; live overlay needs desktop                      | Needs live check      |
+|  62 | `commands::screenshot::cancel_screenshot`         | `Overlay::cancel`                                  | Escape/recapture smoke; live overlay needs desktop                        | Needs live check      |
+|  63 | `commands::shortcuts::set_global_hotkey`          | `Hotkeys::set_global` + persist/rollback           | Mock binding/rollback tests; live grab needs desktop                      | Needs live check      |
+|  64 | `commands::shortcuts::set_screenshot_hotkey`      | `Hotkeys::set_screenshot` + persist/rollback       | Mock binding/rollback tests; live grab needs desktop                      | Needs live check      |
+|  65 | `commands::shortcuts::set_command_hotkey`         | `Hotkeys::set_command` + persist/rollback          | Mock binding/rollback tests; live grab needs desktop                      | Needs live check      |
+|  66 | `set_autostart`                                   | `Autostart::set` via tray/host service             | Throwaway registry round-trip tests                                       | Wired                 |
+|  67 | `get_autostart`                                   | `Autostart::is_enabled` startup/tray               | Throwaway registry round-trip and startup tests                           | Wired                 |
+|  68 | `set_game_mode`                                   | `UiRequest::SetGameMode` + game-mode swap          | `hotkeys::tests::game_mode_swaps_the_base_binding_and_routes_follow`      | Wired                 |
+|  69 | `resize_palette`                                  | Wayland layer-shell sizing                         | —                                                                         | Retired by scope      |
+|  70 | `recenter_palette`                                | `shell::show_scaled` recenter on width change      | `shell::tests::palette_width_tracks_scale_and_clamps_to_reference_bounds` | Wired                 |
+|  71 | `env_info`                                        | —                                                  | Only Linux/macOS `@search` fallback calls it                              | Not needed on Windows |
