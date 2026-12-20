@@ -208,48 +208,8 @@ impl Palette {
         cx: &mut Context<Self>,
     ) {
         match intent {
-            PaletteIntent::Toggle => {
-                if self.visible {
-                    self.hide_palette(window, cx, true);
-                } else {
-                    self.open_palette(window, cx);
-                }
-            }
-            PaletteIntent::Open => {
-                if !self.visible {
-                    self.open_palette(window, cx);
-                }
-            }
-            PaletteIntent::NavigateCommand(command_id) => {
-                if !self.visible {
-                    self.open_palette(window, cx);
-                }
-                if self.visible {
-                    self.reset_feedback(cx);
-                    self.engine.deep_link(&command_id);
-                    cx.notify();
-                }
-            }
             PaletteIntent::Screenshot(delay_ms) => {
                 self.start_screenshot(delay_ms, None, window, cx);
-            }
-            PaletteIntent::CommandHotkey(command_id) => {
-                if !self.visible {
-                    self.open_palette(window, cx);
-                }
-                if self.visible {
-                    self.engine.command_hotkey(&command_id);
-                }
-            }
-            PaletteIntent::Shown(previous) => {
-                if !self.visible {
-                    let previous = self.runtime.take_pending_show().flatten().or(previous);
-                    self.begin_show(previous, window, cx);
-                    // Focus can move away again before this intent runs.
-                    self.on_activation_changed(window, cx);
-                } else {
-                    let _ = self.runtime.take_pending_show();
-                }
             }
             PaletteIntent::TraySetAutostart(enabled) => {
                 self.on_tray_autostart(enabled, cx);
@@ -257,6 +217,12 @@ impl Palette {
             PaletteIntent::Quit => {
                 self.shutdown_resources();
                 cx.quit();
+            }
+            PaletteIntent::Toggle
+            | PaletteIntent::Open
+            | PaletteIntent::NavigateCommand(_)
+            | PaletteIntent::CommandHotkey(_) => {
+                unreachable!("open routes are handled by the open flow")
             }
         }
     }

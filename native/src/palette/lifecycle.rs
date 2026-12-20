@@ -2,6 +2,9 @@
 
 use std::{rc::Rc, sync::Arc};
 
+#[cfg(test)]
+use std::time::Instant;
+
 use commandeer_core::{
     palette::{PaletteAction, initial_state_with_suppressed_confirms},
     perf::{self, Mark},
@@ -25,6 +28,23 @@ use crate::{
     window_frame,
 };
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PrepareTiming {
+    pub apply_shown_ms: f64,
+    pub view_model_ms: f64,
+    pub engine_shown_ms: f64,
+    pub usage_ms: f64,
+    pub transparency_ms: f64,
+    pub sync_ui_ms: f64,
+    pub focus_ms: f64,
+    pub finish_ms: f64,
+    pub finish_geometry_ms: f64,
+    pub finish_engine_shown_ms: f64,
+    pub finish_usage_ms: f64,
+    pub finish_transparency_ms: f64,
+}
+
 impl Palette {
     pub(crate) fn new(window: &mut Window, init: PaletteInit, cx: &mut Context<Self>) -> Self {
         layout_calc::set_scale(init.scale);
@@ -39,12 +59,11 @@ impl Palette {
         });
         let mixer = cx.new(Mixer::new);
         mixer.update(cx, |mixer, cx| mixer.set_theme(theme, cx));
+        let stats_source = init
+            .stats_source
+            .unwrap_or_else(|| Arc::new(commandeer_windows::stats::system_stats));
         let usage_panels = cx.new(|cx| {
-            let mut panels = UsagePanels::new_with(
-                cx,
-                usage_session,
-                std::sync::Arc::new(commandeer_windows::stats::system_stats),
-            );
+            let mut panels = UsagePanels::new_with(cx, usage_session, stats_source);
             panels.set_visible(visibility, cx);
             panels.set_palette_visible(false, cx);
             panels.set_theme(theme, cx);
@@ -59,7 +78,6 @@ impl Palette {
             0
         };
         init.runtime.set_window_id(window_id);
-        init.runtime.set_scale(init.scale);
         let root_focus = cx.focus_handle();
         let resizer: Box<dyn NativeResize> = if init.os_shell && window_id != 0 {
             Box::new(shell::ShellResizer::new(window_id))
@@ -139,6 +157,8 @@ impl Palette {
             subscriptions: Vec::new(),
             engine_task: None,
             intent_task: None,
+            #[cfg(test)]
+            last_prepare_timing: PrepareTiming::default(),
         };
         let input_handle = palette.input.read(cx).focus_handle(cx);
         window.focus(&input_handle, cx);
@@ -187,7 +207,6 @@ impl Palette {
     fn prepare_session(
         &mut self,
         previous: Option<Foreground>,
-        check_activation: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> crate::palette::open::PreparedOpen {
@@ -196,10 +215,7 @@ impl Palette {
         self.previous = previous;
         self.visible = true;
         self.restore_on_hide = false;
-        self.opening = Some(crate::palette::open::OpeningState {
-            token,
-            check_activation,
-        });
+        self.opening = Some(token);
         self.refresh_catalog_on_focus = false;
         self.reset_feedback(cx);
         if let Some(notice) = self.startup_notice.take() {
@@ -207,14 +223,24 @@ impl Palette {
         }
         self.click_away = ClickAwayBoundary::new(ResidentSurface::Palette, self.auto_hide);
         let _ = self.click_away.shown_focused();
-        let mut vm = self
-            .engine
-            .apply_action(&mut self.state, PaletteAction::PaletteShown);
-        // The hotkey callback shows and focuses the native window before the
-        // queued `Shown` intent runs. Windows can deliver the first WM_CHAR
-        // during that gap, inserting text directly into the input while the
-        // palette is still marked hidden. Adopt that text instead of letting
-        // the sync below clear it.
+        #[cfg(test)]
+        let mut timing = PrepareTiming::default();
+        #[cfg(test)]
+        let mut started = Instant::now();
+        let effects = self.state.apply(PaletteAction::PaletteShown);
+        #[cfg(test)]
+        {
+            timing.apply_shown_ms = started.elapsed().as_secs_f64() * 1000.0;
+            started = Instant::now();
+        }
+        let mut vm = self.engine.dispatch(effects, &self.state);
+        #[cfg(test)]
+        {
+            timing.view_model_ms = started.elapsed().as_secs_f64() * 1000.0;
+            started = Instant::now();
+        }
+        // Text can arrive in the input while hidden before a deferred Toggle
+        // runs; adopt it instead of letting the sync below clear it.
         let pending_input = self.input.read(cx).query().to_owned();
         perf::mark(Mark::Show, i64::from(!pending_input.is_empty()), 0);
         if !pending_input.is_empty() && pending_input != self.state.query {
@@ -224,21 +250,40 @@ impl Palette {
                     query: pending_input,
                 },
             );
+            #[cfg(test)]
+            {
+                timing.view_model_ms += started.elapsed().as_secs_f64() * 1000.0;
+                started = Instant::now();
+            }
         }
         let rc = Rc::new(vm);
         self.shown_vm = Rc::clone(&rc);
         self.vm = rc;
-        self.show_palette_engine(previous);
-        self.usage_panels
-            .update(cx, |panels, cx| panels.set_palette_visible(true, cx));
-        if self.os_shell
-            && self.window_id != 0
-            && let Some(transparency) = self.transparency
+        self.engine.prepare_palette_open();
+        #[cfg(test)]
         {
-            let _ = shell::set_transparency(self.window_id, transparency);
+            timing.engine_shown_ms = started.elapsed().as_secs_f64() * 1000.0;
+            started = Instant::now();
+        }
+        self.usage_panels
+            .update(cx, |panels, cx| panels.prepare_visible(cx));
+        #[cfg(test)]
+        {
+            timing.usage_ms = started.elapsed().as_secs_f64() * 1000.0;
+            started = Instant::now();
         }
         self.sync_ui(window, cx);
+        #[cfg(test)]
+        {
+            timing.sync_ui_ms = started.elapsed().as_secs_f64() * 1000.0;
+            started = Instant::now();
+        }
         self.focus_current_step(window, cx);
+        #[cfg(test)]
+        {
+            timing.focus_ms = started.elapsed().as_secs_f64() * 1000.0;
+            self.last_prepare_timing = timing;
+        }
         self.last_input_query = self.input.read(cx).query().to_owned();
         crate::palette::open::PreparedOpen {
             token,
@@ -266,7 +311,7 @@ impl Palette {
                     PrepareOutcome::Handled
                 } else {
                     let previous = self.native_open.capture_foreground();
-                    PrepareOutcome::Prepared(self.prepare_session(previous, false, window, cx))
+                    PrepareOutcome::Prepared(self.prepare_session(previous, window, cx))
                 }
             }
             OpenRoute::Open => {
@@ -274,7 +319,7 @@ impl Palette {
                     return PrepareOutcome::Handled;
                 }
                 let previous = self.native_open.capture_foreground();
-                PrepareOutcome::Prepared(self.prepare_session(previous, false, window, cx))
+                PrepareOutcome::Prepared(self.prepare_session(previous, window, cx))
             }
             OpenRoute::NavigateCommand(command_id) => {
                 if self.visible || self.opening.is_some() {
@@ -286,7 +331,7 @@ impl Palette {
                     return PrepareOutcome::Handled;
                 }
                 let previous = self.native_open.capture_foreground();
-                let prepared = self.prepare_session(previous, false, window, cx);
+                let prepared = self.prepare_session(previous, window, cx);
                 self.reset_feedback(cx);
                 self.engine.deep_link(&command_id);
                 cx.notify();
@@ -300,17 +345,9 @@ impl Palette {
                     return PrepareOutcome::Handled;
                 }
                 let previous = self.native_open.capture_foreground();
-                let prepared = self.prepare_session(previous, false, window, cx);
+                let prepared = self.prepare_session(previous, window, cx);
                 self.engine.command_hotkey(&command_id);
                 PrepareOutcome::Prepared(prepared)
-            }
-            OpenRoute::Shown(previous) => {
-                if self.visible || self.opening.is_some() {
-                    let _ = self.runtime.take_pending_show();
-                    return PrepareOutcome::Handled;
-                }
-                let previous = self.runtime.take_pending_show().flatten().or(previous);
-                PrepareOutcome::Prepared(self.prepare_session(previous, true, window, cx))
             }
         }
     }
@@ -321,17 +358,45 @@ impl Palette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(opening) = self.opening.as_ref() else {
-            return false;
-        };
-        if opening.token != token || !self.visible {
+        if self.opening != Some(token) || !self.visible {
             return false;
         }
-        let check_activation = opening.check_activation;
+        #[cfg(test)]
+        let finish_started = Instant::now();
+        #[cfg(test)]
+        let mut started = Instant::now();
         self.opening = None;
         self.show_palette_geometry(window, cx);
-        if check_activation {
-            self.on_activation_changed(window, cx);
+        #[cfg(test)]
+        {
+            self.last_prepare_timing.finish_geometry_ms = started.elapsed().as_secs_f64() * 1000.0;
+            started = Instant::now();
+        }
+        self.show_palette_engine(self.previous);
+        #[cfg(test)]
+        {
+            self.last_prepare_timing.finish_engine_shown_ms =
+                started.elapsed().as_secs_f64() * 1000.0;
+            started = Instant::now();
+        }
+        self.usage_panels
+            .update(cx, |panels, cx| panels.start_polling(cx));
+        #[cfg(test)]
+        {
+            self.last_prepare_timing.finish_usage_ms = started.elapsed().as_secs_f64() * 1000.0;
+            started = Instant::now();
+        }
+        if self.os_shell
+            && self.window_id != 0
+            && let Some(transparency) = self.transparency
+        {
+            let _ = shell::set_transparency(self.window_id, transparency);
+        }
+        #[cfg(test)]
+        {
+            self.last_prepare_timing.finish_transparency_ms =
+                started.elapsed().as_secs_f64() * 1000.0;
+            self.last_prepare_timing.finish_ms = finish_started.elapsed().as_secs_f64() * 1000.0;
         }
         true
     }
@@ -342,10 +407,7 @@ impl Palette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(opening) = self.opening.as_ref() else {
-            return;
-        };
-        if opening.token != token {
+        if self.opening != Some(token) {
             return;
         }
         self.opening = None;
@@ -353,10 +415,7 @@ impl Palette {
         self.reset_session_state(window, cx);
     }
 
-    pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.begin_show(None, window, cx);
-    }
-
+    #[cfg(test)]
     pub(crate) fn begin_show(
         &mut self,
         previous: Option<Foreground>,
@@ -366,7 +425,7 @@ impl Palette {
         if self.visible || self.opening.is_some() {
             return;
         }
-        let prepared = self.prepare_session(previous, false, window, cx);
+        let prepared = self.prepare_session(previous, window, cx);
         let _ = self.finish_open(prepared.token, window, cx);
     }
 

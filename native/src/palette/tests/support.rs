@@ -369,6 +369,15 @@ pub(super) fn open_world_with(
     scripts_list: Vec<ScriptInfo>,
     configure: impl FnOnce(&mut PaletteInit),
 ) -> (World, &mut VisualTestContext) {
+    open_world_with_prefs(cx, scripts_list, |_| {}, configure)
+}
+
+pub(super) fn open_world_with_prefs(
+    cx: &mut TestAppContext,
+    scripts_list: Vec<ScriptInfo>,
+    configure_prefs: impl FnOnce(&TestPrefs),
+    configure: impl FnOnce(&mut PaletteInit),
+) -> (World, &mut VisualTestContext) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         views::bind_keys(cx);
@@ -379,6 +388,7 @@ pub(super) fn open_world_with(
     let config = Arc::new(TestConfig::new());
     let scripts = Arc::new(TestScripts::new(scripts_list));
     let prefs = Arc::new(TestPrefs::new());
+    configure_prefs(&prefs);
     let shell = Arc::new(TestShell::default());
     let usage_session = UsagePanels::open_session(&paths);
     let services = HostServices {
@@ -416,13 +426,14 @@ pub(super) fn open_world_with(
         residents: Arc::new(Mutex::new(None)),
         autostart: None,
         autostart_enabled: Arc::new(AtomicBool::new(false)),
-        runtime: Arc::new(RuntimeShared::new(scale)),
+        runtime: Arc::new(RuntimeShared::new()),
         overlay_handle: None,
         startup_notice: None,
         enable_icons: false,
         os_shell: false,
         auto_hide: AutoHidePolicy::Enabled,
         native_open: None,
+        stats_source: None,
     };
     configure(&mut init);
     let (palette, vcx) = cx.add_window_view(move |window, cx| Palette::new(window, init, cx));

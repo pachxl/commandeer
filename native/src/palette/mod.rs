@@ -26,6 +26,7 @@ mod tests;
 use std::{
     rc::Rc,
     sync::{Arc, Mutex, atomic::AtomicBool},
+    time::Duration,
 };
 
 use async_channel::Receiver;
@@ -94,7 +95,7 @@ pub struct Palette {
     resize_task: Option<Task<()>>,
     resize_task_token: Option<resize::ResizeToken>,
     native_open: Arc<dyn open::NativeOpen>,
-    opening: Option<open::OpeningState>,
+    opening: Option<u64>,
     next_open_token: u64,
     last_input_query: String,
     refresh_catalog_on_focus: bool,
@@ -129,6 +130,8 @@ pub struct Palette {
     subscriptions: Vec<Subscription>,
     engine_task: Option<Task<()>>,
     intent_task: Option<Task<()>>,
+    #[cfg(test)]
+    pub(crate) last_prepare_timing: lifecycle::PrepareTiming,
 }
 
 impl Palette {
@@ -197,32 +200,50 @@ impl Palette {
         let native_open = Arc::clone(&self.native_open);
         let intent_task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(intent) = intent_rx.recv().await {
-                let route = match &intent {
-                    PaletteIntent::Toggle => Some(open::OpenRoute::Toggle),
-                    PaletteIntent::Open => Some(open::OpenRoute::Open),
+                let route = match intent {
+                    PaletteIntent::Toggle => Ok(open::OpenRoute::Toggle),
+                    PaletteIntent::Open => Ok(open::OpenRoute::Open),
                     PaletteIntent::NavigateCommand(command_id) => {
-                        Some(open::OpenRoute::NavigateCommand(command_id.clone()))
+                        Ok(open::OpenRoute::NavigateCommand(command_id))
                     }
                     PaletteIntent::CommandHotkey(command_id) => {
-                        Some(open::OpenRoute::CommandHotkey(command_id.clone()))
+                        Ok(open::OpenRoute::CommandHotkey(command_id))
                     }
-                    PaletteIntent::Shown(previous) => Some(open::OpenRoute::Shown(*previous)),
-                    _ => None,
+                    PaletteIntent::Screenshot(delay_ms) => Err(PaletteIntent::Screenshot(delay_ms)),
+                    PaletteIntent::TraySetAutostart(enabled) => {
+                        Err(PaletteIntent::TraySetAutostart(enabled))
+                    }
+                    PaletteIntent::Quit => Err(PaletteIntent::Quit),
                 };
-                if let Some(route) = route {
-                    let outcome = open::run_open_action(cx, &this, &native_open, route);
-                    if outcome == open::OpenRunOutcome::Fallback {
-                        eprintln!("Palette open deferred because GPUI was busy");
+                match route {
+                    Ok(route) => {
+                        let mut retried = false;
+                        loop {
+                            let outcome =
+                                open::run_open_action(cx, &this, &native_open, route.clone());
+                            if outcome == open::OpenRunOutcome::Fallback && !retried {
+                                retried = true;
+                                let timer =
+                                    cx.background_executor().timer(Duration::from_millis(1));
+                                timer.await;
+                                continue;
+                            }
+                            if outcome == open::OpenRunOutcome::Fallback {
+                                eprintln!("Palette open was not delivered: window unavailable");
+                            }
+                            break;
+                        }
                     }
-                    continue;
-                }
-                if this
-                    .update_in(cx, |palette, window, cx| {
-                        palette.on_intent(intent, window, cx);
-                    })
-                    .is_err()
-                {
-                    return;
+                    Err(intent) => {
+                        if this
+                            .update_in(cx, |palette, window, cx| {
+                                palette.on_intent(intent, window, cx);
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                 }
             }
         });

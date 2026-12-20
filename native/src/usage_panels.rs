@@ -625,36 +625,83 @@ impl UsagePanels {
         self.notify_if_changed(cx);
     }
 
+    /// Synchronous pre-reveal state: mark panels visible, recompute cached
+    /// loading/error views and publish them without scheduling any polling,
+    /// stats or clock tasks.
+    pub(crate) fn prepare_visible(&mut self, cx: &mut Context<Self>) {
+        if self.palette_visible {
+            return;
+        }
+        self.palette_visible = true;
+        self.now = self.session.now_ms();
+        if self.visibility.claude {
+            self.claude_generation = self.claude_generation.wrapping_add(1);
+            self.claude_task = None;
+            self.claude_in_flight = false;
+            self.claude_loading = self.now >= self.session.claude_next_allowed_at();
+        }
+        if self.visibility.codex {
+            self.codex_generation = self.codex_generation.wrapping_add(1);
+            self.codex_task = None;
+            self.codex_in_flight = false;
+            if self.now < self.session.codex_next_allowed_at() {
+                self.codex_loading = false;
+            } else {
+                self.session.begin_codex_refresh();
+                self.codex_loading = true;
+            }
+        }
+        if self.visibility.antigravity {
+            self.antigravity_generation = self.antigravity_generation.wrapping_add(1);
+            self.antigravity_task = None;
+            self.antigravity_in_flight = false;
+            self.antigravity_loading = self.now >= self.session.antigravity_next_allowed_at();
+        }
+        if self.visibility.system_stats {
+            self.stats_generation = self.stats_generation.wrapping_add(1);
+            self.stats_task = None;
+        }
+        self.notify_if_changed(cx);
+    }
+
+    /// Start the background work for a palette that was prepared by
+    /// [`Self::prepare_visible`]: due usage fetches, stats sampling and the
+    /// next displayed countdown wake.
+    pub(crate) fn start_polling(&mut self, cx: &mut Context<Self>) {
+        if !self.palette_visible {
+            return;
+        }
+        if self.visibility.claude && self.claude_loading && !self.claude_in_flight {
+            self.spawn_claude_fetch(self.claude_generation, cx);
+        }
+        if self.visibility.codex && self.codex_loading && !self.codex_in_flight {
+            self.spawn_codex_fetch(self.codex_generation, cx);
+        }
+        if self.visibility.antigravity && self.antigravity_loading && !self.antigravity_in_flight {
+            self.spawn_antigravity_fetch(self.antigravity_generation, cx);
+        }
+        if self.visibility.system_stats && self.stats_task.is_none() {
+            self.activate_stats(cx);
+        }
+        self.reschedule_clock(cx);
+    }
+
     pub fn set_palette_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.palette_visible == visible {
             return;
         }
-        self.palette_visible = visible;
         if visible {
-            self.now = self.session.now_ms();
-            if self.visibility.claude {
-                self.activate_claude(cx);
-            }
-            if self.visibility.codex {
-                self.activate_codex(cx);
-            }
-            if self.visibility.antigravity {
-                self.activate_antigravity(cx);
-            }
-            if self.visibility.system_stats {
-                self.activate_stats(cx);
-            }
-        } else {
-            self.deactivate_claude();
-            self.deactivate_codex();
-            self.deactivate_antigravity();
-            self.deactivate_stats();
-            self.cancel_clock();
+            self.prepare_visible(cx);
+            self.start_polling(cx);
+            return;
         }
+        self.palette_visible = false;
+        self.deactivate_claude();
+        self.deactivate_codex();
+        self.deactivate_antigravity();
+        self.deactivate_stats();
+        self.cancel_clock();
         self.notify_if_changed(cx);
-        if visible {
-            self.reschedule_clock(cx);
-        }
     }
 
     /// Render synthetic system stats without spawning the polling worker.
@@ -960,6 +1007,10 @@ impl UsagePanels {
             self.claude_loading = false;
             return;
         }
+        self.spawn_claude_fetch(generation, cx);
+    }
+
+    fn spawn_claude_fetch(&mut self, generation: u64, cx: &mut Context<Self>) {
         self.claude_loading = true;
         self.claude_in_flight = true;
         let context = self.session.context().clone();
@@ -1016,6 +1067,10 @@ impl UsagePanels {
             return;
         }
         self.session.begin_codex_refresh();
+        self.spawn_codex_fetch(generation, cx);
+    }
+
+    fn spawn_codex_fetch(&mut self, generation: u64, cx: &mut Context<Self>) {
         self.codex_loading = true;
         self.codex_in_flight = true;
         let context = self.session.context().clone();
@@ -1070,6 +1125,10 @@ impl UsagePanels {
             self.antigravity_loading = false;
             return;
         }
+        self.spawn_antigravity_fetch(generation, cx);
+    }
+
+    fn spawn_antigravity_fetch(&mut self, generation: u64, cx: &mut Context<Self>) {
         self.antigravity_loading = true;
         self.antigravity_in_flight = true;
         let context = self.session.context().clone();

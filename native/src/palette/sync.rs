@@ -102,9 +102,9 @@ impl Palette {
         perf::mark(Mark::Adopt, vm.rows.len() as i64, vm.selected_index as i64);
         let composing = self.input.read(cx).composing();
         if !composing {
-            // While hidden, the input can already hold text typed between the
-            // hotkey showing the window and the `Shown` intent. `begin_show`
-            // adopts it, so a late catalog event must not clear it first.
+            // While hidden, the input can already hold text typed before a
+            // deferred Toggle runs. Preparing the open adopts it, so a late
+            // catalog event must not clear it first.
             if self.visible && self.input.read(cx).query() != self.state.query {
                 let query = self.state.query.clone();
                 self.input

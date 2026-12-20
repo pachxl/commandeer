@@ -352,7 +352,7 @@ fn stationary_pointer_does_not_steal_keyboard_selection(cx: &mut TestAppContext)
     assert_eq!(world.view(cx, |palette| palette.state.selected_index), 2);
     world.intents.try_send(PaletteIntent::Toggle).unwrap();
     world.wait_until(cx, |palette| !palette.visible);
-    world.intents.try_send(PaletteIntent::Shown(None)).unwrap();
+    world.intents.try_send(PaletteIntent::Toggle).unwrap();
     world.wait_until(cx, |palette| palette.visible);
     world.draw(cx);
     assert_eq!(world.view(cx, |palette| palette.state.selected_index), 0);
@@ -661,7 +661,7 @@ fn equal_view_model_is_still_adopted_when_the_step_or_query_changed(cx: &mut Tes
 }
 
 #[gpui::test]
-fn fast_typing_before_shown_keeps_every_character_once(cx: &mut TestAppContext) {
+fn fast_typing_before_open_keeps_every_character_once(cx: &mut TestAppContext) {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let (world, cx) = open_world(
         cx,
@@ -677,7 +677,6 @@ fn fast_typing_before_shown_keeps_every_character_once(cx: &mut TestAppContext) 
             .find("script:C:/synthetic/alpha.ps1")
             .is_some()
     });
-    world.view(cx, |palette| palette.runtime.set_pending_show(None));
     cx.update(|window, cx| {
         world.palette.update(cx, |palette, cx| {
             for ch in ["a", "l", "p"] {
@@ -688,7 +687,7 @@ fn fast_typing_before_shown_keeps_every_character_once(cx: &mut TestAppContext) 
         });
     });
     assert!(!world.view(cx, |palette| palette.visible));
-    world.intents.try_send(PaletteIntent::Shown(None)).unwrap();
+    world.intents.try_send(PaletteIntent::Toggle).unwrap();
     world.wait_until(cx, |palette| {
         palette.visible && palette.state.query == "alp"
     });
@@ -714,7 +713,7 @@ fn fast_typing_before_shown_keeps_every_character_once(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-fn catalog_event_before_shown_keeps_text_typed_early(cx: &mut TestAppContext) {
+fn catalog_event_before_open_keeps_text_typed_early(cx: &mut TestAppContext) {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let (world, cx) = open_world(cx, vec![script("Alpha", "C:/synthetic/alpha.ps1")]);
     cx.update(|window, cx| {
@@ -722,10 +721,13 @@ fn catalog_event_before_shown_keeps_text_typed_early(cx: &mut TestAppContext) {
             palette.input.update(cx, |input, cx| {
                 input.replace_text_in_range(None, "alp", window, cx);
             });
-            // A catalog refresh lands before the `Shown` intent.
+            // A catalog refresh lands before the deferred Toggle runs.
             palette.sync_ui(window, cx);
-            palette.begin_show(None, window, cx);
         });
+    });
+    world.intents.try_send(PaletteIntent::Toggle).unwrap();
+    world.wait_until(cx, |palette| {
+        palette.visible && palette.state.query == "alp"
     });
     world.draw(cx);
     assert_eq!(world.view(cx, |palette| palette.state.query.clone()), "alp");
@@ -756,7 +758,7 @@ fn previous_session_text_never_leaks_into_next(cx: &mut TestAppContext) {
     assert_eq!(input_query, "");
     assert_eq!(world.view(cx, |palette| palette.state.query.clone()), "");
 
-    // Pre-Shown text in the next session starts from a clean input.
+    // Text typed while hidden before the deferred Toggle is adopted.
     cx.update(|window, cx| {
         world.palette.update(cx, |palette, cx| {
             palette.input.update(cx, |input, cx| {
@@ -765,7 +767,7 @@ fn previous_session_text_never_leaks_into_next(cx: &mut TestAppContext) {
         });
     });
     assert!(!world.view(cx, |palette| palette.visible));
-    world.intents.try_send(PaletteIntent::Shown(None)).unwrap();
+    world.intents.try_send(PaletteIntent::Toggle).unwrap();
     world.wait_until(cx, |palette| palette.visible && palette.state.query == "x");
     world.draw(cx);
     let input_query = cx.read(|app| world.palette.read(app).input.read(app).query().to_owned());

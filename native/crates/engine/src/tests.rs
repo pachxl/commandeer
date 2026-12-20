@@ -1246,6 +1246,46 @@ fn rates_retry_after_failure_and_reload_once_per_day() {
 }
 
 #[test]
+fn prepare_palette_open_clears_folder_before_deferred_capture() {
+    struct DeferredFiles {
+        captures: Mutex<Vec<Option<isize>>>,
+    }
+    impl FileSearchBackend for DeferredFiles {
+        fn indexed(&self, _: &str) -> Option<Result<Vec<PaletteItem>, String>> {
+            None
+        }
+        fn global(&self, _: &str) -> Result<Vec<PaletteItem>, String> {
+            Ok(Vec::new())
+        }
+        fn capture_folder(&self, hwnd: Option<isize>) {
+            self.captures.lock().unwrap().push(hwnd);
+        }
+        fn list_folder(&self) -> Result<Vec<PaletteItem>, String> {
+            Err("No File Explorer folder is focused".into())
+        }
+    }
+    let world = World::new();
+    let files = Arc::new(DeferredFiles {
+        captures: Mutex::new(Vec::new()),
+    });
+    let mut services = world.services();
+    services.files = files.clone();
+    let harness = Harness::new(services);
+    harness.engine.prepare_palette_open();
+    assert_eq!(
+        files.captures.lock().unwrap().as_slice(),
+        &[None],
+        "pre-reveal preparation clears stale folders without resolving a window"
+    );
+    harness.engine.palette_shown(Some(42));
+    assert_eq!(
+        files.captures.lock().unwrap().as_slice(),
+        &[None, Some(42)],
+        "post-reveal show captures the foreground window saved before reveal"
+    );
+}
+
+#[test]
 fn palette_show_refreshes_catalog_and_visible_inline_scripts_only() {
     let world = World::new();
     world.scripts.scripts.lock().unwrap().push(ScriptInfo {

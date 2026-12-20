@@ -175,7 +175,7 @@ pub fn start(
             .await
             .inspect_err(|error| eprintln!("Screenshot overlay: {error:#}"))
             .ok();
-        let runtime = Arc::new(RuntimeShared::new(scale));
+        let runtime = Arc::new(RuntimeShared::new());
         let auto_hide = AutoHidePolicy::from_process_env();
 
         let startup_notice = matches!(
@@ -204,6 +204,7 @@ pub fn start(
             os_shell: true,
             auto_hide,
             native_open: None,
+            stats_source: None,
         };
         let dimensions = size(px(shell::WIDTH as f32), px(230.0));
         let bounds = cx.update(|cx| Bounds::centered(None, dimensions, cx));
