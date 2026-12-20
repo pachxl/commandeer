@@ -169,6 +169,153 @@ Across 25 warmed samples, SQLite FTS measured p95 0.69 ms, short-query LIKE
 measured p95 0.86 ms, and the active-folder listing measured p95 2.81 ms.
 The synthetic trace measures each service operation in isolation.
 
+## Performance overhaul: live measurements and decisions (2026-12-20)
+
+Windows 11, 280 Hz display, release builds on a synthetic profile. Baseline is
+commit `063175e` with trace marks but no optimisations; final is the current
+branch tip. Runs alternated build order. Raw evidence is local traces (not
+committed); reproduce with the [bench README](../native/bench/README.md).
+
+### Live measurements, 5,000 commands
+
+Two before/after pairs, consistent:
+
+| Metric                    | Before     | After        |
+| ------------------------- | ---------- | ------------ |
+| Query input -> frame p50  | 4.7–6.5 ms | 2.0–2.7 ms   |
+| Query input -> frame p95  | 6.9–8.1 ms | 4.0–4.6 ms   |
+| Query input -> frame p99  | 7.2–8.2 ms | 4.3–5.0 ms   |
+| Ranking p95               | 2.3–3.9 ms | 0.4–0.55 ms  |
+| Hotkey -> first frame p50 | 7.3 ms     | 4.9 ms       |
+| Hotkey -> first frame p95 | 23–24 ms   | 9.3–9.9 ms   |
+| Work per run: rank calls  | baseline   | -30% to -67% |
+| Work per run: row builds  | baseline   | -35% to -73% |
+
+| Query input -> frame p50 by trial | Before | After  |
+| --------------------------------- | ------ | ------ |
+| `open-type`                       | 6.5 ms | 2.7 ms |
+| `typing`                          | 4.8 ms | 2.0 ms |
+| `navigation`                      | 5.3 ms | 2.5 ms |
+| `churn`                           | 5.5 ms | 2.3 ms |
+
+Geometry and resources:
+
+| Measure                             | Before  | After   |
+| ----------------------------------- | ------- | ------- |
+| Same-size native writes in `typing` | 10      | 1       |
+| Height changes while opening        | —       | 0       |
+| Hidden idle (4.3 s) trace events    | 0       | 0       |
+| Hidden idle CPU                     | ~0      | ~0      |
+| Threads                             | 39–40   | 42      |
+| Private bytes, 5,000 commands       | ~98 MB  | ~106 MB |
+| Private bytes, 20,000 commands      | ~211 MB | ~246 MB |
+
+The one remaining same-size write in `typing` is an open item (target zero). An
+intermediate build regressed to 54 height changes while opening because the
+detail preview landed after reveal; fixed with a 16-entry detail cache
+(`DETAIL_CACHE_CAPACITY`) kept across hide plus a 6 ms bounded off-thread
+preload (`DETAIL_PRELOAD_BUDGET` in [sync.rs](../native/src/palette/sync.rs)),
+and usage panels reserve a minimum height so data arriving never resizes. Typing
+now shrinks/grows the window to fit results at the shrink deadline
+(`SHRINK_DEBOUNCE` = 100 ms in
+[layout_calc.rs](../native/src/palette/layout_calc.rs)); baseline never shrank
+during typing because repaints kept restarting the 100 ms shrink timer, the bug
+the plan describes. Hidden idle (4.3 s) had no trace events and ~0 CPU in both
+builds. Memory growth above comes from prepared ranking caches and is a
+trade-off to watch.
+
+### Live measurements, 20,000 commands
+
+One before/after pair:
+
+| Metric                           | Before  | After  |
+| -------------------------------- | ------- | ------ |
+| Query -> frame p50 (`open-type`) | 15.2 ms | 4.0 ms |
+| Query -> frame p95 (`typing`)    | 15.6 ms | 5.0 ms |
+| Ranking p95                      | 13.7 ms | 1.5 ms |
+| Hotkey -> first frame p95        | 60 ms   | 16 ms  |
+
+### Headless benchmarks
+
+Earlier in the overhaul:
+
+| Benchmark                             | Before   | After    |
+| ------------------------------------- | -------- | -------- |
+| 5,000-command view model median       | 6.54 ms  | 0.48 ms  |
+| 5,000-command view model p95          | 11.3 ms  | 2.0 ms   |
+| Provider result p50                   | 150.6 ms | 0.098 ms |
+| Indexed `@find`                       | 17 ms    | 0.74 ms  |
+| 20,000-bookmark `ht` search p95       | 20.7 ms  | 1.05 ms  |
+| UI search during bookmark publish p95 | 2.52 ms  | 0.56 ms  |
+| `prepare_open` p95                    | —        | 0.032 ms |
+| `finish_open` p95                     | —        | 0.038 ms |
+
+### Report metric caveats
+
+- `KeyInput -> RenderEnd` p95 shows ~9.4 ms in the final build. It is an
+  artefact: the harness sends Ctrl+A then waits 8 ms before typing; select-all
+  no longer causes a palette render, so the report pairs it with the next
+  character's render.
+- `Show -> Frame` changed meaning because the `Show` mark moved earlier in the
+  open sequence; compare `Hotkey -> first Frame` instead.
+- Frame "long gaps" while active are expected because frames are only produced
+  on change.
+
+### Decisions
+
+- Plan D (move ranking off the UI thread): not needed; 20,000-command ranking p95
+  is 1.5–1.8 ms live.
+- Plan E (alternate stable native window host): not justified; no resize stalls,
+  same-size writes ~0.
+- Plan F (motion): stays off; no visible bottom-edge jump remains.
+- GPUI patch for hidden vsync wakeups: not needed; hidden idle shows no work.
+
+Current constants (verified in source): `PROVIDER_DEBOUNCE_MS = 0` and
+`FIND_DEBOUNCE_MS = 50` in
+[palette.rs](../native/crates/core/src/palette.rs); `SPINNER_SHOW_DELAY = 120 ms`
+and `SPINNER_MAX_FPS = 30` in [icons.rs](../native/src/views/icons.rs);
+`SHRINK_DEBOUNCE = 100 ms` in
+[layout_calc.rs](../native/src/palette/layout_calc.rs);
+`DETAIL_PRELOAD_BUDGET = 6 ms` in [sync.rs](../native/src/palette/sync.rs);
+`DETAIL_CACHE_CAPACITY = 16` in
+[detail.rs](../native/src/palette/detail.rs).
+
+### Correctness fixes after independent review
+
+- Keyboard and pointer activation run exactly the painted row and command: view
+  models carry provider snapshots, and the action panel pins its target.
+- Input drag ranges are cancelled on every edit.
+- Snapshot refresh races and lost wakeups fixed.
+- Explorer captures guarded with a generation.
+- Superseded `@find` requests retired.
+- Late currency-rate refreshes applied.
+- `HotkeyBridge` no longer uses `unsafe Send`.
+- Rollback hides first and restores focus only if the user has not moved on.
+- Obsolete icon batches cache quietly.
+- Bookmark publication compares fingerprints off-lock.
+
+### Harness fixes
+
+- Tolerate the transient no-foreground gap after hide.
+- Accept any synthetic `bkt` row before Enter (fuzzy matching ranks rows 1–50);
+  the marker check still proves the selected script ran.
+- Markdown report number formatting fixed.
+
+### Known issues and hardware checks
+
+- One same-size write remains in `typing`.
+- Memory growth from prepared ranking caches (above).
+- `commandeer-services`
+  `persistence::tests::concurrent_writes_to_one_path_are_serialized` is a
+  load-sensitive flake: fails rarely under full-workspace load, passes alone;
+  the crate is untouched by the overhaul.
+- Not yet checked on real hardware: first-frame visual correctness by eye,
+  foreground-denied rollback, `WM_CHAR` ordering under load, IME composition,
+  DPI changes and moving between monitors, screen-reader speech, global hotkey
+  path after the `HotkeyBridge` change, pointer double-click-and-type drag.
+- Shrink-hold alternatives (immediate, one frame, 24 ms, 40 ms) not yet compared
+  by eye.
+
 ## Shared build cache
 
 Cargo identifies workspace crates by relative path. Worktrees that share one
