@@ -226,7 +226,7 @@ impl Render for Overlay {
                             .text_color(css_rgba(255, 255, 255, 0.55))
                             .whitespace_nowrap()
                             .child(
-                                "draw with the mouse · Enter to copy · hold Alt to pick a colour",
+                                "draw with the mouse · Enter or Ctrl+C to copy · hold Alt to pick a colour",
                             ),
                     )
             }))

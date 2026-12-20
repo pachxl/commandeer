@@ -507,13 +507,20 @@ impl Overlay {
     }
 }
 
-pub fn open(cx: &mut App) -> Task<anyhow::Result<WindowHandle<Overlay>>> {
-    cx.bind_keys([
+/// Overlay key bindings. Ctrl+C finishes exactly like Enter: it copies the
+/// annotated region (or the Alt-picked colour), saves it and dismisses.
+pub(crate) fn key_bindings() -> [KeyBinding; 5] {
+    [
         KeyBinding::new("escape", Cancel, Some("Screenshot")),
         KeyBinding::new("backspace", Undo, Some("Screenshot")),
         KeyBinding::new("ctrl-z", Undo, Some("Screenshot")),
         KeyBinding::new("enter", Finish, Some("Screenshot")),
-    ]);
+        KeyBinding::new("ctrl-c", Finish, Some("Screenshot")),
+    ]
+}
+
+pub fn open(cx: &mut App) -> Task<anyhow::Result<WindowHandle<Overlay>>> {
+    cx.bind_keys(key_bindings());
     cx.open_window(
         WindowOptions {
             kind: WindowKind::PopUp,

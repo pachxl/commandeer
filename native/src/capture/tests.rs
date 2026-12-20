@@ -245,6 +245,28 @@ fn finish_hides_before_save_and_double_enter_saves_once() {
 }
 
 #[test]
+fn ctrl_c_copies_the_selection_and_dismisses_like_enter() {
+    let mut cx = TestAppContext::single();
+    cx.update(|cx| cx.bind_keys(super::key_bindings()));
+    let queue = SaveQueue::new(vec![Ok(PathBuf::from("C:/synthetic/ctrl-c.png"))]);
+    let (overlay, mut visual) = open_overlay(&mut cx, synthetic_frame(800, 600), &queue);
+
+    // Before a region is selected Ctrl+C does nothing.
+    visual.simulate_keystrokes("ctrl-c");
+    visual.run_until_parked();
+    assert!(queue.jobs().is_empty());
+    assert!(frame_present(&overlay, &mut visual));
+
+    drag(&mut visual, p(100., 100.), p(300., 200.));
+    visual.simulate_keystrokes("ctrl-c");
+    assert!(!frame_present(&overlay, &mut visual));
+    visual.run_until_parked();
+    let jobs = queue.jobs();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].copy_color.is_none());
+}
+
+#[test]
 fn save_failure_restores_state_enter_retries_with_picked_colour_and_escape_cancels() {
     let mut cx = TestAppContext::single();
     let queue = SaveQueue::new(vec![
