@@ -242,6 +242,15 @@ impl Palette {
         painted
     }
 
+    fn with_panel_provider_snapshots(&self, vm: Rc<ViewModel>) -> Rc<ViewModel> {
+        match self.action_panel_snapshot.as_ref() {
+            Some(snapshot) => {
+                with_provider_snapshots(vm, &snapshot.provider_commands, &snapshot.provider_results)
+            }
+            None => vm,
+        }
+    }
+
     fn dispatch_key_event(
         &mut self,
         mut key_event: KeyEvent,
@@ -257,12 +266,8 @@ impl Palette {
         } else {
             Rc::clone(&self.shown_vm)
         };
-        if panel_was_open && let Some(snapshot) = self.action_panel_snapshot.as_ref() {
-            shown = with_provider_snapshots(
-                shown,
-                &snapshot.provider_commands,
-                &snapshot.provider_results,
-            );
+        if panel_was_open {
+            shown = self.with_panel_provider_snapshots(shown);
         }
         if matches!(key_event.key, Key::PageUp | Key::PageDown) {
             let (page_size, grid_columns) = self.keyboard_page_size(&shown, window);
@@ -289,8 +294,35 @@ impl Palette {
             }
             return false;
         }
-        let next_vm = result.view_model;
-        if consumes_selection && self.state.selected_index != next_vm.selected_index {
+        self.commit_dispatch(
+            result.view_model,
+            &shown,
+            panel_was_open,
+            consumes_selection,
+            keyboard_navigation,
+            previous_selection,
+            window,
+            cx,
+        );
+        true
+    }
+
+    /// Shared adoption path for keyboard and pointer dispatches: keep the
+    /// painted selection invariant, pin the action panel provider snapshot,
+    /// and skip work when the resulting view model changes nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_dispatch(
+        &mut self,
+        next_vm: ViewModel,
+        shown: &ViewModel,
+        panel_was_open: bool,
+        sync_selection: bool,
+        keyboard_navigation: bool,
+        previous_selection: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if sync_selection && self.state.selected_index != next_vm.selected_index {
             self.state.selected_index = next_vm.selected_index;
             self.state.view_generation = self.state.view_generation.wrapping_add(1);
         }
@@ -306,7 +338,7 @@ impl Palette {
         }
         if self.already_shows(&next_vm, cx) {
             self.shown_vm = Rc::clone(&self.vm);
-            return true;
+            return;
         }
         if keyboard_navigation && next_vm.selected_index != previous_selection {
             self.note_keyboard_selection();
@@ -316,7 +348,6 @@ impl Palette {
         self.shown_vm = vm;
         self.sync_ui(window, cx);
         self.request_paint(window, cx);
-        true
     }
 
     pub(crate) fn record_pointer_position(&mut self, position: Point<Pixels>) {
@@ -366,11 +397,16 @@ impl Palette {
         let result = self
             .engine
             .handle_key(&mut self.state, KeyEvent::new(Key::Enter), &shown);
-        let vm = Rc::new(result.view_model);
-        self.vm = Rc::clone(&vm);
-        self.shown_vm = vm;
-        self.sync_ui(window, cx);
-        self.request_paint(window, cx);
+        self.commit_dispatch(
+            result.view_model,
+            &shown,
+            false,
+            false,
+            false,
+            0,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn on_row_hover(
@@ -426,14 +462,17 @@ impl Palette {
             .selected_item
             .as_ref()
             .map(|item| item.id.clone());
-        self.apply_user_action(
+        let panel_was_open = self.state.action_panel.open;
+        let shown = self.with_panel_provider_snapshots(Rc::clone(&self.rendered_vm));
+        let next_vm = self.engine.handle_action(
+            &mut self.state,
             PaletteAction::ActivateAction {
                 index,
                 selected_item_id,
             },
-            window,
-            cx,
+            &shown,
         );
+        self.commit_dispatch(next_vm, &shown, panel_was_open, false, false, 0, window, cx);
     }
 
     pub(crate) fn on_action_hover(

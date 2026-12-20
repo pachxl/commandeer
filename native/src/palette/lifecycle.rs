@@ -468,7 +468,9 @@ impl Palette {
         );
         let vm = Rc::new(vm);
         self.vm = Rc::clone(&vm);
-        self.shown_vm = vm;
+        self.shown_vm = Rc::clone(&vm);
+        self.rendered_vm = vm;
+        self.action_panel_snapshot = None;
         let placeholder = self.vm.placeholder.clone();
         self.last_placeholder = placeholder.clone();
         self.input.update(cx, |input, cx| {

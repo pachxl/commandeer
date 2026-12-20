@@ -1,5 +1,7 @@
 //! Palette keyboard, pointer, form and slider flow tests.
 
+use std::sync::Arc;
+
 use commandeer_core::palette::{
     CacheKey, CommandSource, ConfirmOptions, ItemPayload, PaletteAction,
 };
@@ -181,14 +183,62 @@ fn process(pid: u32, name: &str) -> ProcessInfo {
     }
 }
 
+fn process_mb(pid: u32, name: &str, memory_mb: u64) -> ProcessInfo {
+    ProcessInfo {
+        memory_bytes: memory_mb * 1024 * 1024,
+        ..process(pid, name)
+    }
+}
+
 fn process_kill_pids(vm: &ViewModel) -> Option<Vec<u32>> {
+    process_kill_pids_for(vm, "process:kill:demo")
+}
+
+fn process_kill_pids_for(vm: &ViewModel, id: &str) -> Option<Vec<u32>> {
     vm.provider_results
         .iter()
-        .find(|command| command.id == "process:kill:demo")
+        .find(|command| command.id == id)
         .and_then(|command| match &command.action {
             Some(CommandAction::KillProcess { pids, .. }) => Some(pids.clone()),
             _ => None,
         })
+}
+
+/// Publish new provider results through a scratch state so the palette's open
+/// action panel and its pinned snapshot stay untouched.
+fn refresh_engine_provider_results_only(
+    world: &World,
+    cx: &mut VisualTestContext,
+    query: &str,
+    ready: impl Fn(&ViewModel) -> bool,
+) {
+    cx.update(|_, cx| {
+        world.palette.update(cx, |palette, _| {
+            palette.engine.palette_shown(None);
+            let mut scratch = commandeer_core::palette::initial_state();
+            let _ = palette.engine.apply_action(
+                &mut scratch,
+                PaletteAction::SetQuery {
+                    query: query.to_owned(),
+                },
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let _ = palette
+                    .engine
+                    .apply_action(&mut scratch, PaletteAction::RefreshProviderSearch);
+                let vm = palette.engine.view_model(&scratch);
+                if ready(&vm) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "provider result refresh did not apply"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+    });
 }
 
 /// Trigger a background process snapshot refresh and apply its provider
@@ -413,6 +463,170 @@ fn ctrl_k_before_paint_opens_actions_for_painted_command(cx: &mut TestAppContext
     let processes = world.processes.clone();
     world.wait_until(cx, |_| !processes.killed.lock().unwrap().is_empty());
     assert_eq!(processes.killed.lock().unwrap().as_slice(), &[1]);
+}
+
+#[gpui::test]
+fn action_click_runs_painted_provider_snapshot_not_latest_search(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    open_painted_process_row(&world, cx, vec![process(1, "demo")]);
+    cx.simulate_keystrokes("ctrl-k");
+    world.draw(cx);
+    assert!(world.view(cx, |palette| {
+        palette
+            .vm
+            .action_panel
+            .as_ref()
+            .is_some_and(|panel| panel.items.len() == 1)
+    }));
+
+    // A refresh changes the live provider result to PIDs 1 and 2 while the
+    // painted panel still holds the PID-1 snapshot.
+    world
+        .processes
+        .set(vec![process(1, "demo"), process(2, "demo")]);
+    refresh_engine_provider_results_only(&world, cx, "kill demo", |vm| {
+        process_kill_pids(vm) == Some(vec![1, 2])
+    });
+    assert_eq!(
+        world.view(cx, |palette| process_kill_pids(&palette.rendered_vm)),
+        Some(vec![1])
+    );
+    assert!(world.view(cx, |palette| {
+        palette.state.action_panel.open && palette.action_panel_snapshot.is_some()
+    }));
+
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.on_action_click(0, window, cx);
+        });
+    });
+    let processes = world.processes.clone();
+    world.wait_until(cx, |_| !processes.killed.lock().unwrap().is_empty());
+    assert_eq!(processes.killed.lock().unwrap().as_slice(), &[1]);
+}
+
+fn open_two_process_rows(world: &World, cx: &mut VisualTestContext) {
+    world
+        .processes
+        .set(vec![process_mb(1, "demo", 2), process_mb(2, "delta", 1)]);
+    world.show(cx);
+    cx.simulate_input("kill de");
+    world.wait_until(cx, |palette| {
+        process_kill_pids_for(&palette.vm, "process:kill:demo") == Some(vec![1])
+            && process_kill_pids_for(&palette.vm, "process:kill:delta") == Some(vec![2])
+            && palette
+                .vm
+                .selected_item
+                .as_ref()
+                .is_some_and(|item| item.id.as_str() == "process:kill:demo")
+    });
+    world.settle(cx);
+    world.draw(cx);
+}
+
+/// Open actions for process demo (PID 1), then adopt an async view model that
+/// has removed demo and selected delta (PID 2) while the panel stays open.
+fn move_action_panel_to_other_selected_row(world: &World, cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("ctrl-k");
+    world.draw(cx);
+    assert_eq!(
+        world.view(cx, |palette| palette
+            .state
+            .action_panel
+            .target_item
+            .as_ref()
+            .map(|item| item.id.as_str().to_owned())),
+        Some("process:kill:demo".to_owned())
+    );
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            let mut next = (*palette.vm).clone();
+            let rows: Vec<_> = next
+                .rows
+                .iter()
+                .filter(|row| row.item.id.as_str() == "process:kill:delta")
+                .cloned()
+                .collect();
+            assert_eq!(rows.len(), 1);
+            next.rows = Arc::new(rows);
+            next.total_matches = 1;
+            next.selected_index = 0;
+            next.selected_item = Some(next.rows[0].item.clone());
+            palette.adopt_async_vm(next, window, cx);
+        });
+    });
+    world.draw(cx);
+    assert!(world.view(cx, |palette| {
+        palette.state.action_panel.open && palette.rendered_vm.action_panel.is_some()
+    }));
+    assert_eq!(
+        world.view(cx, |palette| palette
+            .rendered_vm
+            .selected_item
+            .as_ref()
+            .map(|item| item.id.as_str().to_owned())),
+        Some("process:kill:delta".to_owned())
+    );
+}
+
+#[gpui::test]
+fn action_panel_enter_stays_on_pinned_target_after_selection_moves(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    open_two_process_rows(&world, cx);
+    move_action_panel_to_other_selected_row(&world, cx);
+
+    cx.simulate_keystrokes("enter");
+    let processes = world.processes.clone();
+    world.wait_until(cx, |_| !processes.killed.lock().unwrap().is_empty());
+    assert_eq!(processes.killed.lock().unwrap().as_slice(), &[1]);
+}
+
+#[gpui::test]
+fn action_panel_click_stays_on_pinned_target_after_selection_moves(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    open_two_process_rows(&world, cx);
+    move_action_panel_to_other_selected_row(&world, cx);
+
+    let row = cx
+        .debug_bounds("action-row-0")
+        .expect("action panel row painted");
+    cx.simulate_click(row.center(), Modifiers::default());
+    let processes = world.processes.clone();
+    world.wait_until(cx, |_| !processes.killed.lock().unwrap().is_empty());
+    assert_eq!(processes.killed.lock().unwrap().as_slice(), &[1]);
+}
+
+#[gpui::test]
+fn hide_reset_clears_rendered_provider_snapshot_and_action_panel_snapshot(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    open_painted_process_row(&world, cx, vec![process(1, "demo")]);
+    cx.simulate_keystrokes("ctrl-k");
+    world.draw(cx);
+    assert!(world.view(cx, |palette| palette.action_panel_snapshot.is_some()));
+    assert_eq!(
+        world.view(cx, |palette| process_kill_pids(&palette.rendered_vm)),
+        Some(vec![1])
+    );
+
+    world.intents.try_send(PaletteIntent::Toggle).unwrap();
+    world.wait_until(cx, |palette| !palette.visible);
+    let (snapshot, rendered_pids, vm_pids) = world.view(cx, |palette| {
+        (
+            palette.action_panel_snapshot.is_some(),
+            process_kill_pids(&palette.rendered_vm),
+            process_kill_pids(&palette.vm),
+        )
+    });
+    assert!(!snapshot, "hide left the action panel snapshot populated");
+    assert!(
+        rendered_pids.is_none(),
+        "hide left the previous provider snapshot on rendered_vm"
+    );
+    assert!(vm_pids.is_none());
 }
 
 #[gpui::test]

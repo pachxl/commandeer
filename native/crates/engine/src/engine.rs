@@ -525,6 +525,9 @@ pub struct KeyResult {
 struct EffectContext {
     provider_results: Option<Arc<Vec<Arc<ProviderCommand>>>>,
     painted_rows: Option<Arc<Vec<ViewModelRow>>>,
+    /// The target pinned by an open action panel, captured before the panel is
+    /// closed by its own activation effect.
+    action_panel_target: Option<PaletteItem>,
 }
 
 impl EffectContext {
@@ -532,7 +535,13 @@ impl EffectContext {
         Self {
             provider_results: Some(Arc::clone(&shown.provider_results)),
             painted_rows: Some(Arc::clone(&shown.rows)),
+            action_panel_target: None,
         }
+    }
+
+    fn with_action_panel_target(mut self, target: Option<PaletteItem>) -> Self {
+        self.action_panel_target = target;
+        self
     }
 
     fn provider_results(&self) -> Option<&[Arc<ProviderCommand>]> {
@@ -735,6 +744,7 @@ impl Engine {
         event: KeyEvent,
         shown: &ViewModel,
     ) -> KeyResult {
+        let action_panel_target = state.action_panel.target_item.clone();
         let mut action_items = Vec::new();
         if event.ctrl
             && let Key::Character(character) = event.key
@@ -758,14 +768,38 @@ impl Engine {
             view = view.with_live_preview(preview);
         }
         let outcome = state.handle_key(event, &view);
-        let context = EffectContext::from_shown(shown);
         let view_model =
-            self.shared
-                .dispatch_effects_mut(outcome.effects, state, None, Some(&context));
+            self.dispatch_with_shown(outcome.effects, state, shown, action_panel_target);
         KeyResult {
             handled: outcome.handled,
             view_model,
         }
+    }
+
+    /// Dispatch a direct palette action (pointer activation) against the same
+    /// painted snapshots and pinned action-panel target keyboard dispatch uses.
+    pub fn handle_action(
+        &self,
+        state: &mut PaletteState,
+        action: PaletteAction,
+        shown: &ViewModel,
+    ) -> ViewModel {
+        let action_panel_target = state.action_panel.target_item.clone();
+        let effects = state.apply(action);
+        self.dispatch_with_shown(effects, state, shown, action_panel_target)
+    }
+
+    fn dispatch_with_shown(
+        &self,
+        effects: Vec<Effect>,
+        state: &mut PaletteState,
+        shown: &ViewModel,
+        action_panel_target: Option<PaletteItem>,
+    ) -> ViewModel {
+        let context =
+            EffectContext::from_shown(shown).with_action_panel_target(action_panel_target);
+        self.shared
+            .dispatch_effects_mut(effects, state, None, Some(&context))
     }
 
     /// Submit a mounted form step with its collected field values. The
@@ -956,6 +990,14 @@ impl EngineShared {
             self.current_preview(state, rates.as_ref())
         };
         let last_command = self.last_command.read().unwrap_or_else(|e| e.into_inner());
+        // Clear stale provider results before projecting the view model so the
+        // returned snapshot never carries rows from an inactive provider query.
+        let root_provider_mode = state.current_step().is_none()
+            && state.at_mode().at_raw.is_none()
+            && !js_trim(&state.query).is_empty();
+        if state.provider_commands.is_empty() && !root_provider_mode {
+            self.clear_provider_results();
+        }
         let provider_results = self.provider_results();
         let mut cache = self.view_cache.lock().unwrap_or_else(|e| e.into_inner());
         compute_with_revisions(
@@ -1627,9 +1669,6 @@ impl EngineShared {
         let root_provider_mode = state.current_step().is_none()
             && state.at_mode().at_raw.is_none()
             && !js_trim(&state.query).is_empty();
-        if state.provider_commands.is_empty() && !root_provider_mode {
-            self.clear_provider_results();
-        }
         self.update_search_context(
             root_provider_mode.then(|| state.query.clone()),
             Arc::clone(&state.provider_commands),
@@ -2122,34 +2161,37 @@ impl EngineShared {
                         None => self.provider_results(),
                     };
                 let painted_rows = context.and_then(|context| context.painted_rows.as_ref());
-                let selected = selected_item_id.as_ref().and_then(|id| {
-                    painted_rows
-                        .and_then(|rows| {
-                            rows.iter()
-                                .find(|row| row.item.id == *id)
-                                .map(|row| row.item.clone())
-                        })
-                        .or_else(|| {
-                            let vm = self.view_model(state);
-                            vm.selected_item
-                                .as_ref()
-                                .filter(|item| item.id == *id)
-                                .cloned()
-                                .or_else(|| {
-                                    vm.rows
-                                        .iter()
-                                        .find(|row| row.item.id == *id)
-                                        .map(|row| row.item.clone())
-                                })
-                                .or_else(|| {
-                                    state
-                                        .item_cache
-                                        .values()
-                                        .flat_map(|items| items.iter())
-                                        .find(|item| item.id == *id)
-                                        .cloned()
-                                })
-                        })
+                let pinned_target = context.and_then(|context| context.action_panel_target.clone());
+                let selected = pinned_target.or_else(|| {
+                    selected_item_id.as_ref().and_then(|id| {
+                        painted_rows
+                            .and_then(|rows| {
+                                rows.iter()
+                                    .find(|row| row.item.id == *id)
+                                    .map(|row| row.item.clone())
+                            })
+                            .or_else(|| {
+                                let vm = self.view_model(state);
+                                vm.selected_item
+                                    .as_ref()
+                                    .filter(|item| item.id == *id)
+                                    .cloned()
+                                    .or_else(|| {
+                                        vm.rows
+                                            .iter()
+                                            .find(|row| row.item.id == *id)
+                                            .map(|row| row.item.clone())
+                                    })
+                                    .or_else(|| {
+                                        state
+                                            .item_cache
+                                            .values()
+                                            .flat_map(|items| items.iter())
+                                            .find(|item| item.id == *id)
+                                            .cloned()
+                                    })
+                            })
+                    })
                 });
                 let Some(item) = selected else {
                     return;
