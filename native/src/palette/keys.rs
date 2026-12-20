@@ -3,8 +3,9 @@
 //! except when the reducer owns a key (confirm, action panel, list navigation).
 //!
 //! Intentional scope notes compared with the Tauri reference:
-//! - No `PageUp`/`PageDown`/`Home`/`End` list navigation exists in the
-//!   reference or here; `Home`/`End` stay bound to the text input.
+//! - `PageUp`/`PageDown` move by one visible page in list and grid steps;
+//!   `Ctrl+Home`/`Ctrl+End` jump to the first/last row. Plain `Home`/`End`
+//!   stay bound to the text input.
 //! - Outside `FormView` there is no distinct `Shift+Enter` or `Ctrl+Enter`
 //!   binding; both normalize to `Enter`, matching the reference's
 //!   `e.key === 'Enter'` checks.
@@ -17,9 +18,16 @@ use commandeer_core::{
     palette::{Effect, Key, KeyEvent, PaletteAction, StepKind},
     perf::{self, Mark},
 };
+use commandeer_engine::ViewModel;
 use gpui::{Context, KeystrokeEvent, Pixels, Point, Window};
 
-use crate::palette::Palette;
+use crate::{
+    palette::Palette,
+    views::layout::{
+        GRID_COLUMNS, GRID_GAP, GRID_PADDING_Y, RESULT_ROW_HEIGHT, RESULTS_LIST_PADDING_Y,
+        ResultsLayout, palette_scale, results_list_height,
+    },
+};
 
 impl Palette {
     pub(crate) fn install_key_interceptor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -134,15 +142,27 @@ impl Palette {
 
     fn dispatch_key_event(
         &mut self,
-        key_event: KeyEvent,
+        mut key_event: KeyEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         perf::mark(Mark::KeyInput, 0, 0);
         let shown = Rc::clone(&self.shown_vm);
+        if matches!(key_event.key, Key::PageUp | Key::PageDown) {
+            let (page_size, grid_columns) = self.keyboard_page_size(&shown, window);
+            key_event.page_size = page_size;
+            key_event.grid_columns = grid_columns;
+        }
         let keyboard_navigation = matches!(
             key_event.key,
-            Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight
+            Key::ArrowUp
+                | Key::ArrowDown
+                | Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Home
+                | Key::End
         );
         let previous_selection = shown.selected_index;
         let result = self.engine.handle_key(&mut self.state, key_event, &shown);
@@ -341,11 +361,48 @@ impl Palette {
     fn action_panel_open(&self) -> bool {
         self.state.action_panel.open
     }
+
+    fn keyboard_page_size(&self, vm: &ViewModel, window: &Window) -> (usize, usize) {
+        let count = vm.rows.len().max(1);
+        if !vm.is_grid_step {
+            let inner =
+                (results_list_height(count) - 2.0 * RESULTS_LIST_PADDING_Y).max(RESULT_ROW_HEIGHT);
+            let rows = (inner / RESULT_ROW_HEIGHT).floor().max(1.0) as usize;
+            return (rows.min(count), 0);
+        }
+        let columns = match self.state.current_step().map(|step| &step.kind) {
+            Some(StepKind::Grid { columns }) => columns.unwrap_or(GRID_COLUMNS).max(1) as usize,
+            _ => GRID_COLUMNS as usize,
+        };
+        let ResultsLayout::Grid { cell_heights, .. } = &self.geometry.layout.results else {
+            return (1, columns);
+        };
+        let scale = palette_scale();
+        let content_height = self.geometry.results_height() * scale;
+        let non_results = (self.geometry.window_height as f32 - content_height).max(0.0);
+        let viewport_height = window.viewport_size().height.to_f64() as f32;
+        let visible_height = (viewport_height - non_results).min(content_height).max(0.0);
+        let gap = GRID_GAP * scale;
+        let mut remaining = visible_height - 2.0 * GRID_PADDING_Y * scale;
+        let mut rows = 0usize;
+        for chunk in cell_heights.chunks(columns) {
+            let row_height = chunk.iter().copied().fold(0.0f32, f32::max) * scale;
+            if rows == 0 || remaining >= row_height {
+                remaining -= row_height + gap;
+                rows += 1;
+            } else {
+                break;
+            }
+        }
+        let page_rows = rows.max(1).min(count.div_ceil(columns).max(1));
+        (page_rows * columns, columns)
+    }
 }
 
 fn map_keystroke(event: &KeystrokeEvent) -> Option<KeyEvent> {
     let keystroke = &event.keystroke;
     let key_name = keystroke.key.to_ascii_lowercase();
+    let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
     let key = match key_name.as_str() {
         "escape" | "esc" => Key::Escape,
         "enter" | "return" => Key::Enter,
@@ -355,6 +412,11 @@ fn map_keystroke(event: &KeystrokeEvent) -> Option<KeyEvent> {
         "down" | "downarrow" | "arrowdown" => Key::ArrowDown,
         "left" | "leftarrow" | "arrowleft" => Key::ArrowLeft,
         "right" | "rightarrow" | "arrowright" => Key::ArrowRight,
+        "pageup" | "page-up" => Key::PageUp,
+        "pagedown" | "page-down" => Key::PageDown,
+        "home" if ctrl => Key::Home,
+        "end" if ctrl => Key::End,
+        "home" | "end" => return None,
         "space" | " " => Key::Character(' '),
         "shift" | "control" | "ctrl" | "alt" | "option" | "platform" | "super" | "meta" | "win"
         | "cmd" | "command" | "function" | "fn" => return None,
@@ -372,6 +434,10 @@ fn map_keystroke(event: &KeystrokeEvent) -> Option<KeyEvent> {
             Key::Character(first)
         }
     };
-    let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
-    Some(KeyEvent { key, ctrl })
+    Some(KeyEvent {
+        key,
+        ctrl,
+        page_size: 1,
+        grid_columns: 0,
+    })
 }

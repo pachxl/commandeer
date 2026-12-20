@@ -3,14 +3,14 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, BoxShadow, Rgba, SharedString, div, ease_out_quint,
+    Animation, AnimationExt, AnyElement, BoxShadow, Rgba, Role, SharedString, div, ease_out_quint,
     prelude::*, relative, rgba,
 };
 
 use crate::views::layout::scaled_px as px;
 use crate::{
     theme::{FONT_FAMILY, PaletteTheme},
-    views::layout::ui_normal_line,
+    views::{a11y::polite_live_region, layout::ui_normal_line},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,12 +35,14 @@ fn kind_color(theme: &PaletteTheme, kind: ToastKind) -> Rgba {
     }
 }
 
-pub fn toasts(theme: &PaletteTheme, messages: &[ToastMessage]) -> AnyElement {
+pub fn toasts(theme: &PaletteTheme, messages: &[ToastMessage], a11y_active: bool) -> AnyElement {
     if messages.is_empty() {
         return div().into_any_element();
     }
     let mut container = div()
         .id("palette-toasts")
+        .role(Role::Group)
+        .aria_label("Notifications")
         .absolute()
         .top(px(8.))
         .left(px(0.))
@@ -52,7 +54,12 @@ pub fn toasts(theme: &PaletteTheme, messages: &[ToastMessage]) -> AnyElement {
         .px(px(12.));
     for message in messages {
         let color = kind_color(theme, message.kind);
+        let id = SharedString::from(format!("toast-{}", message.id));
+        let text = SharedString::from(message.message.as_str());
         let toast = div()
+            .id(id.clone())
+            .role(Role::Status)
+            .aria_label(text.clone())
             .px(px(12.))
             .py(px(6.))
             .rounded(px(6.))
@@ -70,17 +77,17 @@ pub fn toasts(theme: &PaletteTheme, messages: &[ToastMessage]) -> AnyElement {
             .whitespace_nowrap()
             .text_ellipsis()
             .max_w(relative(0.9))
-            .child(message.message.clone())
-            .with_animation(
-                SharedString::from(format!("toast-{}", message.id)),
-                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                |toast, progress| {
-                    toast
-                        .opacity(progress)
-                        .relative()
-                        .top(px(-8. * (1. - progress)))
-                },
-            );
+            .child(text);
+        let toast = polite_live_region(toast, a11y_active).with_animation(
+            id,
+            Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+            |toast, progress| {
+                toast
+                    .opacity(progress)
+                    .relative()
+                    .top(px(-8. * (1. - progress)))
+            },
+        );
         container = container.child(toast);
     }
     container.into_any_element()

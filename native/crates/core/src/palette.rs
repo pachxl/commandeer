@@ -2804,6 +2804,9 @@ impl PaletteState {
         }
 
         let is_grid = self.current_step().is_some_and(|step| step.is_grid_step());
+        let list_surface = self
+            .current_step()
+            .is_none_or(|step| !step.kind.suppresses_list_results());
         if event.key == Key::ArrowLeft && self.query.is_empty() && !is_grid {
             let effects = if !self.step_stack.is_empty() {
                 self.apply(PaletteAction::PopStep)
@@ -2857,6 +2860,54 @@ impl PaletteState {
                 let current = self.clamped_selection(len);
                 let next = current.saturating_sub(1);
                 let effects = self.apply(PaletteAction::SetSelection { index: next as i64 });
+                KeyOutcome {
+                    handled: true,
+                    effects,
+                }
+            }
+            Key::PageDown if list_surface => {
+                let len = view.visible_items.len();
+                let current = self.clamped_selection(len);
+                let next = paged_selection(
+                    current,
+                    len,
+                    event.page_size.max(1),
+                    event.grid_columns,
+                    true,
+                );
+                let effects = self.apply(PaletteAction::SetSelection { index: next as i64 });
+                KeyOutcome {
+                    handled: true,
+                    effects,
+                }
+            }
+            Key::PageUp if list_surface => {
+                let len = view.visible_items.len();
+                let current = self.clamped_selection(len);
+                let next = paged_selection(
+                    current,
+                    len,
+                    event.page_size.max(1),
+                    event.grid_columns,
+                    false,
+                );
+                let effects = self.apply(PaletteAction::SetSelection { index: next as i64 });
+                KeyOutcome {
+                    handled: true,
+                    effects,
+                }
+            }
+            Key::Home if event.ctrl && list_surface => {
+                let effects = self.apply(PaletteAction::SetSelection { index: 0 });
+                KeyOutcome {
+                    handled: true,
+                    effects,
+                }
+            }
+            Key::End if event.ctrl && list_surface => {
+                let len = view.visible_items.len();
+                let next = len.saturating_sub(1) as i64;
+                let effects = self.apply(PaletteAction::SetSelection { index: next });
                 KeyOutcome {
                     handled: true,
                     effects,
@@ -3064,6 +3115,36 @@ pub fn preserve_selection_on_same_id_replace(
     matches!(result, StepResult::Replace(step) if current_step.is_some_and(|current| current.id == step.id))
 }
 
+fn paged_selection(
+    current: usize,
+    len: usize,
+    page_size: usize,
+    grid_columns: usize,
+    forward: bool,
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if grid_columns <= 1 {
+        return if forward {
+            current.saturating_add(page_size).min(len.saturating_sub(1))
+        } else {
+            current.saturating_sub(page_size)
+        };
+    }
+    let columns = grid_columns;
+    let row = current / columns;
+    let column = current % columns;
+    let last_row = (len - 1) / columns;
+    let page_rows = (page_size / columns).max(1);
+    let target_row = if forward {
+        row.saturating_add(page_rows).min(last_row)
+    } else {
+        row.saturating_sub(page_rows)
+    };
+    (target_row * columns + column).min(len - 1)
+}
+
 // ── Keyboard / view protocol ────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3075,6 +3156,10 @@ pub enum Key {
     ArrowDown,
     ArrowLeft,
     ArrowRight,
+    PageUp,
+    PageDown,
+    Home,
+    End,
     Tab,
     Character(char),
 }
@@ -3083,15 +3168,47 @@ pub enum Key {
 pub struct KeyEvent {
     pub key: Key,
     pub ctrl: bool,
+    /// Number of rows/items moved by `PageUp`/`PageDown`.
+    pub page_size: usize,
+    /// Grid column count for column-preserving grid paging; 0 or 1 for lists.
+    pub grid_columns: usize,
 }
 
 impl KeyEvent {
     pub fn new(key: Key) -> Self {
-        Self { key, ctrl: false }
+        Self {
+            key,
+            ctrl: false,
+            page_size: 1,
+            grid_columns: 0,
+        }
     }
 
     pub fn ctrl(key: Key) -> Self {
-        Self { key, ctrl: true }
+        Self {
+            key,
+            ctrl: true,
+            page_size: 1,
+            grid_columns: 0,
+        }
+    }
+
+    pub fn page(key: Key, page_size: usize) -> Self {
+        Self {
+            key,
+            ctrl: false,
+            page_size: page_size.max(1),
+            grid_columns: 0,
+        }
+    }
+
+    pub fn grid_page(key: Key, page_size: usize, columns: usize) -> Self {
+        Self {
+            key,
+            ctrl: false,
+            page_size: page_size.max(1),
+            grid_columns: columns.max(2),
+        }
     }
 }
 
@@ -5144,6 +5261,58 @@ mod tests {
         assert_eq!(state.selected_index, 0);
         state.handle_key(KeyEvent::new(Key::ArrowUp), &empty_view);
         assert_eq!(state.selected_index, 0);
+    }
+
+    #[test]
+    fn page_keys_and_ctrl_home_end_move_selection_without_wrapping() {
+        let mut state = initial_state();
+        let items: Vec<PaletteItem> = (0..20)
+            .map(|index| item(&format!("i{index}"), &format!("Item {index}")))
+            .collect();
+        let view = mk_view(&items, &[], &[]);
+
+        state.handle_key(KeyEvent::page(Key::PageDown, 8), &view);
+        assert_eq!(state.selected_index, 8);
+        state.handle_key(KeyEvent::page(Key::PageUp, 3), &view);
+        assert_eq!(state.selected_index, 5);
+        state.handle_key(KeyEvent::new(Key::End), &view);
+        assert_eq!(state.selected_index, 5, "plain End must stay with input");
+        let outcome = state.handle_key(KeyEvent::ctrl(Key::End), &view);
+        assert!(outcome.handled);
+        assert_eq!(state.selected_index, 19);
+        state.handle_key(KeyEvent::page(Key::PageDown, 8), &view);
+        assert_eq!(state.selected_index, 19);
+        let outcome = state.handle_key(KeyEvent::new(Key::Home), &view);
+        assert!(!outcome.handled, "plain Home must stay with input");
+        let outcome = state.handle_key(KeyEvent::ctrl(Key::Home), &view);
+        assert!(outcome.handled);
+        assert_eq!(state.selected_index, 0);
+        state.handle_key(KeyEvent::page(Key::PageUp, 8), &view);
+        assert_eq!(state.selected_index, 0);
+
+        // Grid page keys keep the column and move by visible rows.
+        let mut grid_state = initial_state();
+        let grid_step = Step::new("grid", "Grid", "", StepKind::Grid { columns: Some(3) });
+        grid_state.apply(PaletteAction::PushStep { step: grid_step });
+        grid_state.apply(PaletteAction::SetSelection { index: 1 });
+        grid_state.handle_key(
+            KeyEvent::grid_page(Key::PageDown, 6, 3),
+            &mk_view(&items, &[], &[]),
+        );
+        assert_eq!(grid_state.selected_index, 7);
+        grid_state.handle_key(
+            KeyEvent::grid_page(Key::PageUp, 6, 3),
+            &mk_view(&items, &[], &[]),
+        );
+        assert_eq!(grid_state.selected_index, 1);
+
+        // Non-list surfaces leave these keys to their own handlers.
+        let input_step = Step::new("input", "Input", "", StepKind::Input);
+        state.apply(PaletteAction::PushStep { step: input_step });
+        let outcome = state.handle_key(KeyEvent::page(Key::PageDown, 8), &view);
+        assert!(!outcome.handled);
+        let outcome = state.handle_key(KeyEvent::ctrl(Key::End), &view);
+        assert!(!outcome.handled);
     }
 
     #[test]

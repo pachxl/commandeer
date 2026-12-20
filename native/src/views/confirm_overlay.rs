@@ -3,7 +3,10 @@
 use std::rc::Rc;
 
 use commandeer_core::palette::{ConfirmFocus, ConfirmOptions};
-use gpui::{AnyElement, BoxShadow, CursorStyle, FontWeight, Role, Toggled, div, prelude::*, rgba};
+use gpui::{
+    AnyElement, BoxShadow, CursorStyle, FocusHandle, FontWeight, Role, Toggled, div, prelude::*,
+    rgba,
+};
 
 use crate::views::layout::scaled_px as px;
 use crate::{
@@ -13,11 +16,20 @@ use crate::{
 
 pub type ResolveCallback = Rc<dyn Fn(bool, &mut gpui::Window, &mut gpui::App)>;
 
+/// Focus handles owned by the palette for the confirmation controls. They move
+/// real focus inside the dialog and restore it when the dialog closes.
+#[derive(Clone)]
+pub struct ConfirmFocusHandles {
+    pub confirm: FocusHandle,
+    pub cancel: FocusHandle,
+}
+
 pub fn confirm_overlay(
     theme: &PaletteTheme,
     options: &ConfirmOptions,
     remember: bool,
     focus: ConfirmFocus,
+    focus_handles: Option<&ConfirmFocusHandles>,
     on_toggle_remember: ActionCallback,
     on_resolve: ResolveCallback,
 ) -> AnyElement {
@@ -145,7 +157,7 @@ pub fn confirm_overlay(
         .unwrap_or_else(|| "Confirm".to_owned());
     let resolve_cancel = on_resolve.clone();
     let resolve_confirm = on_resolve;
-    let cancel = div()
+    let mut cancel = div()
         .id("confirm-cancel")
         .debug_selector(|| "confirm-cancel".into())
         .role(Role::Button)
@@ -164,10 +176,14 @@ pub fn confirm_overlay(
             theme.background_select
         } else {
             rgba(0x00000000)
-        })
+        });
+    if let Some(handles) = focus_handles {
+        cancel = cancel.track_focus(&handles.cancel);
+    }
+    let cancel = cancel
         .on_click(move |_, window, cx| resolve_cancel(false, window, cx))
         .child(cancel_label);
-    let confirm = div()
+    let mut confirm = div()
         .id("confirm-confirm")
         .debug_selector(|| "confirm-confirm".into())
         .role(Role::Button)
@@ -183,7 +199,11 @@ pub fn confirm_overlay(
         .line_height(px(ui_normal_line(13.)))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(confirm_fg)
-        .bg(confirm_bg)
+        .bg(confirm_bg);
+    if let Some(handles) = focus_handles {
+        confirm = confirm.track_focus(&handles.confirm);
+    }
+    let confirm = confirm
         .on_click(move |_, window, cx| resolve_confirm(true, window, cx))
         .child(confirm_label);
     card = card.child(
@@ -203,6 +223,9 @@ pub fn confirm_overlay(
         .occlude()
         .role(Role::Dialog)
         .aria_label(options.message.clone())
+        .when_some(options.detail.clone(), |overlay, detail| {
+            overlay.aria_description(detail)
+        })
         .absolute()
         .top(px(0.))
         .left(px(0.))

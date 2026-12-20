@@ -7,7 +7,7 @@ use commandeer_core::{
     palette::{Effect, PaletteAction, StepKind},
     perf::{self, Mark},
 };
-use gpui::{App, Context, Role, div, prelude::*};
+use gpui::{App, Context, Role, SharedString, div, prelude::*};
 
 use crate::{
     palette::Palette,
@@ -40,6 +40,7 @@ impl gpui::Render for Palette {
         self.rendered_vm = Rc::clone(&vm);
 
         let theme = self.theme;
+        let a11y_active = window.is_a11y_active();
         // GPUI takes the window out of its slot while it dispatches an event, so
         // these listeners must use the window they are given, never `update_in`.
         let weak = cx.entity().downgrade();
@@ -79,8 +80,19 @@ impl gpui::Render for Palette {
                     palette.apply_user_action(PaletteAction::SetSliderValue { value }, window, cx);
                 });
             });
+            let label_text = self
+                .state
+                .current_step()
+                .map(|step| step.label.as_str())
+                .filter(|label| !label.is_empty())
+                .unwrap_or("Value");
+            if self.redraw.slider_label.as_ref() != label_text {
+                self.redraw.slider_label = SharedString::from(label_text);
+            }
+            let slider_label = self.redraw.slider_label.clone();
             root = root.child(slider_input(
                 &theme,
+                slider_label,
                 slider.value,
                 slider.min,
                 slider.max,
@@ -103,6 +115,7 @@ impl gpui::Render for Palette {
                 StateKind::Error,
                 &error.title,
                 Some(&error.message),
+                a11y_active,
             ));
         }
         if !vm.breadcrumb.is_empty() {
@@ -119,6 +132,7 @@ impl gpui::Render for Palette {
                 StateKind::Loading,
                 &loading.title,
                 Some(&loading.message),
+                a11y_active,
             ));
         }
         if let Some(empty) = vm.empty.as_ref() {
@@ -127,6 +141,7 @@ impl gpui::Render for Palette {
                 StateKind::Empty,
                 &empty.title,
                 Some(&empty.message),
+                a11y_active,
             ));
         }
 
@@ -315,9 +330,14 @@ impl gpui::Render for Palette {
             ));
         }
 
-        root = root.child(toasts(&theme, &self.toasts));
+        root = root.child(toasts(&theme, &self.toasts, a11y_active));
         if let Some(hud_state) = self.hud.as_ref() {
-            root = root.child(hud(&theme, &hud_state.message, hud_state.icon.as_deref()));
+            root = root.child(hud(
+                &theme,
+                &hud_state.message,
+                hud_state.icon.as_deref(),
+                a11y_active,
+            ));
         }
         if let Some(confirm) = vm.confirm.as_ref() {
             let on_toggle: ActionCallback = {
@@ -341,6 +361,7 @@ impl gpui::Render for Palette {
                 &confirm.options,
                 confirm.remember,
                 confirm.focus,
+                self.redraw.confirm_handles.as_ref(),
                 on_toggle,
                 on_resolve,
             ));

@@ -2,7 +2,10 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use gpui::{AnyElement, Bounds, CursorStyle, MouseButton, Pixels, div, prelude::*, relative};
+use gpui::{
+    AnyElement, Bounds, CursorStyle, MouseButton, Orientation, Pixels, Role, SharedString, div,
+    prelude::*, relative,
+};
 
 use crate::views::layout::scaled_px as px;
 use crate::{
@@ -42,6 +45,7 @@ pub fn snap_slider_value(value: f64, min: f64, max: f64, step: f64) -> f64 {
 /// owns the keyboard binding for slider steps).
 pub fn slider_input(
     theme: &PaletteTheme,
+    label: SharedString,
     value: f64,
     min: f64,
     max: f64,
@@ -71,7 +75,15 @@ pub fn slider_input(
     };
 
     let track = div()
+        .id("palette-slider-track")
         .debug_selector(|| "palette-slider-track".into())
+        .role(Role::Slider)
+        .aria_label(label)
+        .aria_numeric_value(value)
+        .aria_min_numeric_value(min)
+        .aria_max_numeric_value(max)
+        .aria_numeric_value_step(step)
+        .aria_orientation(Orientation::Horizontal)
         .relative()
         .flex_1()
         .h(px(4.))

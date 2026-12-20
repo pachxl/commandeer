@@ -674,6 +674,7 @@ impl Gallery {
                         },
                         true,
                         ConfirmFocus::Confirm,
+                        None,
                         toggle,
                         resolve,
                     ));
@@ -698,6 +699,7 @@ impl Gallery {
                                 kind: ToastKind::Info,
                             },
                         ],
+                        false,
                     ));
                 }
                 frame.into_any_element()
@@ -783,6 +785,7 @@ impl Gallery {
                     views::StateKind::Error,
                     "Something went wrong",
                     Some("Permission denied while reading the file."),
+                    false,
                 ))
                 .child(views::breadcrumb(
                     &theme,
@@ -797,12 +800,14 @@ impl Gallery {
                     views::StateKind::Loading,
                     "Loading commands?",
                     Some("This may take a moment on the first load."),
+                    false,
                 ))
                 .child(views::state_panel(
                     &theme,
                     views::StateKind::Empty,
                     "No commands matching ?zzz?",
                     Some("Try fewer words, or use @find for files."),
+                    false,
                 ))
                 .child(self.footer())
                 .into_any_element(),
@@ -817,6 +822,7 @@ impl Gallery {
                 frame
                     .child(views::slider_input(
                         &theme,
+                        SharedString::from("Opacity"),
                         self.slider_value,
                         0.,
                         100.,
@@ -829,7 +835,12 @@ impl Gallery {
             }
             Scene::Hud => frame
                 .bg(theme.opaque_background())
-                .child(views::hud(&theme, "Copied to clipboard", Some("copy")))
+                .child(views::hud(
+                    &theme,
+                    "Copied to clipboard",
+                    Some("copy"),
+                    false,
+                ))
                 .into_any_element(),
             Scene::Icons => {
                 let mut grid = div().flex().flex_wrap().gap(px(14.)).p(px(16.));

@@ -55,6 +55,7 @@ pub fn results_list(
                         row,
                         display,
                         index,
+                        item_count,
                         index == selected_index,
                         icon_image,
                         &theme,

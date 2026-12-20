@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use crate::views::layout::scaled_px as px;
+use crate::views::{a11y::ActiveDescendant, layout::scaled_px as px};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla, KeyBinding, LayoutId,
@@ -50,6 +50,7 @@ pub struct TextInput {
     content: SharedString,
     placeholder: SharedString,
     aria_label: SharedString,
+    active_descendant: Option<ActiveDescendant>,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -76,6 +77,7 @@ impl TextInput {
             content: "".into(),
             placeholder: "Search commands…".into(),
             aria_label: "Search commands".into(),
+            active_descendant: None,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -119,6 +121,21 @@ impl TextInput {
 
     pub fn composing(&self) -> bool {
         self.marked_range.is_some()
+    }
+
+    pub fn active_descendant(&self) -> Option<&ActiveDescendant> {
+        self.active_descendant.as_ref()
+    }
+
+    pub fn set_active_descendant(
+        &mut self,
+        active_descendant: Option<ActiveDescendant>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_descendant != active_descendant {
+            self.active_descendant = active_descendant;
+            cx.notify();
+        }
     }
 
     pub fn set_text_metrics(
@@ -1095,12 +1112,21 @@ impl Element for TextElement {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let multiline = self.multiline;
         let line_height = self.line_height;
         let font_size = self.font_size;
         let aria_label = self.aria_label.clone();
-        div()
+        // GPUI's `.aria_active_descendant()` only applies to a descendant of
+        // the focused node; the result rows are siblings of this input. Expose
+        // the selected item the AccessKit way instead: attach it as a synthetic
+        // child of the focused input node and point `active_descendant` at it.
+        let active_descendant = if window.is_a11y_active() {
+            self.active_descendant.clone()
+        } else {
+            None
+        };
+        let root = div()
             .flex()
             .id(if multiline {
                 "text-input-multiline"
@@ -1144,7 +1170,28 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .line_height(line_height)
             .text_size(px(font_size))
-            .child(TextElement { input: cx.entity() })
+            .child(TextElement { input: cx.entity() });
+        if let Some(active) = active_descendant {
+            root.a11y_synthetic_children(move |builder| {
+                let node_id = builder.synthetic_node_id(&active.key);
+                let mut node = gpui::accesskit::Node::new(active.role);
+                node.set_label(active.label.to_string());
+                if let Some(description) = active.description.as_deref() {
+                    node.set_description(description.to_string());
+                }
+                if let Some(keyshortcuts) = active.keyshortcuts.as_deref() {
+                    node.set_keyboard_shortcut(keyshortcuts.to_string());
+                }
+                node.set_selected(true);
+                node.set_position_in_set(active.position);
+                node.set_size_of_set(active.size);
+                if builder.push_child(node_id, node) {
+                    builder.parent_node().set_active_descendant(node_id);
+                }
+            })
+        } else {
+            root
+        }
     }
 }
 
