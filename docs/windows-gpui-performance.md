@@ -1,5 +1,7 @@
 # Fast input and smooth resizing in the Windows GPUI palette
 
+For the next round, follow the [responsiveness and visual refinement plan](windows-gpui-refinement.md). The typing shrink timing experiments below are deferred.
+
 > The responsiveness of **Everything**, the rendering consistency of **Zed**, and the interaction polish of **Raycast**.
 
 Use that standard to decide what ships. **Speed always wins.** The first key belongs in the launcher. The highlight follows every input immediately. The search field stays still as the panel changes beneath it. Nothing waits for an effect to finish. If the fastest version already looks clean, ship it without animation.
