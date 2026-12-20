@@ -121,6 +121,7 @@ fn action_panel_entries_hover_submenu_and_back_header(cx: &mut TestAppContext) {
             query: "@find payload".into(),
         },
     );
+    world.wait_until(cx, |palette| !palette.state.loading);
     apply(
         &world,
         cx,
@@ -192,6 +193,7 @@ fn hovering_a_row_under_an_open_action_panel_closes_the_panel(cx: &mut TestAppCo
             query: "@find payload".into(),
         },
     );
+    world.wait_until(cx, |palette| !palette.state.loading);
     apply(
         &world,
         cx,

@@ -10,7 +10,7 @@ use std::{
 
 use async_channel::Sender;
 use commandeer_core::palette::{
-    CommandSource, ItemPayload, PaletteAction, PaletteItem, SETTINGS_COMMAND_ID,
+    CacheKey, CommandSource, ItemPayload, PaletteAction, PaletteItem, SETTINGS_COMMAND_ID,
 };
 use commandeer_core::{
     perf::{self, Mark},
@@ -416,18 +416,23 @@ pub(super) fn open_world(
         auto_hide: AutoHidePolicy::Enabled,
     };
     let (palette, vcx) = cx.add_window_view(move |window, cx| Palette::new(window, init, cx));
-    (
-        World {
-            _dir: dir,
-            palette,
-            config,
-            scripts,
-            shell,
-            prefs,
-            intents,
-        },
-        vcx,
-    )
+    let world = World {
+        _dir: dir,
+        palette,
+        config,
+        scripts,
+        shell,
+        prefs,
+        intents,
+    };
+    // The first catalog load runs on an engine thread. Adopt it before the
+    // test starts; later refreshes with the same commands send nothing.
+    world.wait_until(vcx, |palette| {
+        !palette.state.cached_items(&CacheKey::RootFlat).is_empty()
+    });
+    std::thread::sleep(Duration::from_millis(5));
+    vcx.run_until_parked();
+    (world, vcx)
 }
 
 struct TestClock;

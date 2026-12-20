@@ -78,6 +78,11 @@ fn late_result_does_not_retarget_enter_before_paint(cx: &mut TestAppContext) {
                 window,
                 cx,
             );
+        });
+    });
+    world.wait_until(cx, |palette| !palette.state.loading);
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
             palette.apply_user_action(
                 PaletteAction::SetItems {
                     target: CacheKey::Global,
@@ -168,6 +173,7 @@ fn ctrl_k_action_panel_escape_and_shortcut(cx: &mut TestAppContext) {
             query: "@find report".into(),
         },
     );
+    world.wait_until(cx, |palette| !palette.state.loading);
     apply(
         &world,
         cx,
@@ -529,6 +535,7 @@ fn overlays_keep_the_mouse_from_the_rows_behind(cx: &mut TestAppContext) {
             query: "@find payload".into(),
         },
     );
+    world.wait_until(cx, |palette| !palette.state.loading);
     apply(
         &world,
         cx,
