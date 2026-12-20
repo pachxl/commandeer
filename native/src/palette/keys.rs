@@ -13,7 +13,10 @@
 
 use std::rc::Rc;
 
-use commandeer_core::palette::{Effect, Key, KeyEvent, PaletteAction, StepKind};
+use commandeer_core::{
+    palette::{Effect, Key, KeyEvent, PaletteAction, StepKind},
+    perf::{self, Mark},
+};
 use gpui::{Context, KeystrokeEvent, Window};
 
 use crate::palette::Palette;
@@ -135,6 +138,7 @@ impl Palette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        perf::mark(Mark::KeyInput, 0, 0);
         let shown = Rc::clone(&self.shown_vm);
         let result = self.engine.handle_key(&mut self.state, key_event, &shown);
         if !result.handled {

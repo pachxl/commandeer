@@ -3,6 +3,7 @@
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use commandeer_core::palette::PaletteItem;
+use commandeer_core::perf::{self, Mark};
 use gpui::{
     AnyElement, RenderImage, Role, ScrollStrategy, UniformListScrollHandle, div, prelude::*,
     uniform_list,
@@ -35,6 +36,7 @@ pub fn results_list(
     }
     let height = results_list_height(item_count);
     let selected_index = selected_index.min(item_count - 1);
+    perf::mark(Mark::Scroll, selected_index as i64, 0);
     scroll_handle.scroll_to_item(selected_index, ScrollStrategy::Nearest);
     let items = Rc::new(items);
     let query = Rc::new(query);

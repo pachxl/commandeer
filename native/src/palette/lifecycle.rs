@@ -2,7 +2,10 @@
 
 use std::rc::Rc;
 
-use commandeer_core::palette::initial_state_with_suppressed_confirms;
+use commandeer_core::{
+    palette::initial_state_with_suppressed_confirms,
+    perf::{self, Mark},
+};
 use commandeer_runtime::focus::{ClickAwayBoundary, ResidentSurface};
 use gpui::{AppContext, Context, Focusable, ScrollHandle, UniformListScrollHandle, Window, px};
 
@@ -198,6 +201,7 @@ impl Palette {
         // palette is still marked hidden. Adopt that text instead of letting
         // the sync below clear it.
         let pending_input = self.input.read(cx).query().to_owned();
+        perf::mark(Mark::Show, i64::from(!pending_input.is_empty()), 0);
         if !pending_input.is_empty() && pending_input != self.state.query {
             vm = self.engine.apply_action(
                 &mut self.state,
@@ -285,6 +289,8 @@ impl Palette {
             input.reset(window, cx);
             input.set_placeholder(&placeholder, cx);
         });
+        perf::mark(Mark::Hide, 0, 0);
+        perf::flush();
         cx.notify();
     }
 

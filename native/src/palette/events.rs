@@ -2,7 +2,10 @@
 
 use std::rc::Rc;
 
-use commandeer_core::palette::PaletteAction;
+use commandeer_core::{
+    palette::PaletteAction,
+    perf::{self, Mark},
+};
 use commandeer_engine::{EngineEvent, ViewModel};
 use commandeer_providers::FeatureFlags;
 use commandeer_runtime::tray::{TrayEvent, TrayIntent, map_tray_event};
@@ -24,6 +27,7 @@ impl Palette {
         if composing || !self.visible || self.state.query == query {
             return;
         }
+        perf::mark(Mark::QueryInput, query.encode_utf16().count() as i64, 0);
         self.apply_user_action_local(PaletteAction::SetQuery { query }, window, cx);
     }
 

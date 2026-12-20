@@ -11,6 +11,7 @@ use std::{
     },
 };
 
+use commandeer_core::perf::{self, Mark};
 use commandeer_engine::{AutostartBackend, Engine, EngineEvent, HostServices};
 use commandeer_preferences::VisibilityPreferences;
 use commandeer_runtime::{
@@ -259,6 +260,7 @@ pub fn start(
                 .cloned();
             match target {
                 Some(HotkeyTarget::Palette) => {
+                    perf::mark(Mark::Hotkey, 0, 0);
                     let window_id = hotkey_runtime.window_id();
                     if window_id == 0 {
                         return;

@@ -51,6 +51,9 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     };
     log_panics(paths.data_dir.join("crash.log"));
+    if let Some(path) = std::env::var_os("COMMANDEER_PERF_TRACE") {
+        commandeer_core::perf::enable(std::path::Path::new(&path));
+    }
     let platform = gpui_platform_windows::WindowsPlatform::new(false)?;
     gpui::Application::with_platform(Rc::new(platform))
         // A resident app: only the tray or the Quit command ends it.

@@ -3,7 +3,10 @@
 
 use std::rc::Rc;
 
-use commandeer_core::palette::{Effect, PaletteAction, StepKind};
+use commandeer_core::{
+    palette::{Effect, PaletteAction, StepKind},
+    perf::{self, Mark},
+};
 use gpui::{App, Context, Role, div, prelude::*};
 
 use crate::{
@@ -24,6 +27,14 @@ impl gpui::Render for Palette {
         cx: &mut Context<Self>,
     ) -> impl gpui::IntoElement {
         let vm = Rc::clone(&self.vm);
+        perf::mark(
+            Mark::RenderStart,
+            vm.rows.len() as i64,
+            vm.selected_index as i64,
+        );
+        if perf::enabled() {
+            window.on_next_frame(|_, _| perf::mark(Mark::Frame, 0, 0));
+        }
         self.shown_vm = Rc::clone(&vm);
         self.rendered_vm = Rc::clone(&vm);
         self.sync_window_height(window, cx);
@@ -308,6 +319,7 @@ impl gpui::Render for Palette {
                 on_resolve,
             ));
         }
+        perf::mark(Mark::RenderEnd, 0, 0);
         root
     }
 }

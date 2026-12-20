@@ -1,5 +1,6 @@
 //! Native palette visibility and positioning. This adapter owns the HWND operations.
 
+use commandeer_core::perf::{self, Mark};
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
@@ -268,6 +269,7 @@ pub fn resize_height_scaled(
         let width_changed = rect.right - rect.left != width;
         let height_changed = (rect.bottom - rect.top - height).abs() >= 2;
         if !width_changed && !height_changed {
+            perf::mark(Mark::ResizeSkip, 0, 0);
             return Ok(());
         }
         let mut left = rect.left;
@@ -291,6 +293,7 @@ pub fn resize_height_scaled(
             height,
             SWP_NOACTIVATE | SWP_NOZORDER,
         )?;
+        perf::mark(Mark::ResizeWrite, i64::from(width), i64::from(height));
     }
     Ok(())
 }

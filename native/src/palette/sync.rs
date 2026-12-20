@@ -3,7 +3,10 @@
 
 use std::rc::Rc;
 
-use commandeer_core::palette::{PaletteAction, StepKind};
+use commandeer_core::{
+    palette::{PaletteAction, StepKind},
+    perf::{self, Mark},
+};
 use gpui::{AppContext, Context, Focusable, Window};
 
 use crate::{
@@ -14,6 +17,7 @@ use crate::{
 impl Palette {
     pub(crate) fn sync_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let vm = Rc::clone(&self.vm);
+        perf::mark(Mark::Adopt, vm.rows.len() as i64, vm.selected_index as i64);
         let composing = self.input.read(cx).composing();
         if !composing {
             let query = self.state.query.clone();
@@ -142,7 +146,7 @@ impl Palette {
     }
 
     fn sync_icons(&mut self, cx: &mut Context<Self>) {
-        let rows = self.vm.rows.clone();
+        let rows = std::sync::Arc::clone(&self.vm.rows);
         if self.active_step.as_ref().is_some_and(|step| {
             matches!(
                 step.kind,
@@ -178,6 +182,7 @@ impl Palette {
             while let Ok((key, icon)) = receiver.recv().await {
                 if this
                     .update(cx, |palette, cx| {
+                        perf::mark(Mark::IconBatch, 1, 0);
                         palette.icons.insert(&key, icon);
                         cx.notify();
                     })

@@ -4,7 +4,10 @@
 
 use std::time::Duration;
 
-use commandeer_core::palette::StepKind;
+use commandeer_core::{
+    palette::StepKind,
+    perf::{self, Mark},
+};
 use gpui::{App, Context, Window};
 
 use crate::{
@@ -121,7 +124,9 @@ impl Palette {
             0.0
         };
         let unscaled = content_height(&layout) + usage_height + mixer_height;
-        (unscaled * palette_scale()).ceil().max(1.0) as i32
+        let height = (unscaled * palette_scale()).ceil().max(1.0) as i32;
+        perf::mark(Mark::Layout, i64::from(height), 0);
+        height
     }
 
     /// Recompute the target height and apply the Windows resize policy.
@@ -189,6 +194,7 @@ impl Palette {
     }
 
     fn apply_resize(&self, window: &mut Window, cx: &mut App, target: i32, scale: f64) {
+        perf::mark(Mark::ResizeRequest, i64::from(target), 0);
         if !self.os_shell {
             return;
         }

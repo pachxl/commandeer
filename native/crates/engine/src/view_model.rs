@@ -5,12 +5,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use commandeer_core::palette::{
     AT_PREFIXES, ActionItem, CacheKey, CommandSource, ItemPayload, LivePreview, MAX_VISIBLE_ITEMS,
     PaletteItem, PaletteState, PendingConfirmation, SETTINGS_COMMAND_ID, StepKind,
     VOLUME_MIXER_COMMAND_ID, build_fallback_items, command_to_item,
 };
+use commandeer_core::perf::{self, Mark};
 use commandeer_core::ranking::{
     CommandOverride as RankingOverride, FrecencyStore, HighlightSegment, Overrides, SearchRecord,
     SearchSource, build_query_results, get_highlight_positions, highlight_segments, js_trim,
@@ -67,12 +69,13 @@ pub struct ViewModelRow {
     pub item: PaletteItem,
     pub positions: Vec<usize>,
     pub segments: Vec<HighlightSegment>,
-    pub selected: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewModel {
-    pub rows: Vec<ViewModelRow>,
+    /// Shared between view models while the ranked rows are unchanged, so
+    /// `Arc::ptr_eq` means "same rows". Selection lives in `selected_index`.
+    pub rows: Arc<Vec<ViewModelRow>>,
     pub total_matches: usize,
     pub selected_index: usize,
     pub selection_needs_reconcile: bool,
@@ -384,7 +387,7 @@ fn build_rows(
     highlight_query: &str,
     inline_outputs: &HashMap<String, String>,
     selected_index: usize,
-) -> (Vec<ViewModelRow>, usize, Option<PaletteItem>) {
+) -> (Arc<Vec<ViewModelRow>>, usize, Option<PaletteItem>) {
     let visible: Vec<PaletteItem> = items
         .into_iter()
         .take(MAX_VISIBLE_ITEMS)
@@ -397,18 +400,17 @@ fn build_rows(
     for (index, item) in visible.into_iter().enumerate() {
         let positions = get_highlight_positions(highlight_query, &item.label);
         let segments = highlight_segments(&item.label, &positions);
-        let selected = index == clamped;
-        if selected {
+        if index == clamped {
             selected_item = Some(item.clone());
         }
         rows.push(ViewModelRow {
             item,
             positions,
             segments,
-            selected,
         });
     }
-    (rows, total_matches, selected_item)
+    perf::mark(Mark::RowsBuilt, rows.len() as i64, 0);
+    (Arc::new(rows), total_matches, selected_item)
 }
 
 fn detail_has_content(item: &PaletteItem) -> bool {
@@ -567,7 +569,9 @@ pub fn compute(input: ViewModelInput<'_>, cache: &mut ViewModelCache) -> ViewMod
                 )
             };
         let records = step_records(cache, &tag, raw);
+        perf::mark(Mark::RankStart, records.len() as i64, 0);
         let ranked = rank_step_items(records, &filter_query);
+        perf::mark(Mark::RankEnd, raw.len() as i64, ranked.len() as i64);
         total_matches = ranked.len();
         rows_items.reserve(ranked.len().min(MAX_VISIBLE_ITEMS));
         for hit in ranked.into_iter().take(MAX_VISIBLE_ITEMS) {
@@ -598,6 +602,7 @@ pub fn compute(input: ViewModelInput<'_>, cache: &mut ViewModelCache) -> ViewMod
             Some(records) => records,
             None => &catalog_cache.flat_records,
         };
+        perf::mark(Mark::RankStart, records.len() as i64, 0);
         let ranked = build_query_results(
             records,
             &state.query,
@@ -605,6 +610,7 @@ pub fn compute(input: ViewModelInput<'_>, cache: &mut ViewModelCache) -> ViewMod
             input.frecency,
             input.now_ms,
         );
+        perf::mark(Mark::RankEnd, records.len() as i64, ranked.len() as i64);
         if ranked.is_empty() {
             let fallback = build_fallback_items(&state.query);
             total_matches = fallback.len();
