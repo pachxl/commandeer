@@ -315,6 +315,33 @@ fn rollback_should_restore(
     }
 }
 
+/// Hide the palette first, then read the actual foreground before deciding
+/// whether to restore the captured previous window. Reading before hiding let
+/// a user app switch between the read and the restore be overwritten; after
+/// the hide, Windows has already activated the next window (or the desktop).
+/// A sub-millisecond race between this read and `SetForegroundWindow` is
+/// inherent to Win32: there is no atomic "restore only if still foreground"
+/// API.
+fn rollback_focus<H, F, R>(
+    palette_window: isize,
+    previous: Option<Foreground>,
+    hide: H,
+    read_foreground: F,
+    restore: R,
+) where
+    H: FnOnce(),
+    F: FnOnce() -> ForegroundLocation,
+    R: FnOnce(Foreground),
+{
+    hide();
+    let current = read_foreground();
+    if rollback_should_restore(palette_window, previous, current)
+        && let Some(previous) = previous
+    {
+        restore(previous);
+    }
+}
+
 fn is_desktop_window(window: HWND) -> bool {
     unsafe {
         if window.0.is_null() || window == GetDesktopWindow() || window == GetShellWindow() {
@@ -376,12 +403,13 @@ impl NativeOpen for ShellOpen {
     }
 
     fn rollback(&self, window_id: isize, previous: Option<Foreground>) {
-        let current = current_foreground_location();
-        let restore = rollback_should_restore(window_id, previous, current);
-        hide_window(window_id);
-        if restore && let Some(previous) = previous {
-            previous.restore();
-        }
+        rollback_focus(
+            window_id,
+            previous,
+            || hide_window(window_id),
+            current_foreground_location,
+            Foreground::restore,
+        );
     }
 
     fn hide(&self, window_id: isize, restore_previous: Option<Foreground>) {
@@ -725,6 +753,61 @@ mod tests {
         ));
         assert!(!rollback_should_restore(palette, previous, other));
         assert!(!rollback_should_restore(palette, None, other));
+    }
+
+    #[test]
+    fn rollback_hides_before_reading_and_restores_previous() {
+        let previous_window = Foreground {
+            window: 42,
+            process_id: 7,
+        };
+        let previous = Some(previous_window);
+        let events = std::cell::RefCell::new(Vec::new());
+        rollback_focus(
+            99,
+            previous,
+            || events.borrow_mut().push("hide"),
+            || {
+                events.borrow_mut().push("read");
+                ForegroundLocation::Desktop
+            },
+            |restored| {
+                events.borrow_mut().push("restore");
+                assert_eq!(restored, previous_window);
+            },
+        );
+        assert_eq!(
+            events.borrow().as_slice(),
+            &["hide", "read", "restore"],
+            "hide must precede the foreground read and restore"
+        );
+    }
+
+    #[test]
+    fn rollback_skips_restore_when_foreground_changes_after_hide() {
+        let previous = Some(Foreground {
+            window: 42,
+            process_id: 7,
+        });
+        let events = std::cell::RefCell::new(Vec::new());
+        rollback_focus(
+            99,
+            previous,
+            || events.borrow_mut().push("hide"),
+            || {
+                events.borrow_mut().push("read");
+                ForegroundLocation::Window {
+                    window: 77,
+                    process_id: 8,
+                }
+            },
+            |_| events.borrow_mut().push("restore"),
+        );
+        assert_eq!(
+            events.borrow().as_slice(),
+            &["hide", "read"],
+            "a foreground change after hiding must prevent the restore"
+        );
     }
 
     #[test]

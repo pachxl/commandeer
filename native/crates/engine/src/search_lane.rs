@@ -323,8 +323,76 @@ where
 
 // ── Snapshot cells ──────────────────────────────────────────────────────────
 
+const SNAPSHOT_HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const SNAPSHOT_HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn snapshot_hash_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(SNAPSHOT_HASH_PRIME);
+    }
+}
+
+fn snapshot_hash_usize(hash: &mut u64, value: usize) {
+    snapshot_hash_bytes(hash, &(value as u64).to_le_bytes());
+}
+
+fn snapshot_hash_str(hash: &mut u64, value: &str) {
+    snapshot_hash_usize(hash, value.len());
+    snapshot_hash_bytes(hash, value.as_bytes());
+}
+
+/// Cheap content identity computed before taking the snapshot publication
+/// lock. Publication compares fingerprints and swaps the published `Arc` under
+/// the lock; fingerprinting and dropping old/new data happen outside it.
+trait SnapshotContent {
+    fn snapshot_fingerprint(&self) -> u64;
+}
+
+impl SnapshotContent for PreparedBookmarks {
+    fn snapshot_fingerprint(&self) -> u64 {
+        self.content_fingerprint()
+    }
+}
+
+impl SnapshotContent for Vec<ProcessGroup> {
+    fn snapshot_fingerprint(&self) -> u64 {
+        let mut hash = SNAPSHOT_HASH_OFFSET;
+        snapshot_hash_usize(&mut hash, self.len());
+        for group in self {
+            snapshot_hash_str(&mut hash, &group.name);
+            snapshot_hash_usize(&mut hash, group.pids.len());
+            for pid in &group.pids {
+                snapshot_hash_bytes(&mut hash, &pid.to_le_bytes());
+            }
+            snapshot_hash_bytes(&mut hash, &group.memory.to_le_bytes());
+            match &group.exe_path {
+                Some(path) => {
+                    snapshot_hash_bytes(&mut hash, &[1]);
+                    snapshot_hash_str(&mut hash, path);
+                }
+                None => snapshot_hash_bytes(&mut hash, &[0]),
+            }
+        }
+        hash
+    }
+}
+
+#[cfg(test)]
+impl SnapshotContent for Vec<u32> {
+    fn snapshot_fingerprint(&self) -> u64 {
+        let mut hash = SNAPSHOT_HASH_OFFSET;
+        snapshot_hash_usize(&mut hash, self.len());
+        for value in self {
+            snapshot_hash_bytes(&mut hash, &value.to_le_bytes());
+        }
+        hash
+    }
+}
+
 struct SnapshotState<T> {
     data: Option<Arc<T>>,
+    fingerprint: Option<u64>,
     fetched_at_ms: Option<u64>,
     generation: u64,
     in_flight: bool,
@@ -348,11 +416,12 @@ struct SnapshotCell<T> {
     cv: Condvar,
 }
 
-impl<T: PartialEq> SnapshotCell<T> {
+impl<T: SnapshotContent> SnapshotCell<T> {
     fn new() -> Self {
         Self {
             state: Mutex::new(SnapshotState {
                 data: None,
+                fingerprint: None,
                 fetched_at_ms: None,
                 generation: 0,
                 in_flight: false,
@@ -408,6 +477,13 @@ impl<T: PartialEq> SnapshotCell<T> {
     }
 
     fn finish(&self, generation: u64, result: Result<T, String>, now_ms: u64) -> SnapshotFinish {
+        match result {
+            Ok(next) => self.finish_snapshot(generation, next, now_ms),
+            Err(_) => self.finish_failure(generation),
+        }
+    }
+
+    fn finish_failure(&self, generation: u64) -> SnapshotFinish {
         let mut state = lock(&self.state);
         if generation != state.generation {
             return SnapshotFinish::Stale;
@@ -422,23 +498,47 @@ impl<T: PartialEq> SnapshotCell<T> {
             return SnapshotFinish::Stale;
         }
         state.in_flight = false;
-        let outcome = match result {
-            Ok(next) => {
-                let changed = state
-                    .data
-                    .as_ref()
-                    .is_none_or(|previous| previous.as_ref() != &next);
-                state.fetched_at_ms = Some(now_ms);
-                if changed {
-                    state.data = Some(Arc::new(next));
-                    SnapshotFinish::Changed
-                } else {
-                    SnapshotFinish::Unchanged
-                }
-            }
-            Err(_) => SnapshotFinish::Failed,
-        };
         self.cv.notify_all();
+        SnapshotFinish::Failed
+    }
+
+    fn finish_snapshot(&self, generation: u64, next: T, now_ms: u64) -> SnapshotFinish {
+        // Compute the content fingerprint off the lock so a UI-thread
+        // `snapshot()` never waits for a refresh to inspect its records.
+        let fingerprint = next.snapshot_fingerprint();
+        let mut next = Some(next);
+        let (outcome, retired) = {
+            let mut state = lock(&self.state);
+            if generation != state.generation {
+                return SnapshotFinish::Stale;
+            }
+            let cancelled = state
+                .cancel
+                .take()
+                .is_some_and(|cancel| cancel.load(Ordering::SeqCst));
+            if cancelled {
+                state.in_flight = false;
+                self.cv.notify_all();
+                return SnapshotFinish::Stale;
+            }
+            state.in_flight = false;
+            state.fetched_at_ms = Some(now_ms);
+            let (outcome, retired) = if state.fingerprint == Some(fingerprint) {
+                (SnapshotFinish::Unchanged, None)
+            } else {
+                state.fingerprint = Some(fingerprint);
+                let retired = state
+                    .data
+                    .replace(Arc::new(next.take().expect("prepared snapshot")));
+                (SnapshotFinish::Changed, retired)
+            };
+            self.cv.notify_all();
+            (outcome, retired)
+        };
+        // Drop both the replaced snapshot and an unchanged duplicate after
+        // releasing the lock so readers are never blocked by destructors.
+        drop(retired);
+        drop(next);
         outcome
     }
 
@@ -1133,6 +1233,92 @@ impl EngineShared {
 mod unit_tests {
     use super::*;
 
+    struct TestGate {
+        state: Mutex<TestGateState>,
+        cv: Condvar,
+    }
+
+    #[derive(Default)]
+    struct TestGateState {
+        entered: bool,
+        released: bool,
+    }
+
+    impl TestGate {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(TestGateState::default()),
+                cv: Condvar::new(),
+            }
+        }
+
+        fn wait_here(&self) {
+            let mut state = lock(&self.state);
+            state.entered = true;
+            self.cv.notify_all();
+            while !state.released {
+                state = self
+                    .cv
+                    .wait(state)
+                    .unwrap_or_else(|error| error.into_inner());
+            }
+        }
+
+        fn wait_entered(&self, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut state = lock(&self.state);
+            while !state.entered {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return state.entered;
+                };
+                let (guard, _) = self
+                    .cv
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|error| error.into_inner());
+                state = guard;
+            }
+            true
+        }
+
+        fn release(&self) {
+            lock(&self.state).released = true;
+            self.cv.notify_all();
+        }
+    }
+
+    struct GatedSnapshot {
+        value: u32,
+        fingerprint_gate: Option<Arc<TestGate>>,
+        drop_gate: Option<Arc<TestGate>>,
+    }
+
+    impl GatedSnapshot {
+        fn plain(value: u32) -> Self {
+            Self {
+                value,
+                fingerprint_gate: None,
+                drop_gate: None,
+            }
+        }
+    }
+
+    impl SnapshotContent for GatedSnapshot {
+        fn snapshot_fingerprint(&self) -> u64 {
+            if let Some(gate) = &self.fingerprint_gate {
+                gate.wait_here();
+            }
+            u64::from(self.value)
+        }
+    }
+
+    impl Drop for GatedSnapshot {
+        fn drop(&mut self) {
+            if let Some(gate) = &self.drop_gate {
+                gate.wait_here();
+            }
+        }
+    }
+
     #[test]
     fn snapshot_generation_drops_reversed_completions_and_late_errors() {
         let cell: SnapshotCell<Vec<u32>> = SnapshotCell::new();
@@ -1171,5 +1357,248 @@ mod unit_tests {
         // Fresh data is not refreshed until the age bound elapses.
         assert!(cell.begin_refresh(311, 100, false).is_none());
         assert!(cell.begin_refresh(410, 100, false).is_some());
+    }
+
+    fn test_bookmark(name: &str, url: &str) -> commandeer_files::Bookmark {
+        commandeer_files::Bookmark {
+            name: name.to_string(),
+            url: url.to_string(),
+            browser: "Chrome".to_string(),
+        }
+    }
+
+    #[test]
+    fn provider_snapshot_revision_bumps_only_on_changed_content() {
+        let snapshots = ProviderSnapshots::new();
+        let first = PreparedBookmarks::new(&[test_bookmark("Alpha", "https://alpha.test/")]);
+        let (generation, _) = snapshots.begin_bookmark_refresh(0, true).unwrap();
+        assert_eq!(
+            snapshots.finish_bookmark_refresh(generation, Ok(first), 0),
+            SnapshotFinish::Changed
+        );
+        assert_eq!(snapshots.revisions().bookmarks, 1);
+        let published = snapshots.bookmarks().unwrap();
+
+        // A freshly prepared but equal collection is Unchanged and does not
+        // advance the revision or replace the published Arc.
+        let same = PreparedBookmarks::new(&[test_bookmark("Alpha", "https://alpha.test/")]);
+        let (generation, _) = snapshots.begin_bookmark_refresh(100, true).unwrap();
+        assert_eq!(
+            snapshots.finish_bookmark_refresh(generation, Ok(same), 100),
+            SnapshotFinish::Unchanged
+        );
+        assert_eq!(snapshots.revisions().bookmarks, 1);
+        assert!(Arc::ptr_eq(&published, &snapshots.bookmarks().unwrap()));
+        drop(published);
+
+        let changed = PreparedBookmarks::new(&[test_bookmark("Beta", "https://beta.test/")]);
+        let (generation, _) = snapshots.begin_bookmark_refresh(200, true).unwrap();
+        assert_eq!(
+            snapshots.finish_bookmark_refresh(generation, Ok(changed), 200),
+            SnapshotFinish::Changed
+        );
+        assert_eq!(snapshots.revisions().bookmarks, 2);
+        assert_eq!(snapshots.bookmarks().unwrap().len(), 1);
+
+        let groups = vec![ProcessGroup {
+            name: "demo".to_string(),
+            pids: vec![7],
+            memory: 1,
+            exe_path: None,
+        }];
+        let (generation, _) = snapshots.begin_process_refresh(300, true).unwrap();
+        assert_eq!(
+            snapshots.finish_process_refresh(generation, Ok(groups.clone()), 300),
+            SnapshotFinish::Changed
+        );
+        assert_eq!(snapshots.revisions().processes, 1);
+        let (generation, _) = snapshots.begin_process_refresh(400, true).unwrap();
+        assert_eq!(
+            snapshots.finish_process_refresh(generation, Ok(groups), 400),
+            SnapshotFinish::Unchanged
+        );
+        assert_eq!(snapshots.revisions().processes, 1);
+        let changed_groups = vec![ProcessGroup {
+            name: "demo".to_string(),
+            pids: vec![7, 8],
+            memory: 1,
+            exe_path: None,
+        }];
+        let (generation, _) = snapshots.begin_process_refresh(500, true).unwrap();
+        assert_eq!(
+            snapshots.finish_process_refresh(generation, Ok(changed_groups), 500),
+            SnapshotFinish::Changed
+        );
+        assert_eq!(snapshots.revisions().processes, 2);
+    }
+
+    #[test]
+    fn snapshot_read_is_not_blocked_while_fingerprint_is_computed() {
+        let cell = Arc::new(SnapshotCell::<GatedSnapshot>::new());
+        let (generation, _) = cell.begin_refresh(0, 100, true).unwrap();
+        assert_eq!(
+            cell.finish(generation, Ok(GatedSnapshot::plain(1)), 0),
+            SnapshotFinish::Changed
+        );
+
+        let gate = Arc::new(TestGate::new());
+        let (generation, _) = cell.begin_refresh(10, 100, true).unwrap();
+        let worker_cell = Arc::clone(&cell);
+        let worker_gate = Arc::clone(&gate);
+        let worker = thread::spawn(move || {
+            worker_cell.finish(
+                generation,
+                Ok(GatedSnapshot {
+                    value: 2,
+                    fingerprint_gate: Some(worker_gate),
+                    drop_gate: None,
+                }),
+                10,
+            )
+        });
+        assert!(
+            gate.wait_entered(Duration::from_secs(2)),
+            "worker should be computing the fingerprint off the lock"
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_cell = Arc::clone(&cell);
+        thread::spawn(move || {
+            let value = reader_cell.snapshot().map(|snapshot| snapshot.value);
+            let _ = tx.send(value);
+        });
+        let read = rx.recv_timeout(Duration::from_secs(2));
+        gate.release();
+        assert_eq!(read, Ok(Some(1)));
+        assert_eq!(worker.join().unwrap(), SnapshotFinish::Changed);
+        assert_eq!(cell.snapshot().unwrap().value, 2);
+    }
+
+    #[test]
+    fn snapshot_read_is_not_blocked_while_replaced_snapshot_drops() {
+        let cell = Arc::new(SnapshotCell::<GatedSnapshot>::new());
+        let drop_gate = Arc::new(TestGate::new());
+        let (generation, _) = cell.begin_refresh(0, 100, true).unwrap();
+        assert_eq!(
+            cell.finish(
+                generation,
+                Ok(GatedSnapshot {
+                    value: 1,
+                    fingerprint_gate: None,
+                    drop_gate: Some(Arc::clone(&drop_gate)),
+                }),
+                0,
+            ),
+            SnapshotFinish::Changed
+        );
+
+        let (generation, _) = cell.begin_refresh(10, 100, true).unwrap();
+        let worker_cell = Arc::clone(&cell);
+        let worker =
+            thread::spawn(move || worker_cell.finish(generation, Ok(GatedSnapshot::plain(2)), 10));
+        assert!(
+            drop_gate.wait_entered(Duration::from_secs(2)),
+            "replaced snapshot should be dropping off the lock"
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_cell = Arc::clone(&cell);
+        thread::spawn(move || {
+            let value = reader_cell.snapshot().map(|snapshot| snapshot.value);
+            let _ = tx.send(value);
+        });
+        let read = rx.recv_timeout(Duration::from_secs(2));
+        drop_gate.release();
+        assert_eq!(read, Ok(Some(2)));
+        assert_eq!(worker.join().unwrap(), SnapshotFinish::Changed);
+        assert_eq!(cell.snapshot().unwrap().value, 2);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_bookmark_snapshot_publish_vs_ui_search_latency() {
+        use std::hint::black_box;
+        use std::sync::mpsc;
+
+        const BOOKMARK_COUNT: usize = 20_000;
+        const SAMPLES: usize = 2_000;
+
+        let bookmarks: Arc<Vec<commandeer_files::Bookmark>> = Arc::new(
+            (0..BOOKMARK_COUNT)
+                .map(|index| commandeer_files::Bookmark {
+                    name: format!("Example bookmark {index:05}"),
+                    url: format!("https://site-{:03}.example.test/path/{index}", index % 500),
+                    browser: "Chrome".to_string(),
+                })
+                .collect(),
+        );
+        let snapshots = Arc::new(ProviderSnapshots::new());
+        let prepared = PreparedBookmarks::new(&bookmarks);
+        let (generation, _) = snapshots.begin_bookmark_refresh(0, true).unwrap();
+        assert_eq!(
+            snapshots.finish_bookmark_refresh(generation, Ok(prepared.clone()), 0),
+            SnapshotFinish::Changed
+        );
+        assert_eq!(snapshots.revisions().bookmarks, 1);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_snapshots = Arc::clone(&snapshots);
+        let worker_stop = Arc::clone(&stop);
+        let (prepared_tx, prepared_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut publishes = 0usize;
+            let mut first = true;
+            while !worker_stop.load(Ordering::SeqCst) {
+                let next = prepared.clone();
+                if first {
+                    first = false;
+                    let _ = prepared_tx.send(());
+                }
+                if let Some((generation, _)) = worker_snapshots.begin_bookmark_refresh(0, true) {
+                    assert_eq!(
+                        worker_snapshots.finish_bookmark_refresh(generation, Ok(next), 0),
+                        SnapshotFinish::Unchanged
+                    );
+                    publishes += 1;
+                }
+                thread::yield_now();
+            }
+            publishes
+        });
+        prepared_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("bookmark publish worker should prepare a snapshot");
+
+        let mut samples = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            let start = Instant::now();
+            let snapshot = snapshots.bookmarks().expect("warmed bookmark snapshot");
+            let rows = snapshot.search("ht");
+            let elapsed = start.elapsed();
+            assert_eq!(rows.len(), BOOKMARK_COUNT);
+            black_box(&rows);
+            samples.push(elapsed.as_secs_f64() * 1000.0);
+        }
+        stop.store(true, Ordering::SeqCst);
+        let publishes = worker.join().unwrap();
+        assert!(publishes > 0, "worker should publish unchanged snapshots");
+        assert_eq!(
+            snapshots.revisions().bookmarks,
+            1,
+            "unchanged publishes must not bump the revision"
+        );
+
+        samples.sort_by(|a, b| a.total_cmp(b));
+        let percentile = |p: f64| {
+            let rank = ((p / 100.0) * samples.len() as f64).ceil() as usize;
+            samples[rank.clamp(1, samples.len()) - 1]
+        };
+        println!(
+            "UI snapshot()+search under 20,000-bookmark unchanged refresh: n={SAMPLES} publishes={publishes} p50={:.4} ms p95={:.4} ms p99={:.4} ms max={:.4} ms",
+            percentile(50.0),
+            percentile(95.0),
+            percentile(99.0),
+            samples[samples.len() - 1]
+        );
     }
 }

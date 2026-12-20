@@ -111,20 +111,66 @@ impl PreparedBookmark {
     }
 }
 
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &byte in bytes {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(FNV_PRIME);
+    }
+}
+
+fn hash_usize(hash: &mut u64, value: usize) {
+    hash_bytes(hash, &(value as u64).to_le_bytes());
+}
+
+fn hash_str(hash: &mut u64, value: &str) {
+    hash_usize(hash, value.len());
+    hash_bytes(hash, value.as_bytes());
+}
+
+/// Cheap content fingerprint over the raw bookmark records, computed while
+/// preparing the snapshot so publication can compare it off the hot lock.
+fn fingerprints(bookmarks: &[Bookmark]) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS;
+    hash_usize(&mut hash, bookmarks.len());
+    for bookmark in bookmarks {
+        hash_str(&mut hash, &bookmark.name);
+        hash_str(&mut hash, &bookmark.url);
+        hash_str(&mut hash, &bookmark.browser);
+    }
+    hash
+}
+
 /// Warmed bookmark snapshot prepared for repeated synchronous searches.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PreparedBookmarks {
     entries: Vec<Arc<PreparedBookmark>>,
+    fingerprint: u64,
+}
+
+impl Default for PreparedBookmarks {
+    fn default() -> Self {
+        Self::new(&[])
+    }
 }
 
 impl PreparedBookmarks {
     pub fn new(bookmarks: &[Bookmark]) -> Self {
         Self {
+            fingerprint: fingerprints(bookmarks),
             entries: bookmarks
                 .iter()
                 .map(|bookmark| Arc::new(PreparedBookmark::new(bookmark)))
                 .collect(),
         }
+    }
+
+    /// Cheap content identity for snapshot publication; equal bookmark records
+    /// always produce the same fingerprint.
+    pub fn content_fingerprint(&self) -> u64 {
+        self.fingerprint
     }
 
     pub fn len(&self) -> usize {
