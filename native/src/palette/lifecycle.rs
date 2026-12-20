@@ -95,6 +95,7 @@ impl Palette {
             vm: Rc::clone(&vm),
             shown_vm: Rc::clone(&vm),
             rendered_vm: vm,
+            action_panel_snapshot: None,
             input,
             mixer,
             usage_panels,
@@ -435,6 +436,7 @@ impl Palette {
         self.restore_on_hide = false;
         self.refresh_catalog_on_focus = false;
         self.paint_request_queued = false;
+        self.action_panel_snapshot = None;
         self.resize.hidden();
         self.resize_task = None;
         self.resize_task_token = None;

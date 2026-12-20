@@ -78,6 +78,11 @@ pub struct ViewModel {
     /// Shared between view models while the ranked rows are unchanged, so
     /// `Arc::ptr_eq` means "same rows". Selection lives in `selected_index`.
     pub rows: Arc<Vec<ViewModelRow>>,
+    /// Provider command snapshots this view was projected from. Key dispatch
+    /// resolves dynamic commands against these snapshots so a painted row runs
+    /// the command it showed, not one that arrived before the next paint.
+    pub provider_commands: Arc<Vec<Arc<Command>>>,
+    pub provider_results: Arc<Vec<Arc<ProviderCommand>>>,
     pub total_matches: usize,
     pub selected_index: usize,
     pub selection_needs_reconcile: bool,
@@ -111,6 +116,7 @@ pub struct ViewModelInput<'a> {
     pub inline_outputs: &'a HashMap<String, String>,
     pub features: FeatureFlags,
     pub live_preview: Option<&'a LivePreview>,
+    pub provider_results: Arc<Vec<Arc<ProviderCommand>>>,
 }
 
 /// Explicit content revisions supplied by the engine. Direct callers use
@@ -841,6 +847,8 @@ fn compute_impl(
     cache: &mut ViewModelCache,
 ) -> ViewModel {
     let state = input.state;
+    let provider_commands_snapshot = Arc::clone(&state.provider_commands);
+    let provider_results_snapshot = Arc::clone(&input.provider_results);
     let at = state.at_mode();
     let current_step = state.current_step();
     let is_input_step = current_step.is_some_and(|step| step.is_input_step());
@@ -1367,6 +1375,8 @@ fn compute_impl(
 
     ViewModel {
         rows,
+        provider_commands: provider_commands_snapshot,
+        provider_results: provider_results_snapshot,
         total_matches,
         selected_index: clamped_index,
         selection_needs_reconcile,
@@ -1463,6 +1473,7 @@ mod tests {
             inline_outputs,
             features: FeatureFlags::default(),
             live_preview: None,
+            provider_results: Arc::new(Vec::new()),
         }
     }
 

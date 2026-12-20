@@ -30,8 +30,9 @@ use std::{
 };
 
 use async_channel::Receiver;
-use commandeer_core::palette::{PaletteState, StepKind};
+use commandeer_core::palette::{Command, PaletteState, StepKind};
 use commandeer_engine::{Engine, EngineEvent, ViewModel};
+use commandeer_providers::ProviderCommand;
 use commandeer_runtime::{
     focus::{AutoHidePolicy, ClickAwayBoundary},
     identity::ProfileIdentity,
@@ -61,6 +62,15 @@ pub(crate) use state::{ActiveStep, HudState, PaletteInit, PaletteIntent, Runtime
 
 pub(crate) const ROOT_PLACEHOLDER: &str = "Search commands...";
 
+/// Provider commands an open action panel was rendered from. The panel can
+/// outlive a provider refresh that changed the list underneath it; executing
+/// its entries must still resolve the command the user opened actions for.
+#[derive(Clone)]
+pub(crate) struct ActionPanelSnapshot {
+    provider_commands: Arc<Vec<Arc<Command>>>,
+    provider_results: Arc<Vec<Arc<ProviderCommand>>>,
+}
+
 pub struct Palette {
     engine: Engine,
     state: PaletteState,
@@ -68,6 +78,7 @@ pub struct Palette {
     /// The view model the user saw (or synchronously produced by user input).
     shown_vm: Rc<ViewModel>,
     rendered_vm: Rc<ViewModel>,
+    action_panel_snapshot: Option<ActionPanelSnapshot>,
     input: Entity<TextInput>,
     mixer: Entity<Mixer>,
     usage_panels: Entity<UsagePanels>,

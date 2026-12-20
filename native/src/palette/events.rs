@@ -89,6 +89,9 @@ impl Palette {
                     return;
                 }
                 let vm = self.engine.apply_action(&mut self.state, action);
+                if !self.state.action_panel.open {
+                    self.action_panel_snapshot = None;
+                }
                 if self.already_shows(&vm, cx) {
                     return;
                 }
@@ -166,6 +169,9 @@ impl Palette {
         cx: &mut Context<Self>,
     ) {
         let vm = self.engine.apply_action(&mut self.state, action);
+        if !self.state.action_panel.open {
+            self.action_panel_snapshot = None;
+        }
         if self.already_shows(&vm, cx) {
             self.shown_vm = Rc::clone(&self.vm);
             return;

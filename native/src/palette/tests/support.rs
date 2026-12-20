@@ -256,15 +256,35 @@ impl ClipboardBackend for TestClipboard {
     }
 }
 
-struct TestProcesses;
+#[derive(Default)]
+pub(super) struct TestProcesses {
+    processes: Mutex<Vec<ProcessInfo>>,
+    pub(super) killed: Mutex<Vec<u32>>,
+}
+
+impl TestProcesses {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn set(&self, processes: Vec<ProcessInfo>) {
+        *self.processes.lock().unwrap() = processes;
+    }
+}
+
 impl ProcessBackend for TestProcesses {
     fn list_processes(&self) -> Result<Vec<ProcessInfo>, String> {
-        Ok(Vec::new())
+        Ok(self.processes.lock().unwrap().clone())
     }
     fn snapshot_processes(&self) -> Vec<ProcessInfo> {
-        Vec::new()
+        self.processes.lock().unwrap().clone()
     }
-    fn kill_process(&self, _: u32) -> Result<(), String> {
+    fn kill_process(&self, pid: u32) -> Result<(), String> {
+        self.killed.lock().unwrap().push(pid);
+        Ok(())
+    }
+    fn kill_process_named(&self, pid: u32, _: &str) -> Result<(), String> {
+        self.killed.lock().unwrap().push(pid);
         Ok(())
     }
 }
@@ -354,6 +374,7 @@ pub(super) struct World {
     pub(super) scripts: Arc<TestScripts>,
     pub(super) shell: Arc<TestShell>,
     pub(super) prefs: Arc<TestPrefs>,
+    pub(super) processes: Arc<TestProcesses>,
     pub(super) intents: Sender<PaletteIntent>,
 }
 
@@ -390,6 +411,7 @@ pub(super) fn open_world_with_prefs(
     let prefs = Arc::new(TestPrefs::new());
     configure_prefs(&prefs);
     let shell = Arc::new(TestShell::default());
+    let processes = Arc::new(TestProcesses::new());
     let usage_session = UsagePanels::open_session(&paths);
     let services = HostServices {
         paths,
@@ -402,7 +424,7 @@ pub(super) fn open_world_with_prefs(
         shell: shell.clone(),
         bookmarks: Arc::new(TestBookmarks),
         clipboard: Arc::new(TestClipboard::default()),
-        processes: Arc::new(TestProcesses),
+        processes: processes.clone(),
         audio: Arc::new(TestAudio),
         monitors: Arc::new(TestMonitors),
         windows: Arc::new(TestWindows),
@@ -444,6 +466,7 @@ pub(super) fn open_world_with_prefs(
         scripts,
         shell,
         prefs,
+        processes,
         intents,
     };
     // The first catalog load runs on an engine thread. Adopt it before the

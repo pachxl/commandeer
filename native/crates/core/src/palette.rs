@@ -2450,7 +2450,10 @@ impl PaletteState {
         {
             return Some(command.clone());
         }
-        self.provider_commands
+        let provider_commands = view
+            .provider_commands
+            .map_or(self.provider_commands.as_slice(), |commands| commands);
+        provider_commands
             .iter()
             .find(|command| command.id.as_str() == id)
             .map(|command| command.as_ref().clone())
@@ -3253,6 +3256,9 @@ pub struct PaletteView<'a> {
     visible_item: Option<&'a dyn Fn(usize) -> Option<&'a PaletteItem>>,
     pub action_items: &'a [ActionItem],
     pub commands: &'a [Command],
+    /// Provider commands the shown view model was computed from. `None`
+    /// falls back to the current state snapshot for non-key callers.
+    pub provider_commands: Option<&'a [Arc<Command>]>,
     pub live_preview: Option<&'a LivePreview>,
 }
 
@@ -3262,6 +3268,10 @@ impl fmt::Debug for PaletteView<'_> {
             .field("visible_items", &self.visible_len())
             .field("action_items", &self.action_items.len())
             .field("commands", &self.commands.len())
+            .field(
+                "provider_commands",
+                &self.provider_commands.map(|commands| commands.len()),
+            )
             .field("live_preview", &self.live_preview.is_some())
             .finish()
     }
@@ -3279,6 +3289,7 @@ impl<'a> PaletteView<'a> {
             visible_item: None,
             action_items,
             commands,
+            provider_commands: None,
             live_preview: None,
         }
     }
@@ -3297,8 +3308,14 @@ impl<'a> PaletteView<'a> {
             visible_item: Some(visible_item),
             action_items,
             commands,
+            provider_commands: None,
             live_preview: None,
         }
+    }
+
+    pub fn with_provider_commands(mut self, commands: &'a [Arc<Command>]) -> Self {
+        self.provider_commands = Some(commands);
+        self
     }
 
     pub fn with_live_preview(mut self, preview: &'a LivePreview) -> Self {

@@ -30,8 +30,8 @@ use crate::host::{NativeHost, UiReply, UiRequest};
 use crate::search_lane::{ProviderSnapshots, SearchContext, SearchLanes};
 use crate::services::HostServices;
 use crate::view_model::{
-    ViewModel, ViewModelCache, ViewModelInput, ViewModelRevisions, compute_with_revisions,
-    flat_cache_items, root_cache_items, root_tools_preview,
+    ViewModel, ViewModelCache, ViewModelInput, ViewModelRevisions, ViewModelRow,
+    compute_with_revisions, flat_cache_items, root_cache_items, root_tools_preview,
 };
 
 #[derive(Debug)]
@@ -518,6 +518,28 @@ pub struct KeyResult {
     pub view_model: ViewModel,
 }
 
+/// Command/item snapshots captured from the view model a key was dispatched
+/// against. Effects triggered by that key resolve dynamic commands through
+/// these snapshots instead of whatever provider search published last.
+#[derive(Clone, Default)]
+struct EffectContext {
+    provider_results: Option<Arc<Vec<Arc<ProviderCommand>>>>,
+    painted_rows: Option<Arc<Vec<ViewModelRow>>>,
+}
+
+impl EffectContext {
+    fn from_shown(shown: &ViewModel) -> Self {
+        Self {
+            provider_results: Some(Arc::clone(&shown.provider_results)),
+            painted_rows: Some(Arc::clone(&shown.rows)),
+        }
+    }
+
+    fn provider_results(&self) -> Option<&[Arc<ProviderCommand>]> {
+        self.provider_results.as_deref().map(Vec::as_slice)
+    }
+}
+
 /// Public palette orchestration handle.
 pub struct Engine {
     pub(crate) shared: Arc<EngineShared>,
@@ -688,7 +710,7 @@ impl Engine {
         let effects = state.apply(action);
         let vm = self
             .shared
-            .dispatch_effects_mut(effects, state, preserve_selection_id);
+            .dispatch_effects_mut(effects, state, preserve_selection_id, None);
         if refresh_provider {
             self.shared.clear_refresh_pending();
         }
@@ -721,7 +743,7 @@ impl Engine {
         {
             action_items = self
                 .shared
-                .core_action_items(selected)
+                .core_action_items(selected, &shown.provider_results)
                 .into_iter()
                 .map(|action| action.to_core_action_item())
                 .collect();
@@ -730,14 +752,16 @@ impl Engine {
         let commands = catalog.core_commands();
         let row_items = |index: usize| shown.rows.get(index).map(|row| &row.item);
         let mut view =
-            PaletteView::from_row_items(shown.rows.len(), &row_items, &action_items, commands);
+            PaletteView::from_row_items(shown.rows.len(), &row_items, &action_items, commands)
+                .with_provider_commands(shown.provider_commands.as_slice());
         if let Some(preview) = shown.live_preview.as_ref() {
             view = view.with_live_preview(preview);
         }
         let outcome = state.handle_key(event, &view);
-        let view_model = self
-            .shared
-            .dispatch_effects_mut(outcome.effects, state, None);
+        let context = EffectContext::from_shown(shown);
+        let view_model =
+            self.shared
+                .dispatch_effects_mut(outcome.effects, state, None, Some(&context));
         KeyResult {
             handled: outcome.handled,
             view_model,
@@ -932,6 +956,7 @@ impl EngineShared {
             self.current_preview(state, rates.as_ref())
         };
         let last_command = self.last_command.read().unwrap_or_else(|e| e.into_inner());
+        let provider_results = self.provider_results();
         let mut cache = self.view_cache.lock().unwrap_or_else(|e| e.into_inner());
         compute_with_revisions(
             ViewModelInput {
@@ -944,6 +969,7 @@ impl EngineShared {
                 inline_outputs: inline_outputs.as_ref(),
                 features,
                 live_preview: live_preview.as_ref(),
+                provider_results,
             },
             revisions,
             &mut cache,
@@ -971,6 +997,7 @@ impl EngineShared {
     fn core_action_items(
         &self,
         item: &PaletteItem,
+        provider_results: &[Arc<ProviderCommand>],
     ) -> Vec<commandeer_providers::actions::ItemAction> {
         let catalog = self
             .catalog
@@ -978,12 +1005,17 @@ impl EngineShared {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let overrides = self.overrides.read().unwrap_or_else(|e| e.into_inner());
-        let command = catalog.find(item.id.as_str());
+        let catalog_command = catalog.find(item.id.as_str());
+        let provider_command = provider_results
+            .iter()
+            .find(|command| command.id == item.id.as_str())
+            .map(Arc::as_ref);
+        let command = catalog_command.or(provider_command);
         let override_ = overrides.get(item.id.as_str());
         build_item_actions(&ActionContext {
             item,
             command,
-            is_root_command: command.is_some(),
+            is_root_command: catalog_command.is_some(),
             override_,
         })
     }
@@ -1355,6 +1387,14 @@ impl EngineShared {
     }
 
     fn resolve_command(&self, id: &str) -> Option<ProviderCommand> {
+        self.resolve_command_in(id, None)
+    }
+
+    fn resolve_command_in(
+        &self,
+        id: &str,
+        provider_results: Option<&[Arc<ProviderCommand>]>,
+    ) -> Option<ProviderCommand> {
         if let Some(command) = self
             .catalog
             .read()
@@ -1364,11 +1404,17 @@ impl EngineShared {
         {
             return Some(command);
         }
-        let results = self.provider_results();
-        results
-            .iter()
-            .find(|command| command.id == id)
-            .map(|command| command.as_ref().clone())
+        match provider_results {
+            Some(results) => results
+                .iter()
+                .find(|command| command.id == id)
+                .map(|command| command.as_ref().clone()),
+            None => self
+                .provider_results()
+                .iter()
+                .find(|command| command.id == id)
+                .map(|command| command.as_ref().clone()),
+        }
     }
 
     fn record_use_direct(self: &Arc<Self>, id: &str) {
@@ -1494,7 +1540,7 @@ impl EngineShared {
 
     fn dispatch_effects(self: &Arc<Self>, effects: Vec<Effect>, state: &PaletteState) -> ViewModel {
         for effect in effects {
-            self.handle_effect(effect, state);
+            self.handle_effect(effect, state, None);
         }
         let vm = self.view_model(state);
         self.observe_with_vm(state, vm)
@@ -1505,6 +1551,7 @@ impl EngineShared {
         effects: Vec<Effect>,
         state: &mut PaletteState,
         preserve_selection_id: Option<ItemId>,
+        context: Option<&EffectContext>,
     ) -> ViewModel {
         let mut queue: VecDeque<Effect> = effects.into();
         let mut searched_query: Option<String> = None;
@@ -1543,7 +1590,7 @@ impl EngineShared {
                         queue.push_front(effect);
                     }
                 }
-                other => self.handle_effect(other, state),
+                other => self.handle_effect(other, state, context),
             }
         }
         let mut vm = self.view_model(state);
@@ -1636,7 +1683,12 @@ impl EngineShared {
         vm
     }
 
-    fn handle_effect(self: &Arc<Self>, effect: Effect, state: &PaletteState) {
+    fn handle_effect(
+        self: &Arc<Self>,
+        effect: Effect,
+        state: &PaletteState,
+        context: Option<&EffectContext>,
+    ) {
         match effect {
             Effect::HidePalette => {
                 self.inline_poller.set_visible(false);
@@ -1891,7 +1943,9 @@ impl EngineShared {
                 command_id,
                 ..
             } => {
-                let Some(command) = self.resolve_command(command_id.as_str()) else {
+                let provider_results = context.and_then(EffectContext::provider_results);
+                let Some(command) = self.resolve_command_in(command_id.as_str(), provider_results)
+                else {
                     let _ = self.emit_action(PaletteAction::CompleteOperation {
                         request,
                         outcome: OperationOutcome::Failed(format!(
@@ -1932,7 +1986,9 @@ impl EngineShared {
                     });
             }
             Effect::CreateRootStep { command_id, .. } => {
-                let Some(command) = self.resolve_command(command_id.as_str()) else {
+                let provider_results = context.and_then(EffectContext::provider_results);
+                let Some(command) = self.resolve_command_in(command_id.as_str(), provider_results)
+                else {
                     return;
                 };
                 if let Some(factory) = command.root_step.as_ref() {
@@ -2060,31 +2116,45 @@ impl EngineShared {
                 action_id,
                 menu_path,
             } => {
+                let provider_results =
+                    match context.and_then(|context| context.provider_results.as_ref()) {
+                        Some(results) => Arc::clone(results),
+                        None => self.provider_results(),
+                    };
+                let painted_rows = context.and_then(|context| context.painted_rows.as_ref());
                 let selected = selected_item_id.as_ref().and_then(|id| {
-                    let vm = self.view_model(state);
-                    vm.selected_item
-                        .as_ref()
-                        .filter(|item| item.id == *id)
-                        .cloned()
-                        .or_else(|| {
-                            vm.rows
-                                .iter()
+                    painted_rows
+                        .and_then(|rows| {
+                            rows.iter()
                                 .find(|row| row.item.id == *id)
                                 .map(|row| row.item.clone())
                         })
                         .or_else(|| {
-                            state
-                                .item_cache
-                                .values()
-                                .flat_map(|items| items.iter())
-                                .find(|item| item.id == *id)
+                            let vm = self.view_model(state);
+                            vm.selected_item
+                                .as_ref()
+                                .filter(|item| item.id == *id)
                                 .cloned()
+                                .or_else(|| {
+                                    vm.rows
+                                        .iter()
+                                        .find(|row| row.item.id == *id)
+                                        .map(|row| row.item.clone())
+                                })
+                                .or_else(|| {
+                                    state
+                                        .item_cache
+                                        .values()
+                                        .flat_map(|items| items.iter())
+                                        .find(|item| item.id == *id)
+                                        .cloned()
+                                })
                         })
                 });
                 let Some(item) = selected else {
                     return;
                 };
-                let actions = self.core_action_items(&item);
+                let actions = self.core_action_items(&item, &provider_results);
                 let Some(action) = find_action(&actions, &menu_path, &action_id).cloned() else {
                     return;
                 };
@@ -2112,6 +2182,7 @@ impl EngineShared {
                                     &item,
                                     current_step_id,
                                     current_instance,
+                                    Some(provider_results),
                                 );
                             }
                             Err(error) => {
@@ -2194,6 +2265,7 @@ impl EngineShared {
         item: &PaletteItem,
         current_step_id: Option<StepId>,
         current_instance: Option<StepInstanceId>,
+        provider_results: Option<Arc<Vec<Arc<ProviderCommand>>>>,
     ) {
         match flow {
             ActionFlow::Stay => {}
@@ -2206,7 +2278,8 @@ impl EngineShared {
                 let _ = self.emit_action(PaletteAction::PushStep { step: core });
             }
             ActionFlow::ActivateCommand => {
-                let Some(command) = self.resolve_command(item.id.as_str()) else {
+                let snapshot = provider_results.as_deref().map(Vec::as_slice);
+                let Some(command) = self.resolve_command_in(item.id.as_str(), snapshot) else {
                     return;
                 };
                 let shared = Arc::clone(self);
@@ -2249,7 +2322,12 @@ impl EngineShared {
                 let _ = thread::Builder::new()
                     .name("commandeer-action-select".into())
                     .spawn(move || {
-                        shared.select_item_standalone(item, current_step_id, current_instance);
+                        shared.select_item_standalone(
+                            item,
+                            current_step_id,
+                            current_instance,
+                            provider_results,
+                        );
                     });
             }
         }
@@ -2260,6 +2338,7 @@ impl EngineShared {
         item: PaletteItem,
         current_step_id: Option<StepId>,
         current_instance: Option<StepInstanceId>,
+        provider_results: Option<Arc<Vec<Arc<ProviderCommand>>>>,
     ) {
         let mut host = self.host.clone();
         if let Some(step_id) = current_step_id {
@@ -2410,7 +2489,8 @@ impl EngineShared {
             }
             return;
         }
-        let Some(command) = self.resolve_command(&id) else {
+        let snapshot = provider_results.as_deref().map(Vec::as_slice);
+        let Some(command) = self.resolve_command_in(&id, snapshot) else {
             return;
         };
         if let Some(action) = command.action.as_ref() {
