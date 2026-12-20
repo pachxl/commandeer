@@ -589,7 +589,7 @@ pub struct ActionPanelState {
     /// is selected after an async refresh. If the row disappears from the
     /// current list, the engine still runs the painted target/command, matching
     /// the Enter rule ("what you see is what you run").
-    pub target_item: Option<PaletteItem>,
+    pub target_item: Option<Arc<PaletteItem>>,
 }
 
 impl ActionPanelState {
@@ -2770,7 +2770,7 @@ impl PaletteState {
                     step.is_input_step() || step.is_slider_step() || step.is_form_step()
                 });
                 if has_selected && !view.action_items.is_empty() && !suppress_actions {
-                    let target_item = view.selected_item(self).cloned();
+                    let target_item = view.selected_item(self).cloned().map(Arc::new);
                     effects.extend(self.apply(PaletteAction::OpenActionPanel {
                         items: view.action_items.to_vec(),
                     }));

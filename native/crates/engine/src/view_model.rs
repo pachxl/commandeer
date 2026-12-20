@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use commandeer_core::palette::{
-    AT_PREFIXES, ActionItem, CacheKey, Command, CommandSource, ItemPayload, LivePreview,
+    AT_PREFIXES, ActionItem, CacheKey, Command, CommandSource, ItemId, ItemPayload, LivePreview,
     MAX_VISIBLE_ITEMS, PaletteItem, PaletteState, PendingConfirmation, SETTINGS_COMMAND_ID,
     SessionId, StepId, StepInstanceId, StepKind, VOLUME_MIXER_COMMAND_ID, build_fallback_items,
     command_to_item,
@@ -64,6 +64,9 @@ pub struct ActionPanelViewModel {
     pub items: Vec<ActionItem>,
     pub selected_index: usize,
     pub effective_index: usize,
+    /// The row the panel was opened for. Pointer activation only accepts a
+    /// painted panel whose target still matches the live panel.
+    pub target_id: Option<ItemId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1371,6 +1374,11 @@ fn compute_impl(
         items: state.current_action_menu().to_vec(),
         selected_index: state.action_panel.selected_index,
         effective_index: state.effective_action_index(),
+        target_id: state
+            .action_panel
+            .target_item
+            .as_ref()
+            .map(|item| item.id.clone()),
     });
 
     ViewModel {

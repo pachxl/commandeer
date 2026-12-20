@@ -527,7 +527,7 @@ struct EffectContext {
     painted_rows: Option<Arc<Vec<ViewModelRow>>>,
     /// The target pinned by an open action panel, captured before the panel is
     /// closed by its own activation effect.
-    action_panel_target: Option<PaletteItem>,
+    action_panel_target: Option<Arc<PaletteItem>>,
 }
 
 impl EffectContext {
@@ -539,7 +539,7 @@ impl EffectContext {
         }
     }
 
-    fn with_action_panel_target(mut self, target: Option<PaletteItem>) -> Self {
+    fn with_action_panel_target(mut self, target: Option<Arc<PaletteItem>>) -> Self {
         self.action_panel_target = target;
         self
     }
@@ -794,7 +794,7 @@ impl Engine {
         effects: Vec<Effect>,
         state: &mut PaletteState,
         shown: &ViewModel,
-        action_panel_target: Option<PaletteItem>,
+        action_panel_target: Option<Arc<PaletteItem>>,
     ) -> ViewModel {
         let context =
             EffectContext::from_shown(shown).with_action_panel_target(action_panel_target);
@@ -2161,7 +2161,9 @@ impl EngineShared {
                         None => self.provider_results(),
                     };
                 let painted_rows = context.and_then(|context| context.painted_rows.as_ref());
-                let pinned_target = context.and_then(|context| context.action_panel_target.clone());
+                let pinned_target = context
+                    .and_then(|context| context.action_panel_target.as_deref())
+                    .cloned();
                 let selected = pinned_target.or_else(|| {
                     selected_item_id.as_ref().and_then(|id| {
                         painted_rows

@@ -506,6 +506,41 @@ fn action_click_runs_painted_provider_snapshot_not_latest_search(cx: &mut TestAp
     assert_eq!(processes.killed.lock().unwrap().as_slice(), &[1]);
 }
 
+#[gpui::test]
+fn stale_action_click_after_panel_reopened_for_other_row_runs_nothing(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    open_two_process_rows(&world, cx);
+    cx.simulate_keystrokes("ctrl-k");
+    world.draw(cx);
+
+    // Before the next paint: close the panel, move to delta, reopen the panel
+    // for it and click the still-painted demo panel. All in one update so no
+    // frame runs in between.
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            for key in ["escape", "down", "ctrl-k"] {
+                assert!(palette.on_keystroke(&keystroke_event(key), window, cx));
+            }
+            let target = |vm: &ViewModel| {
+                vm.action_panel
+                    .as_ref()
+                    .and_then(|panel| panel.target_id.as_ref())
+                    .map(|id| id.as_str().to_owned())
+            };
+            assert_eq!(
+                target(&palette.rendered_vm).as_deref(),
+                Some("process:kill:demo")
+            );
+            assert_eq!(target(&palette.vm).as_deref(), Some("process:kill:delta"));
+            palette.on_action_click(0, window, cx);
+        });
+    });
+    world.settle(cx);
+    assert!(world.processes.killed.lock().unwrap().is_empty());
+    assert!(world.view(cx, |palette| palette.state.action_panel.open));
+}
+
 fn open_two_process_rows(world: &World, cx: &mut VisualTestContext) {
     world
         .processes

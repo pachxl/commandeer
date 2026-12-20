@@ -454,7 +454,13 @@ impl Palette {
         let Some(current_item) = current.items.get(index) else {
             return;
         };
-        if rendered_item.id != current_item.id {
+        // The painted panel must be the live panel: same target row, same
+        // submenu and same action. Otherwise a panel reopened for another row
+        // before repaint could run that row's action from a stale click.
+        if rendered_item.id != current_item.id
+            || rendered.target_id != current.target_id
+            || rendered.title != current.title
+        {
             return;
         }
         let selected_item_id = self
