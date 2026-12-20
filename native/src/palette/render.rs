@@ -46,6 +46,7 @@ impl gpui::Render for Palette {
         let weak = cx.entity().downgrade();
         let geometry = Rc::clone(&self.geometry);
         let results_height = geometry.results_height();
+        let borders = geometry.section_borders();
 
         let pointer_weak = weak.clone();
         let mut root = div()
@@ -99,6 +100,7 @@ impl gpui::Render for Palette {
                 slider.step,
                 slider.icon.as_deref().unwrap_or("eye"),
                 on_change,
+                borders.header_bottom,
             ));
         } else if !vm.is_form_step && !vm.is_volume_mixer_step {
             root = root.child(search_bar(
@@ -106,6 +108,7 @@ impl gpui::Render for Palette {
                 self.input.clone(),
                 self.state.loading,
                 vm.live_preview.as_ref(),
+                borders.header_bottom,
             ));
         }
 
@@ -116,6 +119,7 @@ impl gpui::Render for Palette {
                 &error.title,
                 Some(&error.message),
                 a11y_active,
+                borders.error_bottom,
             ));
         }
         if !vm.breadcrumb.is_empty() {
@@ -133,6 +137,7 @@ impl gpui::Render for Palette {
                 &loading.title,
                 Some(&loading.message),
                 a11y_active,
+                borders.loading_bottom,
             ));
         }
         if let Some(empty) = vm.empty.as_ref() {
@@ -142,6 +147,7 @@ impl gpui::Render for Palette {
                 &empty.title,
                 Some(&empty.message),
                 a11y_active,
+                borders.empty_bottom,
             ));
         }
 
@@ -208,6 +214,7 @@ impl gpui::Render for Palette {
             let mut results_row = div()
                 .id("palette-results")
                 .flex()
+                .flex_shrink_0()
                 .w_full()
                 .h(px(results_height))
                 .min_h(px(0.))
@@ -224,10 +231,11 @@ impl gpui::Render for Palette {
             let mixer_height = geometry.mixer_height();
             root = root.child(
                 div()
-                    .w_full()
-                    .h(px(mixer_height))
                     .flex()
                     .flex_col()
+                    .flex_shrink_0()
+                    .w_full()
+                    .h(px(mixer_height))
                     .child(self.mixer.clone()),
             );
         }
@@ -237,18 +245,10 @@ impl gpui::Render for Palette {
             root = root.child(form);
         }
 
-        // During a shrink hold the window is taller than its content; keep the
-        // footer on the bottom edge with a flexible spacer above the panels.
-        if geometry.holding {
-            root = root.child(
-                div()
-                    .debug_selector(|| "palette-footer-spacer".into())
-                    .w_full()
-                    .flex_1()
-                    .min_h(px(0.)),
-            );
-        }
-
+        // During a typing shrink hold the window keeps its previous height for
+        // SHRINK_DEBOUNCE; content stays top-aligned at its natural height and
+        // the unused strip below the footer is plain window background, matching
+        // the Tauri reference. No flexible spacer or section may stretch.
         // Usage panels render between the body and the footer.
         root = root.child(self.usage_panels.clone());
 

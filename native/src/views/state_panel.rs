@@ -25,6 +25,7 @@ pub fn state_panel(
     title: &str,
     message: Option<&str>,
     a11y_active: bool,
+    bottom_border: bool,
 ) -> AnyElement {
     let title = SharedString::from(title);
     let message = message.map(SharedString::from);
@@ -67,6 +68,7 @@ pub fn state_panel(
     }
     let panel = div()
         .id("palette-state-panel")
+        .debug_selector(|| "palette-state-panel".into())
         .role(if kind == StateKind::Error {
             Role::Alert
         } else {
@@ -79,15 +81,21 @@ pub fn state_panel(
         .flex()
         .items_center()
         .justify_center()
+        .flex_shrink_0()
         .w_full()
         .min_h(px(STATE_PANEL_HEIGHT))
         .h(px(STATE_PANEL_HEIGHT))
         .gap(px(11.))
         .px(px(20.))
         .py(px(18.))
-        .text_color(color)
-        .border_b_1()
-        .border_color(theme.divider)
+        .text_color(color);
+    let panel = if bottom_border {
+        // Fixed border-box height keeps this divider inside STATE_PANEL_HEIGHT.
+        panel.border_b_1().border_color(theme.divider)
+    } else {
+        panel
+    };
+    let panel = panel
         .child(div().flex().flex_shrink_0().child(icon_element))
         .child(text_column);
     polite_live_region(panel, a11y_active).into_any_element()

@@ -253,11 +253,13 @@ pub fn footer(theme: &PaletteTheme, props: &FooterProps) -> AnyElement {
 
     div()
         .id("palette-footer")
+        .debug_selector(|| "palette-footer".into())
         .role(Role::Group)
         .aria_label("Footer")
         .flex()
         .items_center()
         .justify_between()
+        .flex_shrink_0()
         .w_full()
         .h(px(FOOTER_HEIGHT))
         .px(px(10.))

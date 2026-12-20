@@ -688,7 +688,7 @@ impl Render for FormView {
             .aria_label("Form")
             .flex()
             .flex_col()
-            .flex_1()
+            .flex_shrink_0()
             .min_h(px(0.))
             .w_full()
             .overflow_y_scroll()

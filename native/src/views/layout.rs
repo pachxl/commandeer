@@ -227,7 +227,92 @@ pub struct PaletteLayout {
     pub show_empty_state: bool,
     pub results: ResultsLayout,
     pub form: Option<FormLayout>,
+    pub show_mixer: bool,
     pub show_footer: bool,
+}
+
+/// Which bottom-edge dividers are painted by sections that own one. The
+/// reference paints a 1px `--divider` line between sections; where a
+/// bottom-border section (header, error/loading/empty state) sits directly
+/// above a top-border section (first usage panel or footer), one of the two
+/// borders must be omitted so the divider is one line, not two stacked pixels.
+/// The top-border section always keeps its border because its height model,
+/// unlike the fixed-height header/state panels, includes it in auto content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SectionBorders {
+    pub header_bottom: bool,
+    pub error_bottom: bool,
+    pub loading_bottom: bool,
+    pub empty_bottom: bool,
+}
+
+impl PaletteLayout {
+    pub fn section_borders(&self, show_usage_panels: bool) -> SectionBorders {
+        #[derive(Clone, Copy)]
+        enum Section {
+            Header,
+            Error,
+            Breadcrumb,
+            Loading,
+            Empty,
+            Results,
+            Mixer,
+            Form,
+            UsagePanels,
+            Footer,
+        }
+
+        let mut sections = Vec::with_capacity(10);
+        if self.header != HeaderLayout::None {
+            sections.push(Section::Header);
+        }
+        if self.show_error {
+            sections.push(Section::Error);
+        }
+        if self.show_breadcrumb {
+            sections.push(Section::Breadcrumb);
+        }
+        if self.show_loading_state {
+            sections.push(Section::Loading);
+        }
+        if self.show_empty_state {
+            sections.push(Section::Empty);
+        }
+        if !matches!(self.results, ResultsLayout::None) {
+            sections.push(Section::Results);
+        }
+        if self.show_mixer {
+            sections.push(Section::Mixer);
+        }
+        if self.form.is_some() {
+            sections.push(Section::Form);
+        }
+        if show_usage_panels {
+            sections.push(Section::UsagePanels);
+        }
+        if self.show_footer {
+            sections.push(Section::Footer);
+        }
+
+        let mut borders = SectionBorders::default();
+        for (index, section) in sections.iter().enumerate() {
+            let paints_top_next = matches!(
+                sections.get(index + 1),
+                Some(Section::UsagePanels | Section::Footer)
+            );
+            if paints_top_next {
+                continue;
+            }
+            match section {
+                Section::Header => borders.header_bottom = true,
+                Section::Error => borders.error_bottom = true,
+                Section::Loading => borders.loading_bottom = true,
+                Section::Empty => borders.empty_bottom = true,
+                _ => {}
+            }
+        }
+        borders
+    }
 }
 
 /// Exact height of the reference search bar shell.
@@ -444,6 +529,7 @@ mod tests {
                 detail_height: 0.0,
             },
             form: None,
+            show_mixer: false,
             show_footer: true,
         };
         let expected = SEARCH_HEIGHT
@@ -488,5 +574,100 @@ mod tests {
             label: String::new(),
             value: String::new(),
         };
+    }
+
+    fn list_layout(header: HeaderLayout) -> PaletteLayout {
+        PaletteLayout {
+            header,
+            show_footer: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn adjacent_sections_paint_exactly_one_divider() {
+        let search = HeaderLayout::Search {
+            preview_has_sublabel: false,
+        };
+        // Directly above usage panels or the footer, the following top border
+        // is the single divider; the header omits its bottom border.
+        let header_only = list_layout(search);
+        assert_eq!(header_only.section_borders(true), SectionBorders::default());
+        assert_eq!(
+            header_only.section_borders(false),
+            SectionBorders::default()
+        );
+        let slider_only = list_layout(HeaderLayout::Slider);
+        assert_eq!(slider_only.section_borders(true), SectionBorders::default());
+
+        // Results separate the header from the next top-bordered section, so
+        // the header keeps its own bottom divider.
+        let with_results = PaletteLayout {
+            results: ResultsLayout::List {
+                item_count: 1,
+                detail_height: 0.0,
+            },
+            ..header_only.clone()
+        };
+        assert!(with_results.section_borders(true).header_bottom);
+        assert!(with_results.section_borders(false).header_bottom);
+
+        // Breadcrumb has no border in the Default style: the search bottom
+        // divider and the panel/footer top divider remain distinct lines.
+        let with_breadcrumb = PaletteLayout {
+            show_breadcrumb: true,
+            ..header_only.clone()
+        };
+        let borders = with_breadcrumb.section_borders(true);
+        assert!(borders.header_bottom);
+
+        // Error state directly above panels/footer suppresses its bottom
+        // border; the panel/footer top border is the single line at the seam.
+        let with_error = PaletteLayout {
+            show_error: true,
+            ..header_only.clone()
+        };
+        let borders = with_error.section_borders(true);
+        assert!(borders.header_bottom);
+        assert!(!borders.error_bottom);
+        let borders = with_error.section_borders(false);
+        assert!(borders.header_bottom);
+        assert!(!borders.error_bottom);
+
+        // With a breadcrumb between the error panel and the panels, the error's
+        // bottom border is the line above the breadcrumb and the panel top
+        // border is the line below it.
+        let with_error_breadcrumb = PaletteLayout {
+            show_error: true,
+            show_breadcrumb: true,
+            ..header_only.clone()
+        };
+        let borders = with_error_breadcrumb.section_borders(true);
+        assert!(borders.header_bottom);
+        assert!(borders.error_bottom);
+        let borders = with_error_breadcrumb.section_borders(false);
+        assert!(borders.header_bottom);
+        assert!(borders.error_bottom);
+
+        let with_loading_and_results = PaletteLayout {
+            show_loading_state: true,
+            results: ResultsLayout::List {
+                item_count: 2,
+                detail_height: 0.0,
+            },
+            ..header_only.clone()
+        };
+        let borders = with_loading_and_results.section_borders(true);
+        assert!(borders.header_bottom);
+        assert!(borders.loading_bottom);
+
+        let with_empty = PaletteLayout {
+            show_empty_state: true,
+            ..header_only.clone()
+        };
+        assert!(with_empty.section_borders(true).header_bottom);
+        assert!(!with_empty.section_borders(true).empty_bottom);
+        assert!(with_empty.section_borders(false).header_bottom);
+        assert!(!with_empty.section_borders(false).empty_bottom);
     }
 }

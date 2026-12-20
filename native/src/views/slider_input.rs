@@ -52,6 +52,7 @@ pub fn slider_input(
     step: f64,
     icon_name: &str,
     on_change: SliderChangeCallback,
+    bottom_border: bool,
 ) -> AnyElement {
     let percent = if max > min {
         ((value - min) / (max - min)).clamp(0., 1.) as f32
@@ -142,7 +143,8 @@ pub fn slider_input(
             }
         });
 
-    div()
+    let mut shell = div()
+        .debug_selector(|| "palette-slider-bar".into())
         .flex()
         .items_center()
         .flex_shrink_0()
@@ -150,9 +152,12 @@ pub fn slider_input(
         .h(px(SLIDER_HEIGHT))
         .gap(px(10.))
         .px(px(14.))
-        .py(px(8.))
-        .border_b_1()
-        .border_color(theme.divider)
+        .py(px(8.));
+    if bottom_border {
+        // Fixed border-box height keeps this divider inside SLIDER_HEIGHT.
+        shell = shell.border_b_1().border_color(theme.divider);
+    }
+    shell
         .child(icon(
             icon_name,
             crate::views::layout::SEARCH_ICON_SIZE,

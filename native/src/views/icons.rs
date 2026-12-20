@@ -379,6 +379,7 @@ mod tests {
                         "Loading",
                         None,
                         false,
+                        true,
                     ))
                     .child(search_spinner(
                         14.0,

@@ -124,7 +124,9 @@ impl Palette {
                 self.adopt_async_vm(vm, window, cx);
             }
             EngineEvent::FeaturesChanged(features) => {
-                self.sync_panel_visibility(features, cx);
+                if self.sync_panel_visibility(features, window, cx) && self.visible {
+                    cx.notify();
+                }
                 let vm = self.engine.observe(&self.state);
                 self.adopt_async_vm(vm, window, cx);
             }
@@ -197,14 +199,24 @@ impl Palette {
         self.request_paint(window, cx);
     }
 
-    pub(crate) fn sync_panel_visibility(&mut self, features: FeatureFlags, cx: &mut Context<Self>) {
+    pub(crate) fn sync_panel_visibility(
+        &mut self,
+        features: FeatureFlags,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let visibility = panel_visibility(features);
         if visibility == self.last_panel_visibility {
-            return;
+            return false;
         }
         self.last_panel_visibility = visibility;
         self.usage_panels
             .update(cx, |panels, cx| panels.set_visible(visibility, cx));
+        // Visibility is an explicit settings/layout change, not typing churn:
+        // recompute and apply the new height in this same update instead of
+        // letting the content shrink ahead of a 100 ms hold.
+        let _ = self.sync_window_height(window, cx);
+        true
     }
 
     pub(crate) fn on_intent(

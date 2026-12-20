@@ -52,8 +52,8 @@ pub use layout::{
     RESULT_ROW_HEIGHT, RESULTS_LIST_MAX_HEIGHT, RESULTS_LIST_PADDING_X, RESULTS_LIST_PADDING_Y,
     ROW_GAP, ROW_PADDING_X, ROW_RADIUS, ResultsLayout, SEARCH_HEIGHT,
     SEARCH_HEIGHT_WITH_PREVIEW_SUBLABEL, SEARCH_ICON_SIZE, SLIDER_HEIGHT, STATE_PANEL_HEIGHT,
-    SUBLABEL_FONT_SIZE, content_height, form_field_height, form_view_height, grid_cell_height,
-    results_grid_height, results_list_height, search_height, window_height,
+    SUBLABEL_FONT_SIZE, SectionBorders, content_height, form_field_height, form_view_height,
+    grid_cell_height, results_grid_height, results_list_height, search_height, window_height,
 };
 pub use markdown::{InlineSpan, MarkdownBlock, estimate_markdown_height, markdown_body};
 pub use result_row::RowSelectCallback;
