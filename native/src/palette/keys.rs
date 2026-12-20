@@ -17,9 +17,9 @@ use commandeer_core::{
     palette::{Effect, Key, KeyEvent, PaletteAction, StepKind},
     perf::{self, Mark},
 };
-use gpui::{Context, KeystrokeEvent, Window};
+use gpui::{Context, KeystrokeEvent, Pixels, Point, Window};
 
-use crate::palette::Palette;
+use crate::palette::{Palette, sync::same_view_model};
 
 impl Palette {
     pub(crate) fn install_key_interceptor(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -140,15 +140,39 @@ impl Palette {
     ) -> bool {
         perf::mark(Mark::KeyInput, 0, 0);
         let shown = Rc::clone(&self.shown_vm);
+        let keyboard_navigation = matches!(
+            key_event.key,
+            Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight
+        );
+        let previous_selection = shown.selected_index;
         let result = self.engine.handle_key(&mut self.state, key_event, &shown);
         if !result.handled {
             return false;
+        }
+        if same_view_model(&self.vm, &result.view_model) {
+            self.shown_vm = Rc::clone(&self.vm);
+            return true;
+        }
+        if keyboard_navigation && result.view_model.selected_index != previous_selection {
+            self.note_keyboard_selection();
         }
         let vm = Rc::new(result.view_model);
         self.vm = Rc::clone(&vm);
         self.shown_vm = vm;
         self.sync_ui(window, cx);
-        cx.notify();
+        true
+    }
+
+    pub(crate) fn record_pointer_position(&mut self, position: Point<Pixels>) {
+        self.redraw.last_pointer = Some(position);
+    }
+
+    fn pointer_moved(&mut self, window: &Window) -> bool {
+        let position = window.mouse_position();
+        if self.redraw.last_pointer == Some(position) {
+            return false;
+        }
+        self.redraw.last_pointer = Some(position);
         true
     }
 
@@ -164,6 +188,7 @@ impl Palette {
         {
             return;
         }
+        self.record_pointer_position(window.mouse_position());
         if self.action_panel_open() {
             let _ = self
                 .engine
@@ -188,7 +213,6 @@ impl Palette {
         self.vm = Rc::clone(&vm);
         self.shown_vm = vm;
         self.sync_ui(window, cx);
-        cx.notify();
     }
 
     pub(crate) fn on_row_hover(
@@ -197,6 +221,9 @@ impl Palette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.pointer_moved(window) {
+            return;
+        }
         if !self.visible
             || self.input.read(cx).composing()
             || self.state.confirmation.pending.is_some()
@@ -257,7 +284,7 @@ impl Palette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.visible || !self.action_panel_open() {
+        if !self.pointer_moved(window) || !self.visible || !self.action_panel_open() {
             return;
         }
         self.apply_user_action(

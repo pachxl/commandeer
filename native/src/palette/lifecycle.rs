@@ -97,7 +97,7 @@ impl Palette {
             icons: icons::IconLoader::new(init.enable_icons),
             icon_task: None,
             icon_worker: None,
-            icon_request_signature: String::new(),
+            redraw: Default::default(),
             detail: DetailContent::default(),
             detail_item_id: None,
             detail_generation: 0,
@@ -265,7 +265,6 @@ impl Palette {
         self.icons.pause();
         self.icon_task = None;
         self.icon_worker = None;
-        self.icon_request_signature.clear();
         self.detail_generation = self.detail_generation.wrapping_add(1);
         self.detail_task = None;
         self.detail = DetailContent::default();
