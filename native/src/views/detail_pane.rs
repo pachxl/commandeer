@@ -187,6 +187,7 @@ pub fn detail_pane(theme: &PaletteTheme, content: &DetailContent) -> AnyElement 
         crate::views::layout::BASE_WIDTH * DETAIL_WIDTH_FRACTION - DETAIL_PADDING_X * 2.0 - 1.0;
     let mut pane = div()
         .id("palette-detail-pane")
+        .debug_selector(|| "palette-detail-pane".into())
         .flex()
         .flex_col()
         .flex_shrink_0()

@@ -89,6 +89,9 @@ impl Palette {
             None if init.os_shell && window_id != 0 => Arc::new(shell::ShellOpen),
             None => Arc::new(crate::palette::open::VirtualOpen::new()),
         };
+        let detail_loader = init
+            .detail_loader
+            .unwrap_or_else(crate::palette::detail::default_loader);
         let mut palette = Self {
             engine: init.engine,
             state,
@@ -140,6 +143,8 @@ impl Palette {
             icon_worker: None,
             redraw: Default::default(),
             detail: DetailContent::default(),
+            detail_cache: crate::palette::detail::DetailCache::default(),
+            detail_loader,
             detail_item_id: None,
             detail_generation: 0,
             detail_task: None,
@@ -273,6 +278,7 @@ impl Palette {
             timing.usage_ms = started.elapsed().as_secs_f64() * 1000.0;
             started = Instant::now();
         }
+        self.preload_detail_for_open(window, cx);
         self.sync_ui(window, cx);
         #[cfg(test)]
         {

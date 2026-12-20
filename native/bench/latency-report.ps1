@@ -39,7 +39,7 @@ function Write-JsonFile([string]$Path, $Value) {
 }
 
 function Format-Culture([double]$Value, [string]$Format = '0.###') {
-    return [string]::Format([Globalization.CultureInfo]::InvariantCulture, $Format, $Value)
+    return $Value.ToString($Format, [Globalization.CultureInfo]::InvariantCulture)
 }
 
 function Format-NullableNumber($Value) {

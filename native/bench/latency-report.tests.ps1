@@ -351,6 +351,9 @@ try {
     Assert-True ($report.Markdown -match 'Before/after comparison') 'markdown has comparison section'
     Assert-True ($report.Markdown -match '\| Metric \| Before \| After \| Delta \| Delta % \|') 'markdown has before/after table header'
     Assert-True ($report.Markdown -match 'QueryInputToRenderEnd\.P50Ms') 'markdown has comparison metric row'
+    Assert-True ($report.Markdown -match 'Refresh rate used for long frame-gap threshold: 60 Hz') 'markdown formats refresh rate instead of the format string'
+    Assert-True ($report.Markdown -match '(?m)^\| QueryInputToRenderEnd \| 1 \| 11 \| 11 \| 11 \| 11 \|$') 'markdown latency table prints invariant numeric values'
+    Assert-True ($report.Markdown -match '(?m)^\| QueryInputToRenderEnd\.P50Ms \| 11 \| 5 \| -6 \| -54\.55 \|$') 'markdown comparison table prints invariant numeric values'
     Write-Output 'ok 8 - before/after comparison'
 
     # 9. Metadata-only invocation selects its trial traces.

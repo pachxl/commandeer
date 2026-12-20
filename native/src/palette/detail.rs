@@ -1,8 +1,10 @@
 //! Background detail-pane loading (file metadata, text preview, image
-//! thumbnail). Runs on the GPUI background executor; the UI thread only
-//! receives already-decoded values and `RenderImage`s.
+//! thumbnail). Runs off the UI thread (GPUI background executor or the
+//! pre-reveal helper thread); the UI thread only receives already-decoded
+//! values and `RenderImage`s. A bounded cache of recent panes keeps warm
+//! reopens synchronous, validated with `std::fs::metadata` size+mtime only.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::SystemTime};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use commandeer_core::palette::{ItemPayload, PaletteItem};
@@ -11,10 +13,101 @@ use gpui::RenderImage;
 
 use crate::views::{DetailContent, DetailFileInfo, is_image_path, is_markdown_path, is_text_path};
 
-fn item_path(item: &PaletteItem) -> Option<String> {
+pub(crate) const DETAIL_CACHE_CAPACITY: usize = 16;
+
+/// Loads the complete detail pane for one selection. Runs only off the UI
+/// thread (a pre-reveal helper thread or the GPUI background executor).
+pub(crate) type DetailLoader = Arc<dyn Fn(PaletteItem) -> DetailContent + Send + Sync>;
+
+pub(crate) fn default_loader() -> DetailLoader {
+    Arc::new(load_detail)
+}
+
+pub(crate) fn item_path(item: &PaletteItem) -> Option<String> {
     match &item.data {
         ItemPayload::Text(path) => Some(path.clone()),
         _ => item.id.as_str().strip_prefix("file:").map(str::to_owned),
+    }
+}
+
+/// Cheap cache validation stamp (size + mtime only; never reads content or a
+/// thumbnail). Missing/unreadable paths store `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    pub(crate) fn read(path: &str) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DetailCacheKey {
+    pub(crate) item_id: String,
+    pub(crate) path: Option<String>,
+}
+
+impl DetailCacheKey {
+    pub(crate) fn for_item(item: &PaletteItem) -> Self {
+        Self {
+            item_id: item.id.as_str().to_owned(),
+            path: item_path(item),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedDetail {
+    key: DetailCacheKey,
+    stamp: Option<FileStamp>,
+    content: DetailContent,
+}
+
+/// Small LRU of last-loaded detail panes kept across palette hide sessions.
+/// Entries are validated on read with `std::fs::metadata` size+mtime only, so
+/// a normal reopen with the same top selection needs no loader call at all.
+#[derive(Default)]
+pub(crate) struct DetailCache {
+    entries: Vec<CachedDetail>,
+}
+
+impl DetailCache {
+    pub(crate) fn get(&mut self, key: &DetailCacheKey) -> Option<DetailContent> {
+        let index = self.entries.iter().position(|entry| &entry.key == key)?;
+        let stamp = key.path.as_deref().and_then(FileStamp::read);
+        if self.entries[index].stamp != stamp {
+            self.entries.remove(index);
+            return None;
+        }
+        let entry = self.entries.remove(index);
+        let content = entry.content.clone();
+        self.entries.insert(0, entry);
+        Some(content)
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        key: DetailCacheKey,
+        stamp: Option<FileStamp>,
+        content: DetailContent,
+    ) {
+        self.entries.retain(|entry| entry.key != key);
+        self.entries.insert(
+            0,
+            CachedDetail {
+                key,
+                stamp,
+                content,
+            },
+        );
+        self.entries.truncate(DETAIL_CACHE_CAPACITY);
     }
 }
 

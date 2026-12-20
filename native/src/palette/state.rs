@@ -16,7 +16,10 @@ use gpui::WindowHandle;
 use crate::{
     autostart::Autostart,
     capture::Overlay,
-    palette::open::{HotkeyBridge, OpenRoute},
+    palette::{
+        detail::DetailLoader,
+        open::{HotkeyBridge, OpenRoute},
+    },
     residents::Residents,
     theme::{PaletteTheme, ThemeChoices},
 };
@@ -119,6 +122,8 @@ pub(crate) struct PaletteInit {
     pub native_open: Option<Arc<dyn crate::palette::open::NativeOpen>>,
     /// Optional synthetic source for the System Stats usage panel.
     pub stats_source: Option<Arc<dyn Fn() -> SystemStats + Send + Sync>>,
+    /// Optional synthetic detail-pane loader for tests.
+    pub detail_loader: Option<DetailLoader>,
 }
 
 #[derive(Clone)]

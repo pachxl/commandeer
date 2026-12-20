@@ -205,6 +205,7 @@ pub fn start(
             auto_hide,
             native_open: None,
             stats_source: None,
+            detail_loader: None,
         };
         let dimensions = size(px(shell::WIDTH as f32), px(230.0));
         let bounds = cx.update(|cx| Bounds::centered(None, dimensions, cx));

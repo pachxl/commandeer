@@ -456,6 +456,7 @@ pub(super) fn open_world_with_prefs(
         auto_hide: AutoHidePolicy::Enabled,
         native_open: None,
         stats_source: None,
+        detail_loader: None,
     };
     configure(&mut init);
     let (palette, vcx) = cx.add_window_view(move |window, cx| Palette::new(window, init, cx));
