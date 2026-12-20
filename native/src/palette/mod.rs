@@ -13,6 +13,7 @@ mod keys;
 mod layout_calc;
 mod lifecycle;
 mod render;
+pub(crate) mod resize;
 mod startup;
 mod state;
 mod sync;
@@ -70,6 +71,7 @@ pub struct Palette {
     usage_panels: Entity<UsagePanels>,
     form: Option<Entity<FormView>>,
     form_subs: Vec<Subscription>,
+    form_observer: Option<(Entity<FormView>, Subscription)>,
     active_step: Option<ActiveStep>,
     root_focus: FocusHandle,
     window_handle: AnyWindowHandle,
@@ -79,17 +81,17 @@ pub struct Palette {
     theme_choices: ThemeChoices,
     theme: PaletteTheme,
     scale: f64,
-    applied_scale: f64,
     transparency: Option<f64>,
     auto_hide: AutoHidePolicy,
     click_away: ClickAwayBoundary,
     visible: bool,
     restore_on_hide: bool,
     previous: Option<Foreground>,
-    layout_height: i32,
-    desired_height: i32,
-    resize_generation: u64,
+    geometry: Rc<layout_calc::LayoutSnapshot>,
+    resize: resize::ResizeController,
+    resizer: Box<dyn resize::NativeResize>,
     resize_task: Option<Task<()>>,
+    resize_task_token: Option<resize::ResizeToken>,
     startup_notice: Option<String>,
     toasts: Vec<ToastMessage>,
     next_toast_id: u64,
@@ -280,6 +282,7 @@ impl Palette {
         self.icon_task = None;
         self.icon_worker = None;
         self.resize_task = None;
+        self.resize_task_token = None;
         self.detail_task = None;
         self.engine_task = None;
         self.intent_task = None;

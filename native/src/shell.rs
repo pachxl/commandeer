@@ -1,6 +1,8 @@
 //! Native palette visibility and positioning. This adapter owns the HWND operations.
 
-use commandeer_core::perf::{self, Mark};
+use crate::palette::resize::{
+    NativeResize, PhysicalBounds, PhysicalSize, ResizeOutcome, logical_to_physical,
+};
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
@@ -146,9 +148,13 @@ fn key(key: VIRTUAL_KEY, up: bool) -> INPUT {
 }
 
 /// Show the palette using a palette-scale-aware width (0.5x–1.5x).
-pub fn show_scaled(window: isize, height: i32, scale: f64) -> anyhow::Result<Option<Foreground>> {
+pub fn show_scaled(
+    window: isize,
+    height: i32,
+    scale: f64,
+) -> anyhow::Result<(Option<Foreground>, ResizeOutcome)> {
     let previous = Foreground::capture();
-    place(window, width_for_scale(scale), height, true)?;
+    let outcome = place(window, width_for_scale(scale), height, true)?;
     let window = HWND(window as *mut _);
     unsafe {
         if GetForegroundWindow() != window {
@@ -161,15 +167,29 @@ pub fn show_scaled(window: isize, height: i32, scale: f64) -> anyhow::Result<Opt
             anyhow::bail!("Windows did not give Commandeer foreground focus");
         }
     }
-    Ok(previous)
+    Ok((previous, outcome))
 }
 
 /// Position and size the hidden palette using a palette-scale-aware width.
-pub fn prepare_scaled(window: isize, height: i32, scale: f64) -> anyhow::Result<()> {
+pub fn prepare_scaled(window: isize, height: i32, scale: f64) -> anyhow::Result<ResizeOutcome> {
     place(window, width_for_scale(scale), height, false)
 }
 
-fn place(window: isize, logical_width: i32, height: i32, reveal: bool) -> anyhow::Result<()> {
+fn rect_bounds(rect: RECT) -> PhysicalBounds {
+    PhysicalBounds {
+        x: rect.left,
+        y: rect.top,
+        width: rect.right - rect.left,
+        height: rect.bottom - rect.top,
+    }
+}
+
+fn place(
+    window: isize,
+    logical_width: i32,
+    height: i32,
+    reveal: bool,
+) -> anyhow::Result<ResizeOutcome> {
     let window = HWND(window as *mut _);
     unsafe {
         let mut pointer = POINT::default();
@@ -185,8 +205,8 @@ fn place(window: isize, logical_width: i32, height: i32, reveal: bool) -> anyhow
         );
         let (mut dpi_x, mut dpi_y) = (96, 96);
         GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)?;
-        let width = (logical_width * dpi_x as i32 + 48) / 96;
-        let height = (height * dpi_y as i32 + 48) / 96;
+        let width = logical_to_physical(logical_width, dpi_x);
+        let height = logical_to_physical(height, dpi_y);
         let area = info.rcWork;
         let x = area.left + (area.right - area.left - width) / 2;
         let y = area.top + (area.bottom - area.top) / 5;
@@ -199,18 +219,23 @@ fn place(window: isize, logical_width: i32, height: i32, reveal: bool) -> anyhow
         let mut current = RECT::default();
         GetWindowRect(window, &mut current)?;
         if current != target {
-            SetWindowPos(
-                window,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                width,
-                height,
-                SWP_NOACTIVATE,
-            )?;
+            let flags = if reveal {
+                SWP_NOACTIVATE | SWP_SHOWWINDOW
+            } else {
+                SWP_NOACTIVATE
+            };
+            SetWindowPos(window, Some(HWND_TOPMOST), x, y, width, height, flags)?;
             // A monitor change can replace the bounds during WM_DPICHANGED.
             GetWindowRect(window, &mut current)?;
             if current != target {
+                SetWindowPos(window, Some(HWND_TOPMOST), x, y, width, height, flags)?;
+                GetWindowRect(window, &mut current)?;
+            }
+            Ok(ResizeOutcome::Applied(rect_bounds(current)))
+        } else if reveal {
+            if IsWindowVisible(window).as_bool() {
+                Ok(ResizeOutcome::Unchanged)
+            } else {
                 SetWindowPos(
                     window,
                     Some(HWND_TOPMOST),
@@ -218,23 +243,99 @@ fn place(window: isize, logical_width: i32, height: i32, reveal: bool) -> anyhow
                     y,
                     width,
                     height,
-                    SWP_NOACTIVATE,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 )?;
+                GetWindowRect(window, &mut current)?;
+                Ok(ResizeOutcome::Applied(rect_bounds(current)))
             }
-        }
-        if reveal {
-            SetWindowPos(
-                window,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                width,
-                height,
-                SWP_SHOWWINDOW,
-            )?;
+        } else {
+            Ok(ResizeOutcome::Unchanged)
         }
     }
-    Ok(())
+}
+
+pub(crate) fn dpi_for_window(window: isize) -> u32 {
+    let handle = HWND(window as *mut _);
+    let dpi = unsafe { GetDpiForWindow(handle) };
+    dpi.max(96) as u32
+}
+
+pub(crate) fn physical_bounds(window: &Window) -> Option<PhysicalBounds> {
+    let handle = hwnd(window).ok()?;
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(handle, &mut rect).ok()? };
+    Some(rect_bounds(rect))
+}
+
+pub(crate) struct ShellResizer {
+    window: isize,
+}
+
+impl ShellResizer {
+    pub(crate) fn new(window: isize) -> Self {
+        Self { window }
+    }
+}
+
+impl NativeResize for ShellResizer {
+    fn resize(&mut self, target: PhysicalSize) -> ResizeOutcome {
+        resize_window_physical(self.window, target)
+    }
+}
+
+/// Resize the palette to a physical size while preserving the fixed top edge.
+/// A width change recenters horizontally on the palette's monitor; a
+/// height-only change keeps the origin. Sub-two-pixel height changes are
+/// ignored so DPI rounding never writes.
+fn resize_window_physical(window: isize, target: PhysicalSize) -> ResizeOutcome {
+    let handle = HWND(window as *mut _);
+    unsafe {
+        let mut rect = RECT::default();
+        if let Err(error) = GetWindowRect(handle, &mut rect) {
+            eprintln!("Palette resize: {error:#}");
+            return ResizeOutcome::Failed;
+        }
+        let current = rect_bounds(rect);
+        let width_changed = current.width != target.width;
+        let height_changed = (current.height - target.height).abs() >= 2;
+        if !width_changed && !height_changed {
+            return ResizeOutcome::Unchanged;
+        }
+        let mut left = current.x;
+        if width_changed {
+            let monitor = MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                let area = info.rcWork;
+                left = area.left + (area.right - area.left - target.width) / 2;
+            }
+        }
+        if let Err(error) = SetWindowPos(
+            handle,
+            None,
+            left,
+            current.y,
+            target.width,
+            target.height,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        ) {
+            eprintln!("Palette resize: {error:#}");
+            return ResizeOutcome::Failed;
+        }
+        let mut actual = rect;
+        if GetWindowRect(handle, &mut actual).is_err() {
+            return ResizeOutcome::Applied(PhysicalBounds {
+                x: left,
+                y: current.y,
+                width: target.width,
+                height: target.height,
+            });
+        }
+        ResizeOutcome::Applied(rect_bounds(actual))
+    }
 }
 
 pub fn hide(window: &Window) {
@@ -249,53 +350,6 @@ pub fn is_visible(window: isize) -> bool {
 
 pub fn is_foreground(window: isize) -> bool {
     unsafe { GetForegroundWindow() == HWND(window as *mut _) }
-}
-
-/// Resize the palette height while keeping the palette-scale-aware width. A
-/// width change recenters horizontally on the monitor the palette sits on
-/// without moving its top edge; a height-only change keeps the origin.
-pub fn resize_height_scaled(
-    window: &Window,
-    logical_height: i32,
-    scale: f64,
-) -> anyhow::Result<()> {
-    let handle = hwnd(window)?;
-    unsafe {
-        let mut rect = RECT::default();
-        GetWindowRect(handle, &mut rect)?;
-        let dpi = GetDpiForWindow(handle).max(96) as i32;
-        let height = (logical_height * dpi + 48) / 96;
-        let width = (width_for_scale(scale) * dpi + 48) / 96;
-        let width_changed = rect.right - rect.left != width;
-        let height_changed = (rect.bottom - rect.top - height).abs() >= 2;
-        if !width_changed && !height_changed {
-            perf::mark(Mark::ResizeSkip, 0, 0);
-            return Ok(());
-        }
-        let mut left = rect.left;
-        if width_changed {
-            let monitor = MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST);
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                let area = info.rcWork;
-                left = area.left + (area.right - area.left - width) / 2;
-            }
-        }
-        SetWindowPos(
-            handle,
-            None,
-            left,
-            rect.top,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_NOZORDER,
-        )?;
-        perf::mark(Mark::ResizeWrite, i64::from(width), i64::from(height));
-    }
-    Ok(())
 }
 
 /// Set whole-window opacity (0.0 = fully opaque, 1.0 = fully transparent).

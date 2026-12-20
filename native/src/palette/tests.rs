@@ -1,6 +1,7 @@
 //! Headless GPUI palette tests.
 
 mod flows;
+mod geometry;
 mod pointer;
 mod requests;
 mod support;
