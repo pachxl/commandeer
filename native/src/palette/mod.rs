@@ -350,6 +350,7 @@ impl Palette {
     }
 
     fn shutdown_resources(&mut self) {
+        self.runtime.uninstall_hotkey_bridge();
         self.icon_task = None;
         self.icon_worker = None;
         self.resize_task = None;

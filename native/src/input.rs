@@ -226,6 +226,27 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Cancel any in-flight double/triple-click drag anchor. Its byte offsets
+    /// belong to the content that existed when the drag started.
+    fn cancel_drag_anchor(&mut self) {
+        self.is_selecting = false;
+        self.drag_selection = None;
+    }
+
+    fn clamp_range(&self, range: Range<usize>) -> Range<usize> {
+        clamp_text_range(&self.content, range)
+    }
+
+    fn debug_assert_ranges_valid(&self) {
+        assert_range_valid("selected_range", &self.content, &self.selected_range);
+        if let Some(marked) = &self.marked_range {
+            assert_range_valid("marked_range", &self.content, marked);
+        }
+        if let Some(DragSelection::Range { start, end }) = self.drag_selection {
+            assert_range_valid("drag_selection", &self.content, &(start..end));
+        }
+    }
+
     /// Set the initial/current value without touching the platform input
     /// handler. Useful when constructing a form field before it is mounted.
     pub fn set_initial_value(&mut self, value: &str) {
@@ -237,15 +258,18 @@ impl TextInput {
         self.last_line_starts.clear();
         self.last_shaped_content = "".into();
         self.scroll_offset = px(0.);
-        self.drag_selection = None;
+        self.cancel_drag_anchor();
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.debug_assert_ranges_valid();
     }
 
     pub fn set_query(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_drag_anchor();
         self.selected_range = 0..self.content.len();
         self.marked_range = None;
         self.replace_text_in_range(None, &query, window, cx);
+        self.debug_assert_ranges_valid();
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
@@ -440,19 +464,21 @@ impl TextInput {
     }
 
     fn restore(&mut self, snapshot: EditSnapshot, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_drag_anchor();
         self.content = snapshot.content;
-        self.selected_range = snapshot.selected_range;
+        self.selected_range = self.clamp_range(snapshot.selected_range);
         self.selection_reversed = snapshot.selection_reversed;
         self.marked_range = None;
         self.last_lines.clear();
         self.last_line_starts.clear();
         window.notify_text_input_changed(&self.focus_handle);
         window.notify_text_selection_changed(&self.focus_handle);
+        self.debug_assert_ranges_valid();
         cx.notify();
     }
 
     fn line_bounds(&self, offset: usize) -> (usize, usize) {
-        let offset = offset.min(self.content.len());
+        let offset = clamp_to_char_boundary(&self.content, offset);
         let start = self.content[..offset]
             .rfind('\n')
             .map(|index| index + 1)
@@ -604,17 +630,15 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+        let range = self.clamp_range(self.selected_range.clone());
+        if !range.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.content[range].to_string()));
         }
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+        let range = self.clamp_range(self.selected_range.clone());
+        if !range.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.content[range].to_string()));
             self.replace_text_in_range(None, "", window, cx)
         }
     }
@@ -626,11 +650,13 @@ impl TextInput {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let range = self.clamp_range(range);
         if self.selected_range == range && self.selection_reversed == reversed {
             return;
         }
         self.selected_range = range;
         self.selection_reversed = reversed;
+        self.debug_assert_ranges_valid();
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify()
     }
@@ -786,13 +812,47 @@ impl TextInput {
         self.last_shaped_marked_range = None;
         self.last_bounds = None;
         self.scroll_offset = px(0.);
-        self.is_selecting = false;
-        self.drag_selection = None;
+        self.cancel_drag_anchor();
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.debug_assert_ranges_valid();
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
+}
+
+fn clamp_to_char_boundary(text: &str, offset: usize) -> usize {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+fn clamp_text_range(text: &str, range: Range<usize>) -> Range<usize> {
+    let start = clamp_to_char_boundary(text, range.start);
+    let mut end = clamp_to_char_boundary(text, range.end);
+    if end < start {
+        end = start;
+    }
+    start..end
+}
+
+fn assert_range_valid(name: &str, content: &str, range: &Range<usize>) {
+    debug_assert!(
+        range.start <= range.end,
+        "{name} is reversed: {range:?} for content len {}",
+        content.len()
+    );
+    debug_assert!(
+        range.end <= content.len(),
+        "{name} is past content end {}: {range:?}",
+        content.len()
+    );
+    debug_assert!(
+        content.is_char_boundary(range.start) && content.is_char_boundary(range.end),
+        "{name} is not on character boundaries: {range:?}"
+    );
 }
 
 fn read_unicode_text_with_retry(
@@ -1027,7 +1087,7 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let range = self.range_from_utf16(&range_utf16);
+        let range = self.clamp_range(self.range_from_utf16(&range_utf16));
         actual_range.replace(self.range_to_utf16(&range));
         Some(self.content[range].to_string())
     }
@@ -1038,8 +1098,9 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        let range = self.clamp_range(self.selected_range.clone());
         Some(UTF16Selection {
-            range: self.range_to_utf16(&self.selected_range),
+            range: self.range_to_utf16(&range),
             reversed: self.selection_reversed,
         })
     }
@@ -1069,13 +1130,14 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Range<usize>> {
         self.marked_range
             .as_ref()
-            .map(|range| self.range_to_utf16(range))
+            .map(|range| self.range_to_utf16(&self.clamp_range(range.clone())))
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.marked_range.take().is_none() {
             return;
         }
+        self.debug_assert_ranges_valid();
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -1087,11 +1149,13 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.debug_assert_ranges_valid();
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        let range = self.clamp_range(range);
 
         let next = self.content[0..range.start].to_owned() + new_text + &self.content[range.end..];
         let new_cursor = range.start + new_text.len();
@@ -1102,15 +1166,19 @@ impl EntityInputHandler for TextInput {
         if !content_changed && !had_marked && !selection_changed {
             return;
         }
+        if content_changed || had_marked {
+            self.cancel_drag_anchor();
+        }
         if content_changed {
             if !had_marked {
                 self.push_undo();
             }
             self.content = next.into();
         }
-        self.selected_range = new_range;
+        self.selected_range = self.clamp_range(new_range);
         self.selection_reversed = false;
         self.marked_range = None;
+        self.debug_assert_ranges_valid();
         if content_changed || had_marked {
             window.notify_text_input_changed(&self.focus_handle);
         }
@@ -1128,11 +1196,13 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.debug_assert_ranges_valid();
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        let range = self.clamp_range(range);
 
         let next = self.content[0..range.start].to_owned() + new_text + &self.content[range.end..];
         let new_marked = if new_text.is_empty() {
@@ -1155,15 +1225,17 @@ impl EntityInputHandler for TextInput {
         if !content_changed && !marked_changed && !selection_changed {
             return;
         }
+        self.cancel_drag_anchor();
         if self.marked_range.is_none() && content_changed {
             self.push_undo();
         }
         if content_changed {
             self.content = next.into();
         }
-        self.marked_range = new_marked;
-        self.selected_range = new_selected;
+        self.marked_range = new_marked.map(|range| self.clamp_range(range));
+        self.selected_range = self.clamp_range(new_selected);
         self.selection_reversed = false;
+        self.debug_assert_ranges_valid();
 
         if content_changed || marked_changed {
             window.notify_text_input_changed(&self.focus_handle);
@@ -1190,7 +1262,7 @@ impl EntityInputHandler for TextInput {
             }
             return None;
         }
-        let range = self.range_from_utf16(&range_utf16);
+        let range = self.clamp_range(self.range_from_utf16(&range_utf16));
         let line_height = self.last_line_height;
         let (start_line, start_x) = self.offset_x(range.start)?;
         let (end_line, end_x) = self.offset_x(range.end)?;
@@ -1228,7 +1300,7 @@ impl EntityInputHandler for TextInput {
                 .into_iter()
                 .collect();
         }
-        let range = self.range_from_utf16(&range_utf16);
+        let range = self.clamp_range(self.range_from_utf16(&range_utf16));
         let line_height = self.last_line_height;
         let scroll = self.scroll_offset;
         let mut rects = Vec::new();
@@ -1240,8 +1312,13 @@ impl EntityInputHandler for TextInput {
             if low >= high {
                 continue;
             }
-            let x1 = (bounds.left() + line.x_for_index(low - start) - scroll).max(bounds.left());
-            let x2 = (bounds.left() + line.x_for_index(high - start) - scroll).min(bounds.right());
+            let low = clamp_to_char_boundary(&line.text, low - start);
+            let high = clamp_to_char_boundary(&line.text, high - start);
+            if low >= high {
+                continue;
+            }
+            let x1 = (bounds.left() + line.x_for_index(low) - scroll).max(bounds.left());
+            let x2 = (bounds.left() + line.x_for_index(high) - scroll).min(bounds.right());
             if x2 <= x1 || x1 >= bounds.right() || x2 <= bounds.left() {
                 continue;
             }
