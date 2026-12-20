@@ -20,7 +20,7 @@ Correctness comes first, then input latency, then consistent presentation, then 
 
 ## Performance targets and reference measurements
 
-The [ledger](windows-gpui-ledger.md) reports 6.550 ms median and 11.369 ms p95 for 240 warmed view-model samples with 5,000 synthetic scripts. That benchmark excludes actual drawing. The previous zero-delay activation trace put 22 of 25 first characters in the native query field before the startup race fix. Repeat it on the current build. Neither number establishes current displayed latency.
+The [ledger](windows-gpui-ledger.md) records the 2026-12-20 overhaul: on the 280 Hz reference display with 5,000 commands, query input to frame is p50 2.0–2.7 ms and p95 4.0–4.6 ms, ranking p95 is 0.4–0.55 ms, and hotkey to first frame p95 is 9.3–9.9 ms. The 5,000-command view-model benchmark improved from 6.550 ms median / 11.369 ms p95 to 0.48 ms / 2.0 ms; the earlier figures remain the baseline. Benchmarks exclude actual drawing, and no trace proves displayed pixels. The previous zero-delay activation trace put 22 of 25 first characters in the native query field before the startup race fix; a fresh live zero-delay trace remains open.
 
 **Proposed targets** apply to warmed Windows release builds on the ledger machine, at scale 1.0, with 5,000 commands unless stated. Measure the current GPUI commit before changing it. Use the Tauri reference for behavior and appearance, the unchanged native build for speed, and the same optimized build with motion disabled for the motion comparison.
 
@@ -39,6 +39,20 @@ The [ledger](windows-gpui-ledger.md) reports 6.550 ms median and 11.369 ms p95 f
 
 A refresh interval is 16.67 ms at 60 Hz, 6.94 at 144, 4.17 at 240 and 3.57 at 280. A search can span multiple frames without freezing input. During continuous changes, aim for fewer than 1% of expected visual updates missing their intended refresh and no unexplained gap longer than two refreshes. Exclude static scenes and intentional holds from this calculation. Report stalls individually. Never average different refresh rates together.
 
+### Current policy constants
+
+Verified in source on 2026-12-20. Keep this table and the plan statuses below in sync with the owning modules.
+
+| Constant                |    Value | Owner                                                  | Role                                                            |
+| ----------------------- | -------: | ------------------------------------------------------ | --------------------------------------------------------------- |
+| `PROVIDER_DEBOUNCE_MS`  |      `0` | [palette.rs](../native/crates/core/src/palette.rs)     | Provider results apply without debounce                         |
+| `FIND_DEBOUNCE_MS`      |  `50 ms` | [palette.rs](../native/crates/core/src/palette.rs)     | File-find debounce                                              |
+| `SPINNER_SHOW_DELAY`    | `120 ms` | [icons.rs](../native/src/views/icons.rs)               | Loading spinner appears after 120 ms so fast work never flashes |
+| `SPINNER_MAX_FPS`       |     `30` | [icons.rs](../native/src/views/icons.rs)               | Loading spinner animation cap                                   |
+| `SHRINK_DEBOUNCE`       | `100 ms` | [layout_calc.rs](../native/src/palette/layout_calc.rs) | Shrink hold while typing                                        |
+| `DETAIL_PRELOAD_BUDGET` |   `6 ms` | [sync.rs](../native/src/palette/sync.rs)               | Maximum `prepare_open` wait for off-thread detail preload       |
+| `DETAIL_CACHE_CAPACITY` |     `16` | [detail.rs](../native/src/palette/detail.rs)           | Detail entries kept across hide                                 |
+
 ### Measurement options
 
 - Add an opt-in bounded event buffer using one monotonic timebase. Carry session, input sequence, query generation, catalog revision, frame number and resize generation. Use synthetic IDs only. Capture timings and counts without query strings, clipboard contents, file paths or private labels. Flush outside the measured loop.
@@ -52,19 +66,23 @@ Start with the most noticeable problem and the smallest useful change. Preserve 
 
 ### A. Make geometry predictable
 
+**Status (2026-12-20):** Implemented; steps 1–4 done. Step 5 (shorter shrink-hold comparison) remains open; the 100 ms control hold (`SHRINK_DEBOUNCE`) is retained.
+
 **Files** [layout_calc.rs](../native/src/palette/layout_calc.rs), [render.rs](../native/src/palette/render.rs), [sync.rs](../native/src/palette/sync.rs), [shell.rs](../native/src/shell.rs), [lifecycle.rs](../native/src/palette/lifecycle.rs).
 
 Today `sync_ui` and `render` both synchronize window height. Rendering then computes layout again. While the panel is taller than the target, another synchronization can recreate the 100 ms shrink timer even if the target is unchanged. An icon repaint can therefore postpone a shrink. The shell can ignore a sub-two-pixel change and still receive a deferred GPUI bounds notification from the caller.
 
-1. Extract a pure resize controller driven by layout changes, show/hide, DPI, scale, timers and frame ticks. Track desired logical size, last confirmed physical bounds, pending target, deadline, generation and session. Inject the clock and a fake native adapter for tests.
-2. Compute one immutable layout per geometry revision. Include header, breadcrumb, list/grid, detail, form, mixer, panels, error and footer. Invalidate on actual dimension changes. Feed that snapshot to both sizing and painting. Move native writes out of `render`. Preserve explicit size invalidation for independently updating child views and late detail loads.
-3. First retain the 100 ms policy as a comparison. An unchanged pending shrink keeps its original deadline. A changed target replaces the pending size. Recovery cancels it. Growth applies at the first safe layout opportunity. Flush at most one latest target per frame without adding an unconditional frame of latency. A bounded deadline prevents perpetual postponement during typing.
-4. Return applied, unchanged or failed from the shell adapter. Record actual bounds only after success. Notify GPUI once when needed, skip redundant bounds work and avoid recursive updates. Preserve the physical pixel dead band, fixed top edge, cursor-monitor choice, DPI and width-only recentering. Reconcile external resizes. Cancel pending work on hide. Reopen at the correct size before revealing.
-5. Compare immediate shrink, one-frame coalescing, 24 ms and 40 ms holds against the corrected 100 ms control. Prefer the shortest stable policy. Use immediate sizing for initial open, explicit step changes, scale and DPI changes. Keep footer and background aligned during any hold. Never combine a long wait with a long transition.
+1. Extract a pure resize controller driven by layout changes, show/hide, DPI, scale, timers and frame ticks. Track desired logical size, last confirmed physical bounds, pending target, deadline, generation and session. Inject the clock and a fake native adapter for tests. **Done.**
+2. Compute one immutable layout per geometry revision. Include header, breadcrumb, list/grid, detail, form, mixer, panels, error and footer. Invalidate on actual dimension changes. Feed that snapshot to both sizing and painting. Move native writes out of `render`. Preserve explicit size invalidation for independently updating child views and late detail loads. **Done.**
+3. First retain the 100 ms policy as a comparison. An unchanged pending shrink keeps its original deadline. A changed target replaces the pending size. Recovery cancels it. Growth applies at the first safe layout opportunity. Flush at most one latest target per frame without adding an unconditional frame of latency. A bounded deadline prevents perpetual postponement during typing. **Done; current policy keeps 100 ms.**
+4. Return applied, unchanged or failed from the shell adapter. Record actual bounds only after success. Notify GPUI once when needed, skip redundant bounds work and avoid recursive updates. Preserve the physical pixel dead band, fixed top edge, cursor-monitor choice, DPI and width-only recentering. Reconcile external resizes. Cancel pending work on hide. Reopen at the correct size before revealing. **Done.**
+5. Compare immediate shrink, one-frame coalescing, 24 ms and 40 ms holds against the corrected 100 ms control. Prefer the shortest stable policy. Use immediate sizing for initial open, explicit step changes, scale and DPI changes. Keep footer and background aligned during any hold. Never combine a long wait with a long transition. **Open:** visual comparison pending; 100 ms retained.
 
 **Exit test** Simulate 360 → 180 with 8 ms repaints for 200 ms. Exactly one shrink occurs at the original deadline under the control policy. Test 360 → 180 → 360, 180 → 360 → 220, repeated same-size events, rapid reversals, rounding, failure, hide/reopen and monitor changes. No stale callback may resize the next session. Record the bottom edge, footer and first row frame by frame.
 
 ### B. Separate ranking from selection
+
+**Status (2026-12-20):** Done. Prepared ranking caches, view-model work and painted-row activation snapshots are covered in the [ledger](windows-gpui-ledger.md).
 
 **Files** [engine.rs](../native/crates/engine/src/engine.rs), [view_model.rs](../native/crates/engine/src/view_model.rs), [ranking.rs](../native/crates/core/src/ranking.rs), [keys.rs](../native/src/palette/keys.rs).
 
@@ -76,6 +94,8 @@ Today `sync_ui` and `render` both synchronize window height. Rendering then comp
 **Exit test** Replay the [golden fixtures](../native/fixtures/README.md) with fixed time. Compare all ordered IDs, highlights and emitted effects. After one query, 1,000 selection changes must perform zero additional full searches. Include changes to pins, alias, last-use, live output, script removal and provider collisions.
 
 ### C. Reduce work per redraw
+
+**Status (2026-12-20):** Done. Loading spinners wait `SPINNER_SHOW_DELAY` (120 ms) and animate at `SPINNER_MAX_FPS` (30 fps); redraw, icon-batch and hover/scroll work is reduced.
 
 **Files** [sync.rs](../native/src/palette/sync.rs), [render.rs](../native/src/palette/render.rs), [results_list.rs](../native/src/views/results_list.rs), [events.rs](../native/src/palette/events.rs).
 
@@ -89,17 +109,21 @@ Today `sync_ui` and `render` both synchronize window height. Rendering then comp
 
 ### D. Keep typing independent of expensive work
 
+**Status (2026-12-20):** Ranking stays synchronous (step 1 decided not needed); steps 2–4 done; step 5's live zero-delay trace remains open.
+
 **Files** [engine.rs](../native/crates/engine/src/engine.rs), [events.rs](../native/src/palette/events.rs), [keys.rs](../native/src/palette/keys.rs), [lifecycle.rs](../native/src/palette/lifecycle.rs).
 
-1. Profile synchronous matching after B. Keep a measured fast path for small catalogs. When recent costs or input size predict a UI budget miss, move local ranking to a bounded worker with one active job and one replaceable pending job. No extra debounce on ordinary typing. Publish input and caret immediately.
-2. Send immutable data and generation tags. Check cancellation between batches. Validate session, mode, step instance, query, catalog and provider revisions before adopting successes, failures or loading state. No UI-thread waits on the worker, including shutdown. Drop obsolete work promptly.
-3. Preserve effect order. If Enter arrives during a pending query, retain at most one activation intent for that exact generation. Resolve navigation in event order against fresh results. Only dispatch once the matching selection is established for display. Never run an action if the ID or action changed under the user. Cancel on new query, focus loss, Escape, step change, composition, target replacement or session reset. Require existing confirmations. Ignore stale pointer targets. Never replay Enter against a fallback after a failed search.
-4. Keep file and provider work independent. Reuse the session Explorer snapshot, cancel superseded searches and publish an atomic snapshot of rows and action targets. Investigate catalog refresh on show. Reuse unchanged sources and coalesce watcher invalidations without breaking manual refresh, changed roots, installed/running app detection or recovery from missed events.
-5. Recheck the pre-open character fix with a previous-window text fixture. Distinguish text delivered to the wrong process from text received by the correct input and subsequently cleared. Avoid global interception of ordinary typing.
+1. Profile synchronous matching after B. Keep a measured fast path for small catalogs. When recent costs or input size predict a UI budget miss, move local ranking to a bounded worker with one active job and one replaceable pending job. No extra debounce on ordinary typing. Publish input and caret immediately. **Decided (2026-12-20): not needed** — live 20,000-command ranking p95 is 1.5–1.8 ms; `PROVIDER_DEBOUNCE_MS = 0`.
+2. Send immutable data and generation tags. Check cancellation between batches. Validate session, mode, step instance, query, catalog and provider revisions before adopting successes, failures or loading state. No UI-thread waits on the worker, including shutdown. Drop obsolete work promptly. **Done.**
+3. Preserve effect order. If Enter arrives during a pending query, retain at most one activation intent for that exact generation. Resolve navigation in event order against fresh results. Only dispatch once the matching selection is established for display. Never run an action if the ID or action changed under the user. Cancel on new query, focus loss, Escape, step change, composition, target replacement or session reset. Require existing confirmations. Ignore stale pointer targets. Never replay Enter against a fallback after a failed search. **Done.**
+4. Keep file and provider work independent. Reuse the session Explorer snapshot, cancel superseded searches and publish an atomic snapshot of rows and action targets. Investigate catalog refresh on show. Reuse unchanged sources and coalesce watcher invalidations without breaking manual refresh, changed roots, installed/running app detection or recovery from missed events. **Done.**
+5. Recheck the pre-open character fix with a previous-window text fixture. Distinguish text delivered to the wrong process from text received by the correct input and subsequently cleared. Avoid global interception of ordinary typing. **Done in headless tests; live recheck open.**
 
 **Exit test** Force reversed completions, stalled worker, changed catalog, late errors, IME composition, immediate Enter, repeated Enter and hide/reopen. Check exact action IDs with effect spies. Compare synchronous and worker outputs over the same traces. If the worker adds latency to cheap queries, raise its threshold or remove that path.
 
 ### E. Test a stable native window only if resize traces justify it
+
+**Status (2026-12-20):** Decided — not justified; no resize stalls and same-size writes ~0. No alternate native host was built.
 
 First measure the corrected direct-size implementation. If `SetWindowPos`, swap-chain resizing or compositor work still causes visible stalls, prototype an isolated alternative behind a development switch.
 
@@ -108,6 +132,8 @@ First measure the corrected direct-size implementation. If `SetWindowPos`, swap-
 - Compare GPU memory, idle work, first presentation, resize stalls and CPU against A. Reject the alternate host if it intercepts even one outside click, leaves a backdrop rectangle, breaks focus or costs more without a clear improvement. Remove the losing implementation after the decision.
 
 ### F. Add the smallest useful amount of motion
+
+**Status (2026-12-20):** Decided — motion stays off; no visible bottom-edge jump remains.
 
 Start with motion **off**. Only experiment if a visible bottom-edge jump remains after A–E. Test a single short, monotonic ease-out on the bottom edge. Compare 0, 40 and 60 ms. Cap total intentional delay plus motion at 80 ms from the first changed target. Never animate a native resize per tick if that recreates the stalls fixed in A.
 

@@ -151,6 +151,12 @@ its own fixture/typing target; if foreground leaves those processes it throws
 immediately without sending the pending input. Runs and dry runs never touch
 production profiles.
 
+Harness fixes: foreground waits tolerate the transient no-foreground gap after
+hide; the navigation Enter check accepts any synthetic `bkt` row in 1..50
+(fuzzy matching ranks rows 1–50) and still verifies the activated id matches the
+selected row; Markdown report numbers format with invariant culture instead of
+printing literal `0.###`/`0.####` format strings.
+
 ### Report a trace
 
 `latency-report.ps1` reads one or two trace CSVs (`nanos,mark,a,b`) plus
@@ -187,9 +193,39 @@ Pairing definitions are printed in the report and encoded in
 are coalesced to the newest and the earlier ones are counted as coalesced; a
 trailing input with no render is counted as an unmatched/missing render.
 `QueryInput->Frame` pairs the oldest queued `RenderEnd` with the next `Frame`
-callback. `Show->Frame` pairs the first `Frame` after each `Show`. Percentiles
-use nearest rank (`sorted[ceil(p/100*n)-1]`) on raw nanoseconds, then
-milliseconds rounded to 3 decimals; empty samples are `n/a`/`null`.
+callback. `Show->Frame` pairs the first `Frame` after each `Show`; the `Show`
+mark now fires earlier in the open sequence, so use `Hotkey -> first Frame` for
+open-latency comparisons. Percentiles use nearest rank
+(`sorted[ceil(p/100*n)-1]`) on raw nanoseconds, then milliseconds rounded to 3
+decimals; empty samples are `n/a`/`null`.
+
+### Compare before and after
+
+Run release builds with the same command count and trial set, close every other
+Commandeer instance, and keep the desktop hands-off during each run (no other
+input, screenshots or video). Alternate build order across pairs and give each
+run its own output directory outside production profiles:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File native/bench/windows-latency.ps1 `
+  -Executable <before.exe> -OutputDirectory <before> -Commands 5000
+powershell -NoProfile -ExecutionPolicy Bypass -File native/bench/windows-latency.ps1 `
+  -Executable <after.exe> -OutputDirectory <after> -Commands 5000
+
+powershell -NoProfile -ExecutionPolicy Bypass -File native/bench/latency-report.ps1 `
+  -Metadata "<before>\trials.json,<after>\trials.json" `
+  -OutputDirectory <report> -RefreshHz <hz>
+```
+
+Use `-Commands 20000` for the stress comparison and set `-RefreshHz` to the
+display refresh rate (for example 280). One before/after pair per report; run a
+separate report for each additional pair.
+
+Metric caveats: `KeyInput -> RenderEnd` p95 can show an inflated value (about
+9.4 ms in the final build) because the harness sends Ctrl+A, waits 8 ms and
+select-all no longer causes a palette render, so the report pairs it with the
+next character's render. Frame "long gaps" while active are expected because
+frames are only produced on change.
 
 Limits: `Mark::Frame` is a GPUI `Window::on_next_frame` callback, not proof of
 displayed pixels, swap-chain presentation, DWM composition or visual
@@ -199,8 +235,9 @@ correctness. Trace timestamps omit hardware input and presentation latency.
 changes only) and the geometry summary sampled by a separate high-resolution
 `GetWindowRect` thread. Same-size writes are consecutive `ResizeWrite` events
 with identical dimensions. Frame gaps are GPUI callback gaps inside active
-sessions, not refresh misses. The 131,072-event trace buffer drops overflow
-events and reports them as `DroppedEvents`; missing events can make pairing and
+sessions, not refresh misses; frames are only produced on change. The
+131,072-event trace buffer drops overflow events and reports them as
+`DroppedEvents`; missing events can make pairing and
 gaps incomplete, and an empty trace is not evidence of no work. Hidden idle
 events are only observable at the next hide flush, so the idle probe flush
 separates hidden-buffered events from probe events. The harness does not
