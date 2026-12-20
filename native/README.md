@@ -57,6 +57,14 @@ The visual/behavioural parity harness and its dry-run checks are documented in
 cargo test --manifest-path native/Cargo.toml -p commandeer-engine --release -- --ignored --nocapture bench_view_model_5000_commands_p95
 ```
 
+The synthetic keystroke-to-provider-result and keystroke-to-indexed-file-result
+before/after benchmark (no profile, browser data, clipboard, Everything or
+process enumeration) is:
+
+```powershell
+cargo test --manifest-path native/Cargo.toml -p commandeer-engine --release -- --ignored --nocapture bench_search_latency_before_after
+```
+
 ## Packaging
 
 `packaging/build.ps1 -BuildNative` builds the `production-profile` executable

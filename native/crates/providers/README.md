@@ -94,6 +94,13 @@ Entry points re-exported from `src/lib.rs`:
     `build_root_catalog(scripts, quicklinks, notes, features, external)`,
     `load_root_catalog(scripts, host, external)`,
     `search_providers(query, host)`.
+  - Measured search classification via `ProviderSpec::search_cost()`
+    (`ProviderSearchCost::Pure` for calculator, `Snapshot` for bookmarks and
+    processes), plus the host-free
+    `search_providers_from_snapshot(query, ProviderSearchSnapshot, rates, context)`
+    path used by the palette's synchronous immediate provider search.
+    `bookmark_search_from` and `process_search_from_groups` are the pure row
+    builders behind it.
 - **Provider helpers**
   - `apps::{AppInfo, app_command, app_commands, load_app_commands}`.
   - `volume::{AudioDevice, VOLUME_MIXER_COMMAND_ID, volume_commands}`.
@@ -103,14 +110,20 @@ Entry points re-exported from `src/lib.rs`:
     clipboard_item_to_palette, clipboard_item_from_item,
     clear_clipboard_confirm_options}`.
   - `processes::{ProcessInfo, ProcessGroup, format_memory, group_sublabel,
-    load_process_groups_from, process_group_to_item, process_search, kill_all,
-    parse_kill_query}`.
+    load_process_groups_from, process_group_to_item, process_search,
+    process_search_from_groups, kill_all, kill_all_verified, parse_kill_query}`.
+    Process kill actions carry the expected image name; activation re-lists
+    processes, skips exited/reused PIDs and sends `KillProcessNamed`
+    (`host.kill_process_named`) so the Windows adapter checks the image on the
+    same process handle before terminating it.
   - `tools::{tools_commands, calculator_live_preview, timezones_live_preview,
     commit_calculator_query(_with_context), commit_timezones_query(_with_context)}`.
-  - `calculator::{calculator_search_commands(_with_context)}`; currency rates
-    use `ProviderHost::get_rates` (daily-cached `RatesService` host mapping).
-  - `bookmarks::{bookmark_command, bookmark_commands, bookmark_search}` using
-    `commandeer_files::Bookmark`.
+  - `calculator::{calculator_search_commands(_with_context),
+    calculator_search_commands_with_rates}`; host searches use
+    `ProviderHost::get_rates`, while the palette feeds its in-memory rates
+    snapshot through `_with_rates`.
+  - `bookmarks::{bookmark_command, bookmark_commands, bookmark_search,
+    bookmark_search_from}` using `commandeer_files::Bookmark`.
 - **Commands**
   - `ProviderCommand` carries all legacy `Command` metadata (`id`, `label`,
     `description`, `icon`, `source`, `folder_name`, `is_folder`, `keywords`,
@@ -252,7 +265,7 @@ does not claim these steps are complete:
 | `ListBookmarks`                                                   | `commandeer_files::BookmarkService::list_bookmarks` on a worker                                                                                                                      |
 | `ReadClipboardHistory` / `ClearClipboardHistory` / `PasteToPrevious` | `ClipboardDb::read_all` / `ClipboardDb::clear` / paste-to-previous flow (hides palette, writes clipboard, refocuses prior window, sends Ctrl+V; returns delivered bool) on a worker |
 | `RevealPath`                                                      | `commandeer_services::reveal_path`                                                                                                                                                   |
-| `ListProcesses` / `KillProcess`                                   | `commandeer_windows::process::{list_processes, kill_process}` on a worker                                                                                                            |
+| `ListProcesses` / `KillProcess` / `KillProcessNamed`              | `commandeer_windows::process::{list_processes, kill_process, kill_process_named}` on a worker                                                                                        |
 | `ListAudioDevices` / `GetVolume` / `SetVolume` / `ToggleMute`     | `commandeer_windows::audio::{list_audio_devices, get_volume, set_volume, toggle_mute}` on a worker; mixer page uses `list_audio_sessions`/session setters                          |
 | `CachedMonitorInputs` / `ListMonitorInputs` / `SetMonitorInput`   | `commandeer_windows::monitor_input::{cached_monitor_inputs, list_monitor_inputs, set_monitor_input}` on a worker                                                                     |
 | `StartScreenshot`                                                 | native screenshot overlay start (`delay_ms` or 0), same flow as the Insert hotkey                                                                                                    |

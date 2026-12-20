@@ -10,23 +10,24 @@ use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use commandeer_core::palette::{
-    ActivationSnapshot, CacheKey, Command, Effect, FIND_DEBOUNCE_MS, FormValue, ItemId, Key,
-    KeyEvent, LivePreview, OperationOutcome, PROVIDER_DEBOUNCE_MS, PaletteAction, PaletteItem,
-    PaletteState, PaletteView, PendingOperation, RequestId, RequestLane, SessionId, Step, StepId,
-    StepInstanceId, StepResult,
+    ActivationSnapshot, CacheKey, Effect, FormValue, ItemId, Key, KeyEvent, LivePreview,
+    OperationOutcome, PaletteAction, PaletteItem, PaletteState, PaletteView, PendingOperation,
+    RequestId, RequestLane, SessionId, Step, StepId, StepInstanceId, StepResult,
 };
+use commandeer_core::ranking::js_trim;
 use commandeer_providers::actions::ActionFlow;
 use commandeer_providers::host::ProviderHost;
 use commandeer_providers::model::{ProviderCommand, ProviderStep, ProviderStepResult, ToastTone};
 use commandeer_providers::scripts::{InlineScript, inline_scripts};
 use commandeer_providers::{
     ActionContext, FeatureFlags, FeatureToggle, build_item_actions, execute_action,
-    execute_item_action, find_action, load_root_catalog, search_providers,
+    execute_item_action, find_action, load_root_catalog,
 };
 use commandeer_services::CommandOverride as StoreCommandOverride;
 
 use crate::catalog::Catalog;
 use crate::host::{NativeHost, UiReply, UiRequest};
+use crate::search_lane::{ProviderSearchState, ProviderSnapshots, SearchLanes};
 use crate::services::HostServices;
 use crate::view_model::{
     ViewModel, ViewModelCache, ViewModelInput, compute, flat_cache_items, root_cache_items,
@@ -429,8 +430,8 @@ struct HighlightTracker {
     last_item: Option<ItemId>,
 }
 
-struct EngineShared {
-    services: HostServices,
+pub(crate) struct EngineShared {
+    pub(crate) services: HostServices,
     host: NativeHost,
     events: Sender<EngineEvent>,
     catalog: RwLock<Arc<Catalog>>,
@@ -445,11 +446,13 @@ struct EngineShared {
     interaction: InteractionLane,
     steps: Mutex<HashMap<StepInstanceId, ProviderStep>>,
     pending_steps: Mutex<HashMap<String, ProviderStep>>,
-    provider_results: RwLock<Vec<ProviderCommand>>,
+    pub(crate) provider_search: Mutex<ProviderSearchState>,
+    pub(crate) snapshots: ProviderSnapshots,
+    pub(crate) search_lanes: SearchLanes,
     request_state: Mutex<RequestState>,
     catalog_refresh: Mutex<CatalogRefreshState>,
     view_cache: Mutex<ViewModelCache>,
-    rates: RwLock<Option<commandeer_tools::CurrencyRates>>,
+    pub(crate) rates: RwLock<Option<commandeer_tools::CurrencyRates>>,
     rates_refresh: Mutex<RatesRefreshState>,
     highlight_tracker: Mutex<HighlightTracker>,
     pref_writes: Mutex<Vec<JoinHandle<()>>>,
@@ -465,6 +468,7 @@ impl Drop for EngineShared {
 
 impl EngineShared {
     fn stop_lanes(&self) {
+        self.search_lanes.stop();
         self.inline_poller.stop();
         self.interaction.stop();
     }
@@ -507,7 +511,7 @@ pub struct KeyResult {
 
 /// Public palette orchestration handle.
 pub struct Engine {
-    shared: Arc<EngineShared>,
+    pub(crate) shared: Arc<EngineShared>,
 }
 
 impl Drop for Engine {
@@ -550,7 +554,9 @@ impl Engine {
             interaction: InteractionLane::new(),
             steps: Mutex::new(HashMap::new()),
             pending_steps: Mutex::new(HashMap::new()),
-            provider_results: RwLock::new(Vec::new()),
+            provider_search: Mutex::new(ProviderSearchState::new()),
+            snapshots: ProviderSnapshots::new(),
+            search_lanes: SearchLanes::new(),
             request_state: Mutex::new(RequestState::default()),
             catalog_refresh: Mutex::new(CatalogRefreshState::default()),
             view_cache: Mutex::new(ViewModelCache::default()),
@@ -563,10 +569,12 @@ impl Engine {
 
         shared.inline_poller.start(&shared);
         shared.interaction.start(&shared);
+        shared.search_lanes.start(&shared);
         spawn_ui_forwarder(Arc::downgrade(&shared), ui_rx);
 
         shared.request_rates_refresh();
         shared.request_catalog_refresh();
+        shared.refresh_snapshots_if_needed(true);
         (Self { shared }, events_rx)
     }
 
@@ -637,12 +645,16 @@ impl Engine {
     pub fn palette_shown(&self, foreground_hwnd: Option<isize>) {
         self.shared.services.files.capture_folder(foreground_hwnd);
         self.shared.inline_poller.set_visible(true);
+        self.shared.snapshots.set_visible(true);
+        self.shared.refresh_snapshots_if_needed(false);
         self.shared.request_rates_refresh();
         self.shared.request_catalog_refresh();
     }
 
     pub fn palette_hidden(&self) {
         self.shared.inline_poller.set_visible(false);
+        self.shared.snapshots.set_visible(false);
+        self.shared.cancel_snapshot_refreshes();
     }
 
     pub fn apply_action(&self, state: &mut PaletteState, action: PaletteAction) -> ViewModel {
@@ -836,7 +848,7 @@ impl EngineShared {
         self.events.try_send(event).is_ok()
     }
 
-    fn emit_action(&self, action: PaletteAction) -> bool {
+    pub(crate) fn emit_action(&self, action: PaletteAction) -> bool {
         self.emit(EngineEvent::Action(action))
     }
 
@@ -935,7 +947,7 @@ impl EngineShared {
         })
     }
 
-    fn request_flag(&self, request: RequestId, lane: RequestLane) -> Arc<AtomicBool> {
+    pub(crate) fn request_flag(&self, request: RequestId, lane: RequestLane) -> Arc<AtomicBool> {
         let flag = Arc::new(AtomicBool::new(false));
         let mut state = self.request_state.lock().unwrap_or_else(|e| e.into_inner());
         if replaceable_lane(lane)
@@ -958,7 +970,7 @@ impl EngineShared {
         }
     }
 
-    fn finish_request(&self, request: RequestId, lane: RequestLane) {
+    pub(crate) fn finish_request(&self, request: RequestId, lane: RequestLane) {
         let mut state = self.request_state.lock().unwrap_or_else(|e| e.into_inner());
         state.flags.remove(&request);
         if state.latest.get(&lane) == Some(&request) {
@@ -1224,12 +1236,12 @@ impl EngineShared {
         {
             return Some(command);
         }
-        self.provider_results
-            .read()
+        let results = self
+            .provider_search
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|command| command.id == id)
-            .cloned()
+            .results();
+        results.iter().find(|command| command.id == id).cloned()
     }
 
     fn record_use_direct(self: &Arc<Self>, id: &str) {
@@ -1371,11 +1383,14 @@ impl EngineShared {
             let mut steps = self.steps.lock().unwrap_or_else(|e| e.into_inner());
             steps.retain(|instance, _| state.step_instances.contains(instance));
         }
-        if state.provider_commands.is_empty() {
-            self.provider_results
-                .write()
+        let root_provider_mode = state.current_step().is_none()
+            && state.at_mode().at_raw.is_none()
+            && !js_trim(&state.query).is_empty();
+        if state.provider_commands.is_empty() && !root_provider_mode {
+            self.provider_search
+                .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clear();
+                .clear_results();
         }
         if vm.selection_needs_reconcile {
             let _ = self.emit_action(PaletteAction::ReconcileSelection {
@@ -1427,6 +1442,8 @@ impl EngineShared {
         match effect {
             Effect::HidePalette => {
                 self.inline_poller.set_visible(false);
+                self.snapshots.set_visible(false);
+                self.cancel_snapshot_refreshes();
                 self.emit_ui_request(|reply| UiRequest::HidePalette { reply });
             }
             Effect::LoadStepItems {
@@ -1488,89 +1505,17 @@ impl EngineShared {
             }
             Effect::LoadGlobalFiles { request, query, .. } => {
                 let flag = self.request_flag(request, RequestLane::GlobalFind);
-                let shared = Arc::clone(self);
-                let _ = thread::Builder::new()
-                    .name("commandeer-global-find".into())
-                    .spawn(move || {
-                        let started = Instant::now();
-                        thread::sleep(Duration::from_millis(16));
-                        if flag.load(Ordering::SeqCst) {
-                            shared.finish_request(request, RequestLane::GlobalFind);
-                            return;
-                        }
-                        let indexed = shared.services.files.indexed(&query);
-                        let result = match indexed {
-                            Some(result) => result,
-                            None => {
-                                let debounce = Duration::from_millis(FIND_DEBOUNCE_MS);
-                                let remaining = debounce.saturating_sub(started.elapsed());
-                                if !remaining.is_zero() {
-                                    thread::sleep(remaining);
-                                }
-                                if flag.load(Ordering::SeqCst) {
-                                    shared.finish_request(request, RequestLane::GlobalFind);
-                                    return;
-                                }
-                                shared.services.files.global(&query)
-                            }
-                        };
-                        if !flag.load(Ordering::SeqCst) {
-                            let _ = shared
-                                .emit_action(PaletteAction::CompleteGlobalFind { request, result });
-                        }
-                        shared.finish_request(request, RequestLane::GlobalFind);
-                    });
+                let _ = self
+                    .search_lanes
+                    .global_find
+                    .enqueue(crate::search_lane::GlobalFindJob { request, query }, flag);
             }
             Effect::SearchProviders {
                 request,
                 session: _,
                 query,
             } => {
-                let flag = self.request_flag(request, RequestLane::ProviderSearch);
-                let shared = Arc::clone(self);
-                let _ = thread::Builder::new()
-                    .name("commandeer-provider-search".into())
-                    .spawn(move || {
-                        thread::sleep(Duration::from_millis(PROVIDER_DEBOUNCE_MS));
-                        if flag.load(Ordering::SeqCst) {
-                            shared.finish_request(request, RequestLane::ProviderSearch);
-                            return;
-                        }
-                        let mut host = shared.host.clone();
-                        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            search_providers(&query, &mut host)
-                        }));
-                        if flag.load(Ordering::SeqCst) {
-                            shared.finish_request(request, RequestLane::ProviderSearch);
-                            return;
-                        }
-                        match result {
-                            Ok(commands) => {
-                                *shared
-                                    .provider_results
-                                    .write()
-                                    .unwrap_or_else(|e| e.into_inner()) = commands.clone();
-                                let core_commands: Vec<Command> = commands
-                                    .iter()
-                                    .map(ProviderCommand::to_core_command)
-                                    .collect();
-                                let _ = shared.emit_action(PaletteAction::CompleteProviderSearch {
-                                    request,
-                                    result: Ok(core_commands),
-                                });
-                            }
-                            Err(payload) => {
-                                let _ = shared.emit_action(PaletteAction::CompleteProviderSearch {
-                                    request,
-                                    result: Err(format!(
-                                        "Provider panicked: {}",
-                                        panic_text(payload.as_ref())
-                                    )),
-                                });
-                            }
-                        }
-                        shared.finish_request(request, RequestLane::ProviderSearch);
-                    });
+                self.search_providers_now(request, &query);
             }
             Effect::LoadSliderValue {
                 request,
@@ -1608,7 +1553,12 @@ impl EngineShared {
                         shared.finish_request(request, RequestLane::SliderLoad);
                     });
             }
-            Effect::CancelRequest { request, .. } => self.cancel_request(request),
+            Effect::CancelRequest { request, lane } => {
+                self.cancel_request(request);
+                if lane == RequestLane::GlobalFind {
+                    self.search_lanes.global_find.wake();
+                }
+            }
             Effect::StepExited { step_instance, .. } => {
                 let step = self
                     .steps

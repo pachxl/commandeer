@@ -37,6 +37,6 @@ pub use file_index::{
 pub use icons::{IconService, NativeIconResolver, WindowsIconResolver, is_current_executable};
 pub use locations::SearchLocations;
 pub use search::{
-    EverythingSearch, FileInfo, FileResult, FileSearchService, fallback_file_search, file_info,
-    scoped_everything_query,
+    EverythingSearch, FileInfo, FileResult, FileSearchService, fallback_file_search,
+    fallback_file_search_cancellable, file_info, scoped_everything_query,
 };

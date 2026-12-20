@@ -47,8 +47,14 @@ pub use actions::{
     find_action,
 };
 pub use apps::{AppInfo, app_command, app_commands, load_app_commands};
-pub use bookmarks::{bookmark_command, bookmark_commands, bookmark_search, load_bookmark_commands};
-pub use calculator::{calculator_search_commands, calculator_search_commands_with_context};
+pub use bookmarks::{
+    bookmark_command, bookmark_commands, bookmark_search, bookmark_search_from,
+    load_bookmark_commands,
+};
+pub use calculator::{
+    calculator_search_commands, calculator_search_commands_with_context,
+    calculator_search_commands_with_rates,
+};
 pub use clipboard::{
     ClipboardItem, clear_clipboard_confirm_options, clipboard_commands, clipboard_copied_label,
     clipboard_item_from_item, clipboard_item_to_palette, clipboard_metadata, clipboard_type,
@@ -65,9 +71,10 @@ pub use monitor_input::{
 };
 pub use notes::{note_commands, note_preview};
 pub use processes::{
-    ProcessGroup, ProcessInfo, format_memory, group_sublabel, kill_all, kill_process_command,
-    load_process_groups, load_process_groups_from, parse_kill_query, process_commands,
-    process_group_from_item, process_group_to_item, process_search,
+    ProcessGroup, ProcessInfo, format_memory, group_sublabel, kill_all, kill_all_verified,
+    kill_process_command, load_process_groups, load_process_groups_from, parse_kill_query,
+    process_commands, process_group_from_item, process_group_to_item, process_search,
+    process_search_from_groups,
 };
 pub use quicklinks::{
     QUICKLINK_QUERY_PLACEHOLDER, expand_quicklink_template, quicklink_commands,
@@ -75,10 +82,10 @@ pub use quicklinks::{
 };
 pub use registry::{
     ALL_PROVIDERS, APPS_PROVIDER, BOOKMARKS_PROVIDER, CALCULATOR_PROVIDER, CLIPBOARD_PROVIDER,
-    MONITOR_INPUT_PROVIDER, NOTES_PROVIDER, PROCESSES_PROVIDER, ProviderBucket, ProviderSpec,
-    QUICKLINKS_PROVIDER, SCREENSHOT_PROVIDER, SYSTEM_PROVIDER, TOOLS_PROVIDER, VOLUME_PROVIDER,
-    build_root_catalog, load_root_catalog, ordered_providers, search_providers,
-    validate_provider_order,
+    MONITOR_INPUT_PROVIDER, NOTES_PROVIDER, PROCESSES_PROVIDER, ProviderBucket, ProviderSearchCost,
+    ProviderSearchSnapshot, ProviderSpec, QUICKLINKS_PROVIDER, SCREENSHOT_PROVIDER,
+    SYSTEM_PROVIDER, TOOLS_PROVIDER, VOLUME_PROVIDER, build_root_catalog, load_root_catalog,
+    ordered_providers, search_providers, search_providers_from_snapshot, validate_provider_order,
 };
 pub use screenshot::{screenshot_command, screenshot_commands};
 pub use scripts::{

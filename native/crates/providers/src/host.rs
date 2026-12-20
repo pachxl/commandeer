@@ -131,6 +131,11 @@ pub enum HostRequest {
     KillProcess {
         pid: u32,
     },
+    /// Terminate `pid` only if its image name still matches `name`.
+    KillProcessNamed {
+        pid: u32,
+        name: String,
+    },
     ListAudioDevices,
     GetVolume {
         device: Option<String>,
@@ -214,7 +219,7 @@ impl HostRequest {
             Self::PasteToPrevious { .. } => "paste_to_previous",
             Self::RevealPath { .. } => "reveal_path",
             Self::ListProcesses => "list_processes",
-            Self::KillProcess { .. } => "kill_process",
+            Self::KillProcess { .. } | Self::KillProcessNamed { .. } => "kill_process",
             Self::ListAudioDevices => "list_audio_devices",
             Self::GetVolume { .. } => "get_volume",
             Self::SetVolume { .. } => "set_volume",
@@ -478,6 +483,13 @@ pub trait ProviderHost {
 
     fn kill_process(&mut self, pid: u32) -> Result<(), String> {
         expect_unit(self.handle(HostRequest::KillProcess { pid })?)
+    }
+
+    fn kill_process_named(&mut self, pid: u32, name: &str) -> Result<(), String> {
+        expect_unit(self.handle(HostRequest::KillProcessNamed {
+            pid,
+            name: name.to_owned(),
+        })?)
     }
 
     fn list_audio_devices(&mut self) -> Result<Vec<AudioDevice>, String> {
@@ -903,7 +915,7 @@ impl ProviderHost for MemoryHost {
             }
             HostRequest::PasteToPrevious { .. } => Ok(HostResponse::Bool(self.paste_succeeds)),
             HostRequest::ListProcesses => Ok(HostResponse::Processes(self.processes.clone())),
-            HostRequest::KillProcess { pid } => {
+            HostRequest::KillProcess { pid } | HostRequest::KillProcessNamed { pid, .. } => {
                 if let Some(error) = self.kill_errors.get(&pid) {
                     return Err(error.clone());
                 }

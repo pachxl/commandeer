@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -123,7 +124,27 @@ impl FileSearchService {
     /// Search files for `query`. Empty queries return an empty list without
     /// consulting any backend.
     pub fn search_files(&self, query: &str, paths: &[String]) -> Result<Vec<FileResult>, String> {
-        if query.is_empty() {
+        self.search_files_inner(query, paths, None)
+    }
+
+    /// Same search order as [`Self::search_files`], but superseded searches
+    /// stop promptly between stages and while walking the fallback tree.
+    pub fn search_files_cancellable(
+        &self,
+        query: &str,
+        paths: &[String],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<FileResult>, String> {
+        self.search_files_inner(query, paths, Some(cancel))
+    }
+
+    fn search_files_inner(
+        &self,
+        query: &str,
+        paths: &[String],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<FileResult>, String> {
+        if query.is_empty() || cancelled(cancel) {
             return Ok(vec![]);
         }
 
@@ -133,6 +154,9 @@ impl FileSearchService {
         {
             return Ok(results);
         }
+        if cancelled(cancel) {
+            return Ok(vec![]);
+        }
 
         // 2. Fall back to the Everything (voidtools) index when it's running.
         if let Some(everything) = &self.everything {
@@ -141,10 +165,17 @@ impl FileSearchService {
                 return Ok(results);
             }
         }
+        if cancelled(cancel) {
+            return Ok(vec![]);
+        }
 
         // 3. Plain filesystem walk fallback.
-        Ok(walk_files(query, paths, &self.locations))
+        Ok(walk_files(query, paths, &self.locations, cancel))
     }
+}
+
+fn cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
 }
 
 /// Everything -> walkdir fallback used when the local index is unavailable
@@ -154,7 +185,26 @@ pub fn fallback_file_search(
     paths: &[String],
     locations: &SearchLocations,
 ) -> Vec<FileResult> {
-    if query.is_empty() {
+    fallback_file_search_inner(query, paths, locations, None)
+}
+
+/// Cancellable variant of [`fallback_file_search`].
+pub fn fallback_file_search_cancellable(
+    query: &str,
+    paths: &[String],
+    locations: &SearchLocations,
+    cancel: &AtomicBool,
+) -> Vec<FileResult> {
+    fallback_file_search_inner(query, paths, locations, Some(cancel))
+}
+
+fn fallback_file_search_inner(
+    query: &str,
+    paths: &[String],
+    locations: &SearchLocations,
+    cancel: Option<&AtomicBool>,
+) -> Vec<FileResult> {
+    if query.is_empty() || cancelled(cancel) {
         return Vec::new();
     }
     #[cfg(target_os = "windows")]
@@ -164,10 +214,18 @@ pub fn fallback_file_search(
             return results;
         }
     }
-    walk_files(query, paths, locations)
+    if cancelled(cancel) {
+        return Vec::new();
+    }
+    walk_files(query, paths, locations, cancel)
 }
 
-fn walk_files(query: &str, paths: &[String], locations: &SearchLocations) -> Vec<FileResult> {
+fn walk_files(
+    query: &str,
+    paths: &[String],
+    locations: &SearchLocations,
+    cancel: Option<&AtomicBool>,
+) -> Vec<FileResult> {
     let query_lower = query.to_lowercase();
     let mut results: Vec<FileResult> = Vec::new();
     let max_results = 20;
@@ -177,6 +235,9 @@ fn walk_files(query: &str, paths: &[String], locations: &SearchLocations) -> Vec
         paths.iter().map(|p| locations.expand_tilde(p)).collect()
     };
     for root in search_roots {
+        if cancelled(cancel) {
+            break;
+        }
         if !root.exists() {
             continue;
         }
@@ -186,7 +247,7 @@ fn walk_files(query: &str, paths: &[String], locations: &SearchLocations) -> Vec
             .into_iter()
             .filter_map(|e| e.ok());
         for entry in walker {
-            if results.len() >= max_results {
+            if cancelled(cancel) || results.len() >= max_results {
                 break;
             }
             let path = entry.path();
@@ -678,6 +739,23 @@ mod tests {
             .search_files("bulk", &["~/Desktop/bulk".to_string()])
             .unwrap();
         assert_eq!(capped.len(), 20);
+    }
+
+    #[test]
+    fn cancellable_search_skips_backends_and_walk_when_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let locations = SearchLocations::under_home(dir.path().join("home"));
+        write_file(&locations.desktop.join("report.txt"), b"desktop");
+        let index = FileIndex::open_in_memory().unwrap();
+        let service = FileSearchService::without_everything(index, locations.clone());
+        let cancel = AtomicBool::new(true);
+        assert!(
+            service
+                .search_files_cancellable("report", &[], &cancel)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(fallback_file_search_cancellable("report", &[], &locations, &cancel).is_empty());
     }
 
     #[test]

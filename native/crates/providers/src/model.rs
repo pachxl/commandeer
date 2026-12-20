@@ -142,6 +142,7 @@ pub enum CommandAction {
         value: u8,
     },
     KillProcess {
+        name: String,
         pids: Vec<u32>,
     },
     ClearClipboardHistory,
@@ -458,7 +459,9 @@ pub fn execute_action(action: &CommandAction, host: &mut dyn ProviderHost) -> Re
         CommandAction::SetMonitorInput { monitor_id, value } => {
             host.set_monitor_input(monitor_id, *value)
         }
-        CommandAction::KillProcess { pids } => crate::processes::kill_all(pids, host),
+        CommandAction::KillProcess { name, pids } => {
+            crate::processes::kill_all_verified(name, pids, host)
+        }
         CommandAction::ClearClipboardHistory => {
             let options = crate::clipboard::clear_clipboard_confirm_options();
             if !host.confirm(&options)? {

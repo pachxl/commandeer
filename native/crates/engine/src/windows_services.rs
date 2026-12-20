@@ -292,12 +292,15 @@ impl ShellBackend for WindowsShell {
 }
 
 struct WindowsBookmarks {
-    service: BookmarkService,
+    service: Mutex<BookmarkService>,
 }
 
 impl BookmarkBackend for WindowsBookmarks {
     fn list_bookmarks(&self) -> Result<Vec<Bookmark>, String> {
-        self.service.list_bookmarks()
+        self.service
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .list_bookmarks()
     }
 }
 
@@ -349,6 +352,10 @@ impl ProcessBackend for WindowsProcesses {
 
     fn kill_process(&self, pid: u32) -> Result<(), String> {
         win_process::kill_process(pid)
+    }
+
+    fn kill_process_named(&self, pid: u32, expected_name: &str) -> Result<(), String> {
+        win_process::kill_process_named(pid, expected_name)
     }
 }
 
@@ -476,6 +483,43 @@ impl RealFiles {
     fn state(&self) -> Result<Arc<RealFilesState>, String> {
         Self::ensure_state(&self.paths, &self.state)
     }
+
+    fn search_global(
+        &self,
+        query: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<PaletteItem>, String> {
+        match self.state() {
+            Ok(state) => {
+                let results = match cancel {
+                    Some(cancel) => {
+                        state
+                            .search
+                            .search_files_cancellable(query, &state.roots, cancel)
+                    }
+                    None => state.search.search_files(query, &state.roots),
+                };
+                results.map(|results| ranked_files(results, query))
+            }
+            Err(error) => {
+                // The index failed to open; keep @find useful with the
+                // Everything -> walk fallback instead of caching failure.
+                eprintln!("file index unavailable for search: {error}");
+                let locations = SearchLocations::under_home(self.paths.home_dir.clone());
+                let roots = ConfigService::new(self.paths.clone())
+                    .load_config()
+                    .search_paths
+                    .unwrap_or_default();
+                let results = match cancel {
+                    Some(cancel) => commandeer_files::fallback_file_search_cancellable(
+                        query, &roots, &locations, cancel,
+                    ),
+                    None => commandeer_files::fallback_file_search(query, &roots, &locations),
+                };
+                Ok(ranked_files(results, query))
+            }
+        }
+    }
 }
 
 fn file_item(label: String, path: String, sublabel: String, icon: String) -> PaletteItem {
@@ -520,7 +564,7 @@ fn ranked_files(results: Vec<FileResult>, query: &str) -> Vec<PaletteItem> {
 impl FileSearchBackend for RealFiles {
     fn indexed(&self, query: &str) -> Option<Result<Vec<PaletteItem>, String>> {
         // Never wait for startup/index work here: return None so the engine can
-        // fall back to the debounced global search (Everything/walk).
+        // fall back to the coalesced global search (Everything/walk).
         let state = {
             let guard = self.state.try_lock().ok()?;
             guard.as_ref().map(Arc::clone)?
@@ -541,24 +585,15 @@ impl FileSearchBackend for RealFiles {
     }
 
     fn global(&self, query: &str) -> Result<Vec<PaletteItem>, String> {
-        match self.state() {
-            Ok(state) => state
-                .search
-                .search_files(query, &state.roots)
-                .map(|results| ranked_files(results, query)),
-            Err(error) => {
-                // The index failed to open; keep @find useful with the
-                // Everything -> walk fallback instead of caching failure.
-                eprintln!("file index unavailable for search: {error}");
-                let locations = SearchLocations::under_home(self.paths.home_dir.clone());
-                let roots = ConfigService::new(self.paths.clone())
-                    .load_config()
-                    .search_paths
-                    .unwrap_or_default();
-                let results = commandeer_files::fallback_file_search(query, &roots, &locations);
-                Ok(ranked_files(results, query))
-            }
-        }
+        self.search_global(query, None)
+    }
+
+    fn global_cancellable(
+        &self,
+        query: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<PaletteItem>, String> {
+        self.search_global(query, Some(cancel))
     }
 
     fn capture_folder(&self, hwnd: Option<isize>) {
@@ -638,7 +673,9 @@ impl HostServices {
             autostart,
             apps: Arc::new(WindowsApps),
             shell: Arc::new(WindowsShell),
-            bookmarks: Arc::new(WindowsBookmarks { service: bookmarks }),
+            bookmarks: Arc::new(WindowsBookmarks {
+                service: Mutex::new(bookmarks),
+            }),
             clipboard: Arc::new(WindowsClipboard { handle: clipboard }),
             processes: Arc::new(WindowsProcesses),
             audio: Arc::new(WindowsAudio),

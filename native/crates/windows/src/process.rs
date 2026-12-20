@@ -28,15 +28,52 @@ pub fn snapshot_processes() -> Vec<ProcessInfo> {
 /// Forcefully terminate a process (TerminateProcess with exit code 1). This is
 /// destructive; callers are responsible for user confirmation.
 pub fn kill_process(pid: u32) -> Result<(), String> {
+    let handle = open_for_kill(pid, false)?;
+    terminate_handle(pid, handle)
+}
+
+/// Forcefully terminate `pid` only when its image basename still matches
+/// `expected_name` (case-insensitive). The name check and termination use the
+/// same process handle, so a pid reused between listing and kill is rejected.
+pub fn kill_process_named(pid: u32, expected_name: &str) -> Result<(), String> {
     use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-    unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, false, pid)
-            .map_err(|e| format!("could not open process {pid}: {e}"))?;
-        let result = TerminateProcess(handle, 1);
-        let _ = CloseHandle(handle);
-        result.map_err(|e| format!("could not terminate process {pid}: {e}"))
+    use windows::Win32::System::ProcessStatus::K32GetModuleBaseNameW;
+    let handle = open_for_kill(pid, true)?;
+    let mut name_buf = [0u16; 260];
+    let len = unsafe { K32GetModuleBaseNameW(handle, None, &mut name_buf) };
+    if len == 0 {
+        let _ = unsafe { CloseHandle(handle) };
+        return Err(format!("could not identify process {pid}"));
     }
+    let actual = String::from_utf16_lossy(&name_buf[..len as usize]);
+    if !actual.eq_ignore_ascii_case(expected_name) {
+        let _ = unsafe { CloseHandle(handle) };
+        return Err(format!(
+            "process {pid} is now {actual}, not {expected_name}"
+        ));
+    }
+    terminate_handle(pid, handle)
+}
+
+fn open_for_kill(pid: u32, query_name: bool) -> Result<windows::Win32::Foundation::HANDLE, String> {
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ,
+    };
+    let mut access = PROCESS_TERMINATE;
+    if query_name {
+        access |= PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+    }
+    unsafe {
+        OpenProcess(access, false, pid).map_err(|e| format!("could not open process {pid}: {e}"))
+    }
+}
+
+fn terminate_handle(pid: u32, handle: windows::Win32::Foundation::HANDLE) -> Result<(), String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::TerminateProcess;
+    let result = unsafe { TerminateProcess(handle, 1) };
+    let _ = unsafe { CloseHandle(handle) };
+    result.map_err(|e| format!("could not terminate process {pid}: {e}"))
 }
 
 fn windows_processes() -> Result<Vec<ProcessInfo>, String> {
