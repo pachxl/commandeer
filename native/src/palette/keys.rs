@@ -85,6 +85,7 @@ impl Palette {
             .is_some_and(|step| step.is_form_step())
         {
             // FormView owns field navigation, typing, submit and cancel.
+            self.request_paint(window, cx);
             return false;
         }
 
@@ -149,6 +150,7 @@ impl Palette {
         self.shown_vm = vm;
         self.sync_ui(window, cx);
         cx.notify();
+        self.request_paint(window, cx);
         true
     }
 
@@ -189,6 +191,7 @@ impl Palette {
         self.shown_vm = vm;
         self.sync_ui(window, cx);
         cx.notify();
+        self.request_paint(window, cx);
     }
 
     pub(crate) fn on_row_hover(
@@ -277,7 +280,7 @@ impl Palette {
 
     pub(crate) fn on_toggle_confirm_remember(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.state.confirmation.pending.is_some() {
@@ -288,6 +291,7 @@ impl Palette {
             self.vm = Rc::clone(&rc);
             self.shown_vm = rc;
             cx.notify();
+            self.request_paint(window, cx);
         }
     }
 

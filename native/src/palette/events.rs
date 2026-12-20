@@ -24,11 +24,27 @@ impl Palette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if composing || !self.visible || self.state.query == query {
+        if !self.visible {
+            self.last_input_query = query;
+            return;
+        }
+        if composing {
+            self.last_input_query = query;
+            self.request_paint(window, cx);
+            return;
+        }
+        let changed = self.state.query != query;
+        let observed = self.last_input_query == query;
+        self.last_input_query = query.clone();
+        if !changed {
+            if observed {
+                self.request_paint(window, cx);
+            }
             return;
         }
         perf::mark(Mark::QueryInput, query.encode_utf16().count() as i64, 0);
         self.apply_user_action_local(PaletteAction::SetQuery { query }, window, cx);
+        self.request_paint(window, cx);
     }
 
     pub(crate) fn on_engine_event(
@@ -107,6 +123,7 @@ impl Palette {
         cx: &mut Context<Self>,
     ) {
         self.apply_user_action_local(action, window, cx);
+        self.request_paint(window, cx);
     }
 
     fn apply_user_action_local(
@@ -131,6 +148,7 @@ impl Palette {
         let vm = self.engine.dispatch(vec![effect], &self.state);
         self.vm = Rc::new(vm);
         self.sync_ui(window, cx);
+        self.request_paint(window, cx);
     }
 
     pub(crate) fn sync_panel_visibility(&mut self, features: FeatureFlags, cx: &mut Context<Self>) {

@@ -1,9 +1,9 @@
-//! Palette construction, show/hide sessions and feedback reset.
+//! Palette construction, open orchestration, hide sessions and feedback reset.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use commandeer_core::{
-    palette::initial_state_with_suppressed_confirms,
+    palette::{PaletteAction, initial_state_with_suppressed_confirms},
     perf::{self, Mark},
 };
 use commandeer_runtime::focus::{ClickAwayBoundary, ResidentSurface};
@@ -66,6 +66,11 @@ impl Palette {
         } else {
             Box::new(VirtualResize::new())
         };
+        let native_open: Arc<dyn crate::palette::open::NativeOpen> = match init.native_open {
+            Some(native) => native,
+            None if init.os_shell && window_id != 0 => Arc::new(shell::ShellOpen),
+            None => Arc::new(crate::palette::open::VirtualOpen::new()),
+        };
         let mut palette = Self {
             engine: init.engine,
             state,
@@ -98,6 +103,14 @@ impl Palette {
             resizer,
             resize_task: None,
             resize_task_token: None,
+            native_open,
+            opening: None,
+            next_open_token: 1,
+            last_input_query: String::new(),
+            refresh_catalog_on_focus: false,
+            paint_request_queued: false,
+            #[cfg(test)]
+            catalog_refresh_calls: 0,
             startup_notice: init.startup_notice,
             toasts: Vec::new(),
             next_toast_id: 0,
@@ -157,6 +170,12 @@ impl Palette {
                 eprintln!("palette corners: {error:#}");
             }
         }
+        let bridge = Arc::new(crate::palette::open::HotkeyBridge::new(
+            window.to_async(cx),
+            cx.weak_entity(),
+            Arc::clone(&palette.native_open),
+        ));
+        palette.runtime.install_hotkey_bridge(bridge);
         palette
     }
 
@@ -165,41 +184,23 @@ impl Palette {
         self.tray = tray;
     }
 
-    pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.visible {
-            return;
-        }
-        let previous = if let Some(previous) = self.runtime.take_pending_show() {
-            previous
-        } else if self.os_shell && self.window_id != 0 {
-            match shell::show_scaled(self.window_id, self.geometry.window_height, self.scale) {
-                Ok((previous, outcome)) => {
-                    if matches!(outcome, ResizeOutcome::Applied(_)) {
-                        // The resize callback cannot reach GPUI during this update.
-                        window.defer(cx, |window, cx| window.bounds_changed(cx));
-                    }
-                    previous
-                }
-                Err(error) => {
-                    eprintln!("Could not show palette: {error:#}");
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        self.begin_show(previous, window, cx);
-    }
-
-    pub(crate) fn begin_show(
+    fn prepare_session(
         &mut self,
         previous: Option<Foreground>,
+        check_activation: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> crate::palette::open::PreparedOpen {
+        let token = self.next_open_token;
+        self.next_open_token = self.next_open_token.wrapping_add(1).max(1);
         self.previous = previous;
         self.visible = true;
         self.restore_on_hide = false;
+        self.opening = Some(crate::palette::open::OpeningState {
+            token,
+            check_activation,
+        });
+        self.refresh_catalog_on_focus = false;
         self.reset_feedback(cx);
         if let Some(notice) = self.startup_notice.take() {
             self.push_toast_raw(notice, ToastKind::Error, cx);
@@ -208,7 +209,7 @@ impl Palette {
         let _ = self.click_away.shown_focused();
         let mut vm = self.engine.apply_action(
             &mut self.state,
-            commandeer_core::palette::PaletteAction::PaletteShown,
+            PaletteAction::PaletteShown,
         );
         // The hotkey callback shows and focuses the native window before the
         // queued `Shown` intent runs. Windows can deliver the first WM_CHAR
@@ -220,7 +221,7 @@ impl Palette {
         if !pending_input.is_empty() && pending_input != self.state.query {
             vm = self.engine.apply_action(
                 &mut self.state,
-                commandeer_core::palette::PaletteAction::SetQuery {
+                PaletteAction::SetQuery {
                     query: pending_input,
                 },
             );
@@ -228,7 +229,7 @@ impl Palette {
         let rc = Rc::new(vm);
         self.shown_vm = Rc::clone(&rc);
         self.vm = rc;
-        self.engine.palette_shown(previous.and_then(Foreground::id));
+        self.show_palette_engine(previous);
         self.usage_panels
             .update(cx, |panels, cx| panels.set_palette_visible(true, cx));
         if self.os_shell
@@ -238,35 +239,144 @@ impl Palette {
             let _ = shell::set_transparency(self.window_id, transparency);
         }
         self.sync_ui(window, cx);
-        self.show_palette_geometry(window, cx);
         self.focus_current_step(window, cx);
-        cx.notify();
+        self.last_input_query = self.input.read(cx).query().to_owned();
+        crate::palette::open::PreparedOpen {
+            token,
+            height: self.geometry.window_height,
+            scale: self.scale,
+            window_id: self.window_id,
+            previous,
+        }
     }
 
-    pub(crate) fn hide_palette(
+    pub(crate) fn prepare_open(
         &mut self,
+        route: crate::palette::open::OpenRoute,
         window: &mut Window,
         cx: &mut Context<Self>,
-        restore: bool,
-    ) {
-        let owned_focus = if self.os_shell {
-            self.window_id != 0 && shell::is_foreground(self.window_id)
-        } else {
-            true
-        };
-        self.visible = false;
-        self.restore_on_hide = false;
-        // Hide first: resetting the session below takes a few milliseconds.
-        let previous = self.previous.take();
-        if self.os_shell {
-            shell::hide(window);
-            if restore
-                && owned_focus
-                && let Some(previous) = previous
-            {
-                previous.restore();
+    ) -> crate::palette::open::PrepareOutcome {
+        use crate::palette::open::{OpenRoute, PrepareOutcome};
+        match route {
+            OpenRoute::Toggle => {
+                if self.visible
+                    || self.opening.is_some()
+                    || self.native_open.is_visible(self.window_id)
+                {
+                    self.hide_palette(window, cx, true);
+                    PrepareOutcome::Handled
+                } else {
+                    let previous = self.native_open.capture_foreground();
+                    PrepareOutcome::Prepared(self.prepare_session(previous, false, window, cx))
+                }
+            }
+            OpenRoute::Open => {
+                if self.visible || self.opening.is_some() {
+                    return PrepareOutcome::Handled;
+                }
+                let previous = self.native_open.capture_foreground();
+                PrepareOutcome::Prepared(self.prepare_session(previous, false, window, cx))
+            }
+            OpenRoute::NavigateCommand(command_id) => {
+                if self.visible || self.opening.is_some() {
+                    if self.visible {
+                        self.reset_feedback(cx);
+                        self.engine.deep_link(&command_id);
+                        cx.notify();
+                    }
+                    return PrepareOutcome::Handled;
+                }
+                let previous = self.native_open.capture_foreground();
+                let prepared = self.prepare_session(previous, false, window, cx);
+                self.reset_feedback(cx);
+                self.engine.deep_link(&command_id);
+                cx.notify();
+                PrepareOutcome::Prepared(prepared)
+            }
+            OpenRoute::CommandHotkey(command_id) => {
+                if self.visible || self.opening.is_some() {
+                    if self.visible {
+                        self.engine.command_hotkey(&command_id);
+                    }
+                    return PrepareOutcome::Handled;
+                }
+                let previous = self.native_open.capture_foreground();
+                let prepared = self.prepare_session(previous, false, window, cx);
+                self.engine.command_hotkey(&command_id);
+                PrepareOutcome::Prepared(prepared)
+            }
+            OpenRoute::Shown(previous) => {
+                if self.visible || self.opening.is_some() {
+                    let _ = self.runtime.take_pending_show();
+                    return PrepareOutcome::Handled;
+                }
+                let previous = self.runtime.take_pending_show().flatten().or(previous);
+                PrepareOutcome::Prepared(self.prepare_session(previous, true, window, cx))
             }
         }
+    }
+
+    pub(crate) fn finish_open(
+        &mut self,
+        token: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(opening) = self.opening.as_ref() else {
+            return false;
+        };
+        if opening.token != token || !self.visible {
+            return false;
+        }
+        let check_activation = opening.check_activation;
+        self.opening = None;
+        self.show_palette_geometry(window, cx);
+        if check_activation {
+            self.on_activation_changed(window, cx);
+        }
+        true
+    }
+
+    pub(crate) fn rollback_open(
+        &mut self,
+        token: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(opening) = self.opening.as_ref() else {
+            return;
+        };
+        if opening.token != token {
+            return;
+        }
+        self.opening = None;
+        self.visible = false;
+        self.reset_session_state(window, cx);
+    }
+
+    pub(crate) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_show(None, window, cx);
+    }
+
+    pub(crate) fn begin_show(
+        &mut self,
+        previous: Option<Foreground>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.visible || self.opening.is_some() {
+            return;
+        }
+        let prepared = self.prepare_session(previous, false, window, cx);
+        let _ = self.finish_open(prepared.token, window, cx);
+    }
+
+    fn reset_session_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.opening = None;
+        self.previous = None;
+        self.restore_on_hide = false;
+        self.refresh_catalog_on_focus = false;
+        self.paint_request_queued = false;
         self.resize.hidden();
         self.resize_task = None;
         self.resize_task_token = None;
@@ -306,10 +416,33 @@ impl Palette {
             input.reset(window, cx);
             input.set_placeholder(&placeholder, cx);
         });
+        self.last_input_query = self.input.read(cx).query().to_owned();
         self.sync_window_height(window, cx);
+    }
+
+    pub(crate) fn hide_palette(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        restore: bool,
+    ) {
+        let owned_focus = if self.os_shell {
+            self.window_id != 0 && self.native_open.is_foreground(self.window_id)
+        } else {
+            true
+        };
+        self.visible = false;
+        self.restore_on_hide = false;
+        let previous = self.previous.take();
+        let restore_previous = if restore && owned_focus {
+            previous
+        } else {
+            None
+        };
+        self.native_open.hide(self.window_id, restore_previous);
+        self.reset_session_state(window, cx);
         perf::mark(Mark::Hide, 0, 0);
         perf::flush();
-        cx.notify();
     }
 
     pub(crate) fn clear_form(&mut self, cx: &mut Context<Self>) {

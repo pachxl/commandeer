@@ -411,6 +411,7 @@ pub(super) fn open_world(
         enable_icons: false,
         os_shell: false,
         auto_hide: AutoHidePolicy::Enabled,
+        native_open: None,
     };
     let (palette, vcx) = cx.add_window_view(move |window, cx| Palette::new(window, init, cx));
     (

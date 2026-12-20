@@ -196,6 +196,7 @@ impl Palette {
             y: (f64::from(bounds.origin.y.as_f32()) * scale).round() as i32,
             width: (f64::from(bounds.size.width.as_f32()) * scale).round() as i32,
             height: (f64::from(bounds.size.height.as_f32()) * scale).round() as i32,
+            monitor: 0,
         })
     }
 
@@ -293,6 +294,23 @@ impl Palette {
         }
     }
 
+    pub(crate) fn request_paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.visible || self.paint_request_queued {
+            return;
+        }
+        self.paint_request_queued = true;
+        perf::mark(Mark::PaintRequest, 0, 0);
+        if self.os_shell && self.window_id != 0 {
+            shell::request_paint(self.window_id);
+        }
+        let weak = cx.weak_entity();
+        window.defer(cx, move |_, cx| {
+            if let Some(palette) = weak.upgrade() {
+                palette.update(cx, |palette, _| palette.paint_request_queued = false);
+            }
+        });
+    }
+
     pub(crate) fn drive_resize(
         &mut self,
         mut decision: ResizeDecision,
@@ -329,11 +347,15 @@ impl Palette {
                     let native_write = self.os_shell
                         && self.window_id != 0
                         && matches!(outcome, ResizeOutcome::Applied(_));
+                    let resized = matches!(outcome, ResizeOutcome::Applied(_));
                     let now = cx.background_executor().now();
                     decision = self.resize.apply_result(target, outcome, now);
                     if native_write {
                         // The resize callback cannot reach GPUI during this update.
                         window.defer(cx, |window, cx| window.bounds_changed(cx));
+                    }
+                    if resized {
+                        self.request_paint(window, cx);
                     }
                     self.update_geometry_holding();
                 }

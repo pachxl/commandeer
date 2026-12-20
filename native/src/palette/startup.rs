@@ -203,6 +203,7 @@ pub fn start(
             enable_icons: true,
             os_shell: true,
             auto_hide,
+            native_open: None,
         };
         let dimensions = size(px(shell::WIDTH as f32), px(230.0));
         let bounds = cx.update(|cx| Bounds::centered(None, dimensions, cx));
@@ -225,6 +226,7 @@ pub fn start(
         // Through the untyped handle: the typed one would hold the palette while
         // drawing needs it.
         let _ = AnyWindowHandle::from(window).update(cx, |_, window, cx| {
+            window.bounds_changed(cx);
             window.draw(cx).clear(cx);
         });
 
@@ -261,24 +263,11 @@ pub fn start(
             match target {
                 Some(HotkeyTarget::Palette) => {
                     perf::mark(Mark::Hotkey, 0, 0);
-                    let window_id = hotkey_runtime.window_id();
-                    if window_id == 0 {
+                    if hotkey_runtime.window_id() == 0 {
                         return;
                     }
-                    if shell::is_visible(window_id) {
+                    if !hotkey_runtime.try_hotkey_toggle() {
                         let _ = hotkey_tx.try_send(PaletteIntent::Toggle);
-                    } else {
-                        match shell::show_scaled(
-                            window_id,
-                            hotkey_runtime.height(),
-                            hotkey_runtime.scale(),
-                        ) {
-                            Ok((previous, _)) => {
-                                hotkey_runtime.set_pending_show(previous);
-                                let _ = hotkey_tx.try_send(PaletteIntent::Shown(previous));
-                            }
-                            Err(error) => eprintln!("Could not show palette: {error:#}"),
-                        }
                     }
                 }
                 Some(HotkeyTarget::Screenshot) => {
