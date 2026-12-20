@@ -7,8 +7,9 @@ each page links to the modules that implement the behavior it describes.
 
 ## Start here
 
-For the Windows-only GPUI branch, see the [migration ledger](windows-gpui-ledger.md)
-and the [current state and next steps](windows-gpui-handoff.md).
+For the Windows-only GPUI branch, see the [migration ledger](windows-gpui-ledger.md),
+[current state and next steps](windows-gpui-handoff.md) and
+[input, redraw and resize performance plan](windows-gpui-performance.md).
 The subsystem pages below describe the Tauri reference during the transition.
 
 | Need                                          | Read                                                                    |
