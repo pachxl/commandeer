@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use async_channel::Receiver;
 use commandeer_core::palette::{
     CommandSource, Effect, ItemPayload, Key, KeyEvent, PaletteAction, PaletteItem, PaletteState,
-    RequestId, Step, StepKind, initial_state,
+    RequestId, RequestLane, Step, StepKind, initial_state,
 };
 use commandeer_core::perf::{Mark, count};
 use commandeer_core::ranking::FrecencyStore;
@@ -18,9 +18,10 @@ use commandeer_files::{Bookmark, FileIndex};
 use commandeer_providers::host::MemoryHost;
 use commandeer_providers::{
     AppInfo, AudioDevice, BOOKMARKS_PROVIDER, CALCULATOR_PROVIDER, ClipboardItem, FeatureFlags,
-    FeatureToggle, MonitorInputs, PROCESSES_PROVIDER, ProcessInfo, ProviderSearchCost,
-    ProviderSearchSnapshot, bookmark_search_from, calculator_search_commands_with_rates,
-    load_process_groups_from, process_search_from_groups, search_providers,
+    FeatureToggle, MonitorInputs, PROCESSES_PROVIDER, PreparedBookmarks,
+    PreparedProviderSearchSnapshot, ProcessInfo, ProviderSearchCost, ProviderSearchSnapshot,
+    bookmark_search_from, calculator_search_commands_with_rates, load_process_groups_from,
+    process_search_from_groups, search_provider_rows_from_prepared_snapshot, search_providers,
     search_providers_from_snapshot,
 };
 use commandeer_services::{
@@ -333,10 +334,22 @@ impl WindowsSettingsBackend for TestWindows {
     }
 }
 
-struct TestRates;
+struct TestRates {
+    result: Mutex<Result<CurrencyRates, String>>,
+    gate: Gate,
+}
+impl TestRates {
+    fn unavailable() -> Self {
+        Self {
+            result: Mutex::new(Err("rates unavailable".into())),
+            gate: Gate::new(),
+        }
+    }
+}
 impl RatesBackend for TestRates {
     fn get_rates(&self) -> Result<CurrencyRates, String> {
-        Err("rates unavailable".into())
+        self.gate.enter();
+        lock(&self.result).clone()
     }
 }
 
@@ -427,6 +440,7 @@ struct World {
     clock: Arc<TestClock>,
     bookmarks: Arc<TestBookmarks>,
     processes: Arc<TestProcesses>,
+    rates: Arc<TestRates>,
     clipboard: Arc<TestClipboard>,
     shell: Arc<TestShell>,
     files: Arc<TestFiles>,
@@ -450,6 +464,7 @@ impl World {
                 error: Mutex::new(None),
                 killed: Mutex::new(Vec::new()),
             }),
+            rates: Arc::new(TestRates::unavailable()),
             clipboard: Arc::new(TestClipboard {
                 copied: Mutex::new(Vec::new()),
             }),
@@ -483,7 +498,7 @@ impl World {
             audio: Arc::new(TestAudio),
             monitors: Arc::new(TestMonitors),
             windows: Arc::new(TestWindows),
-            rates: Arc::new(TestRates),
+            rates: self.rates.clone(),
             files,
             clock: self.clock.clone(),
         }
@@ -508,6 +523,17 @@ fn bookmark(name: &str, url: &str, browser: &str) -> Bookmark {
         name: name.to_string(),
         url: url.to_string(),
         browser: browser.to_string(),
+    }
+}
+
+fn test_rates() -> CurrencyRates {
+    let mut rates = HashMap::new();
+    rates.insert("USD".to_string(), 1.0);
+    rates.insert("EUR".to_string(), 0.92);
+    CurrencyRates {
+        base: "USD".into(),
+        date: "2026-12-20".into(),
+        rates,
     }
 }
 
@@ -1263,6 +1289,436 @@ fn first_bookmark_snapshot_corrects_rows_after_typing() {
 }
 
 #[test]
+fn snapshot_finishing_between_search_and_context_publish_emits_refresh() {
+    let world = World::new();
+    *lock(&world.bookmarks.bookmarks) = vec![bookmark("Rhino Docs", "https://rhino.test/", "Edge")];
+    world.bookmarks.gate.block_all();
+    let mut harness = Harness::new(world.services());
+    assert!(
+        harness
+            .engine
+            .shared
+            .snapshots
+            .wait_processes_ready(Duration::from_secs(3))
+    );
+    world.bookmarks.gate.wait_entered(Duration::from_secs(2));
+    harness.drain();
+
+    // The bookmark snapshot completes after the provider search read the
+    // (still empty) snapshot but before the new query context is published.
+    let bookmarks = world.bookmarks.clone();
+    harness
+        .engine
+        .shared
+        .set_provider_search_hook(move |shared| {
+            bookmarks.gate.release();
+            assert!(
+                shared
+                    .search_lanes
+                    .bookmark_refresh
+                    .wait_idle(Duration::from_secs(3))
+            );
+            assert!(
+                shared
+                    .snapshots
+                    .wait_bookmarks_ready(Duration::from_secs(3))
+            );
+        });
+
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "rhino".into(),
+        },
+    );
+    assert!(!row_ids(&vm).contains(&"bookmark:https://rhino.test/"));
+
+    let actions = harness.drain_actions();
+    let refreshes = actions
+        .iter()
+        .filter(|action| matches!(action, PaletteAction::RefreshProviderSearch))
+        .count();
+    assert_eq!(
+        refreshes, 1,
+        "snapshot landing before context publication must emit one refresh: {actions:?}"
+    );
+    let vm = harness
+        .engine
+        .apply_action(&mut harness.state, PaletteAction::RefreshProviderSearch);
+    assert!(
+        row_ids(&vm).contains(&"bookmark:https://rhino.test/"),
+        "refresh should publish the completed bookmark snapshot: {:?}",
+        row_ids(&vm)
+    );
+    let actions = harness.drain_actions();
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, PaletteAction::RefreshProviderSearch)),
+        "applying the correction must not emit a duplicate refresh: {actions:?}"
+    );
+}
+
+#[test]
+fn snapshot_change_while_refresh_pending_emits_one_more_refresh() {
+    let world = World::new();
+    *lock(&world.bookmarks.bookmarks) = vec![bookmark("Unrelated", "https://old.test/", "Chrome")];
+    let mut harness = Harness::new(world.services());
+    harness.wait_snapshots();
+    harness.wait_catalog();
+    harness.drain();
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "rhino".into(),
+        },
+    );
+    assert!(row_ids(&vm).is_empty() || !row_ids(&vm).iter().any(|id| id.starts_with("bookmark:")));
+
+    // First snapshot change emits a refresh while the query is visible.
+    *lock(&world.bookmarks.bookmarks) = vec![bookmark("Rhino One", "https://one.test/", "Edge")];
+    world.clock.advance(BOOKMARK_SNAPSHOT_MAX_AGE_MS + 1);
+    harness.engine.shared.snapshots.set_visible(true);
+    harness.engine.shared.refresh_snapshots_if_needed(false);
+    assert!(
+        harness
+            .engine
+            .shared
+            .search_lanes
+            .bookmark_refresh
+            .wait_idle(Duration::from_secs(3))
+    );
+    assert!(
+        harness
+            .engine
+            .shared
+            .search_lanes
+            .process_refresh
+            .wait_idle(Duration::from_secs(3))
+    );
+    let actions = harness.drain_actions();
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|action| matches!(action, PaletteAction::RefreshProviderSearch))
+            .count(),
+        1,
+        "first changed snapshot should request a refresh: {actions:?}"
+    );
+
+    // While that refresh is pending, a second snapshot change lands after the
+    // refresh search computed its rows but before refresh_pending is cleared.
+    let bookmarks = world.bookmarks.clone();
+    let clock = world.clock.clone();
+    harness
+        .engine
+        .shared
+        .set_provider_search_hook(move |shared| {
+            *lock(&bookmarks.bookmarks) = vec![bookmark("Rhino Two", "https://two.test/", "Edge")];
+            clock.advance(BOOKMARK_SNAPSHOT_MAX_AGE_MS + 1);
+            shared.snapshots.set_visible(true);
+            shared.refresh_snapshots_if_needed(false);
+            assert!(
+                shared
+                    .search_lanes
+                    .bookmark_refresh
+                    .wait_idle(Duration::from_secs(3))
+            );
+            assert!(
+                shared
+                    .search_lanes
+                    .process_refresh
+                    .wait_idle(Duration::from_secs(3))
+            );
+        });
+
+    let vm = harness
+        .engine
+        .apply_action(&mut harness.state, PaletteAction::RefreshProviderSearch);
+    assert!(row_ids(&vm).contains(&"bookmark:https://one.test/"));
+    let actions = harness.drain_actions();
+    let refreshes = actions
+        .iter()
+        .filter(|action| matches!(action, PaletteAction::RefreshProviderSearch))
+        .count();
+    assert_eq!(
+        refreshes, 1,
+        "a completion dropped while refresh_pending was true must trigger one correction: {actions:?}"
+    );
+
+    let vm = harness
+        .engine
+        .apply_action(&mut harness.state, PaletteAction::RefreshProviderSearch);
+    assert!(
+        row_ids(&vm).contains(&"bookmark:https://two.test/"),
+        "second refresh should show the newest snapshot: {:?}",
+        row_ids(&vm)
+    );
+    let actions = harness.drain_actions();
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, PaletteAction::RefreshProviderSearch)),
+        "settled snapshot must not emit duplicate refreshes: {actions:?}"
+    );
+}
+
+#[test]
+fn rates_published_after_currency_query_emits_one_refresh() {
+    let world = World::new();
+    *lock(&world.rates.result) = Ok(test_rates());
+    world.rates.gate.block_call(1);
+    let mut harness = Harness::new(world.services());
+    world.rates.gate.wait_entered(Duration::from_secs(2));
+    harness.wait_snapshots();
+    harness.wait_catalog();
+    harness.drain();
+
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "100 usd in eur".into(),
+        },
+    );
+    assert!(
+        !row_ids(&vm).iter().any(|id| id.starts_with("calculator:")),
+        "currency conversion needs rates before producing rows: {:?}",
+        row_ids(&vm)
+    );
+
+    world.rates.gate.release();
+    assert!(
+        harness
+            .engine
+            .shared
+            .wait_rates_refresh_idle(Duration::from_secs(3))
+    );
+    let actions = harness.drain_actions();
+    let refreshes = actions
+        .iter()
+        .filter(|action| matches!(action, PaletteAction::RefreshProviderSearch))
+        .count();
+    assert_eq!(
+        refreshes, 1,
+        "published rates should correct one visible currency query: {actions:?}"
+    );
+
+    let vm = harness
+        .engine
+        .apply_action(&mut harness.state, PaletteAction::RefreshProviderSearch);
+    let result = vm
+        .rows
+        .iter()
+        .find(|row| row.item.id.as_str() == "calculator:result")
+        .expect("currency result row after rates refresh");
+    assert_eq!(result.item.label, "92.00 EUR");
+    let actions = harness.drain_actions();
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, PaletteAction::RefreshProviderSearch)),
+        "applying the rates refresh must not emit another refresh: {actions:?}"
+    );
+}
+
+#[test]
+fn rates_landing_between_search_and_context_publish_emits_one_refresh() {
+    let world = World::new();
+    *lock(&world.rates.result) = Ok(test_rates());
+    world.rates.gate.block_call(1);
+    let mut harness = Harness::new(world.services());
+    world.rates.gate.wait_entered(Duration::from_secs(2));
+    harness.wait_snapshots();
+    harness.wait_catalog();
+    harness.drain();
+
+    let rates = world.rates.clone();
+    harness
+        .engine
+        .shared
+        .set_provider_search_hook(move |shared| {
+            rates.gate.release();
+            assert!(shared.wait_rates_refresh_idle(Duration::from_secs(3)));
+        });
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "100 usd in eur".into(),
+        },
+    );
+    assert!(!row_ids(&vm).iter().any(|id| id.starts_with("calculator:")));
+    let actions = harness.drain_actions();
+    assert_eq!(
+        actions
+            .iter()
+            .filter(|action| matches!(action, PaletteAction::RefreshProviderSearch))
+            .count(),
+        1,
+        "rates landing before context publication must emit one refresh: {actions:?}"
+    );
+    let vm = harness
+        .engine
+        .apply_action(&mut harness.state, PaletteAction::RefreshProviderSearch);
+    let result = vm
+        .rows
+        .iter()
+        .find(|row| row.item.id.as_str() == "calculator:result")
+        .expect("currency result row after rates refresh");
+    assert_eq!(result.item.label, "92.00 EUR");
+}
+
+#[test]
+fn rates_refresh_with_unchanged_rows_emits_nothing() {
+    let world = World::new();
+    *lock(&world.bookmarks.bookmarks) = vec![bookmark("Rhino", "https://rhino.test/", "Edge")];
+    *lock(&world.rates.result) = Ok(test_rates());
+    world.rates.gate.block_call(1);
+    let mut harness = Harness::new(world.services());
+    world.rates.gate.wait_entered(Duration::from_secs(2));
+    harness.wait_snapshots();
+    harness.wait_catalog();
+    harness.drain();
+
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "rhino".into(),
+        },
+    );
+    assert!(row_ids(&vm).contains(&"bookmark:https://rhino.test/"));
+    world.rates.gate.release();
+    assert!(
+        harness
+            .engine
+            .shared
+            .wait_rates_refresh_idle(Duration::from_secs(3))
+    );
+    let actions = harness.drain_actions();
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, PaletteAction::RefreshProviderSearch)),
+        "rates that do not change visible rows must emit nothing: {actions:?}"
+    );
+}
+
+#[test]
+fn rapid_global_find_queries_retire_superseded_request_flags() {
+    let gate = Arc::new(Gate::new());
+    let gate_for_search = Arc::clone(&gate);
+    let files = TestFiles::new(
+        Arc::new(move |query| {
+            gate_for_search.enter();
+            Some(Ok(vec![file_item(&format!("file:{query}"), query)]))
+        }),
+        Arc::new(|_| Ok(Vec::new())),
+    );
+    let world = World::with_files(files);
+    let mut harness = Harness::new(world.services());
+    harness.wait_catalog();
+    harness.drain();
+    gate.block_call(1);
+    let session = harness.state.session_id;
+
+    harness.engine.dispatch(
+        vec![Effect::LoadGlobalFiles {
+            request: RequestId::new(1),
+            session,
+            query: "q0".into(),
+        }],
+        &harness.state,
+    );
+    gate.wait_entered(Duration::from_secs(2));
+    for index in 1..=1_000u64 {
+        harness.engine.dispatch(
+            vec![Effect::LoadGlobalFiles {
+                request: RequestId::new(index + 1),
+                session,
+                query: format!("q{index}"),
+            }],
+            &harness.state,
+        );
+    }
+    assert!(
+        harness.engine.shared.request_flag_count() <= 2,
+        "superseded @find jobs leaked request flags: {}",
+        harness.engine.shared.request_flag_count()
+    );
+    gate.release();
+    assert!(
+        harness
+            .engine
+            .shared
+            .search_lanes
+            .global_find
+            .wait_idle(Duration::from_secs(5))
+    );
+    assert!(
+        harness.engine.shared.request_flag_count() <= 2,
+        "drained @find lane retained request flags: {}",
+        harness.engine.shared.request_flag_count()
+    );
+}
+
+#[test]
+fn cancelled_pending_global_find_retires_request_flag() {
+    let gate = Arc::new(Gate::new());
+    let gate_for_search = Arc::clone(&gate);
+    let files = TestFiles::new(
+        Arc::new(move |query| {
+            gate_for_search.enter();
+            Some(Ok(vec![file_item(&format!("file:{query}"), query)]))
+        }),
+        Arc::new(|_| Ok(Vec::new())),
+    );
+    let world = World::with_files(files);
+    let mut harness = Harness::new(world.services());
+    harness.wait_catalog();
+    harness.drain();
+    gate.block_call(1);
+    let session = harness.state.session_id;
+
+    harness.engine.dispatch(
+        vec![Effect::LoadGlobalFiles {
+            request: RequestId::new(10),
+            session,
+            query: "first".into(),
+        }],
+        &harness.state,
+    );
+    gate.wait_entered(Duration::from_secs(2));
+    harness.engine.dispatch(
+        vec![Effect::LoadGlobalFiles {
+            request: RequestId::new(11),
+            session,
+            query: "pending".into(),
+        }],
+        &harness.state,
+    );
+    harness.engine.dispatch(
+        vec![Effect::CancelRequest {
+            request: RequestId::new(11),
+            lane: RequestLane::GlobalFind,
+        }],
+        &harness.state,
+    );
+    gate.release();
+    assert!(
+        harness
+            .engine
+            .shared
+            .search_lanes
+            .global_find
+            .wait_idle(Duration::from_secs(3))
+    );
+    assert_eq!(
+        harness.engine.shared.request_flag_count(),
+        0,
+        "cancelled pending @find job must retire its request flag"
+    );
+}
+
+#[test]
 fn late_error_from_superseded_file_search_is_dropped() {
     let gate = Arc::new(Gate::new());
     let gate_for_search = Arc::clone(&gate);
@@ -1888,5 +2344,83 @@ fn bench_search_latency_before_after() {
     println!(
         "legacy before policy: provider thread sleep {} ms; indexed @find sleep {} ms (063175e).",
         LEGACY_PROVIDER_DEBOUNCE_MS, LEGACY_FIND_DEBOUNCE_MS
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_bookmark_search_20000_ht_before_after() {
+    // Broad bookmark query over a synthetic 20,000-entry snapshot. Every URL
+    // starts with https:// so "ht" matches all rows in both paths.
+    const BOOKMARK_COUNT: usize = 20_000;
+    const BEFORE_SAMPLES: usize = 60;
+    const AFTER_SAMPLES: usize = 300;
+    let bookmarks: Vec<Bookmark> = (0..BOOKMARK_COUNT)
+        .map(|index| {
+            bookmark(
+                &format!("Example bookmark {index:05}"),
+                &format!("https://site-{:03}.example.test/path/{index}", index % 500),
+                "Chrome",
+            )
+        })
+        .collect();
+    let prepared = PreparedBookmarks::new(&bookmarks);
+    let raw_snapshot = ProviderSearchSnapshot {
+        process_groups: None,
+        bookmarks: Some(&bookmarks),
+    };
+    let prepared_snapshot = PreparedProviderSearchSnapshot {
+        process_groups: None,
+        bookmarks: Some(&prepared),
+    };
+    let context = ToolsContext::new(1_797_681_600_000, "UTC");
+
+    let expected_rows = search_providers_from_snapshot("ht", &raw_snapshot, None, &context).len();
+    assert_eq!(expected_rows, BOOKMARK_COUNT);
+
+    let mut before = Vec::with_capacity(BEFORE_SAMPLES);
+    for _ in 0..BEFORE_SAMPLES {
+        let start = Instant::now();
+        let rows = search_providers_from_snapshot("ht", &raw_snapshot, None, &context);
+        before.push(ms(start.elapsed()));
+        assert_eq!(rows.len(), expected_rows);
+        let _ = std::hint::black_box(rows.len());
+    }
+
+    let after_rows =
+        search_provider_rows_from_prepared_snapshot("ht", &prepared_snapshot, None, &context);
+    assert_eq!(after_rows.len(), expected_rows);
+    drop(after_rows);
+
+    let mut after = Vec::with_capacity(AFTER_SAMPLES);
+    for _ in 0..AFTER_SAMPLES {
+        let start = Instant::now();
+        let rows =
+            search_provider_rows_from_prepared_snapshot("ht", &prepared_snapshot, None, &context);
+        after.push(ms(start.elapsed()));
+        assert_eq!(rows.len(), expected_rows);
+        let _ = std::hint::black_box(rows.len());
+    }
+
+    after.sort_by(|a, b| a.total_cmp(b));
+    before.sort_by(|a, b| a.total_cmp(b));
+    let before_p50 = percentile(&before, 50.0);
+    let before_p95 = percentile(&before, 95.0);
+    let after_p50 = percentile(&after, 50.0);
+    let after_p95 = percentile(&after, 95.0);
+    println!(
+        "Bookmark search bench: 20,000 synthetic bookmarks, query \"ht\", {BOOKMARK_COUNT} matches"
+    );
+    println!(
+        "before (raw snapshot search): n={BEFORE_SAMPLES} p50={before_p50:.4} ms p95={before_p95:.4} ms max={:.4} ms",
+        before[before.len() - 1]
+    );
+    println!(
+        "after (prepared shared rows): n={AFTER_SAMPLES} p50={after_p50:.4} ms p95={after_p95:.4} ms max={:.4} ms",
+        after[after.len() - 1]
+    );
+    assert!(
+        after_p95 < 2.0,
+        "prepared bookmark search p95 {after_p95:.4} ms exceeds 2 ms target"
     );
 }
