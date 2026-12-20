@@ -491,6 +491,7 @@ impl Render for UsageContent {
             .debug_selector(|| "usage-panels".into())
             .flex()
             .flex_col()
+            .flex_shrink_0()
             .w_full()
             .font_family(font_family_mono())
             .text_color(theme.foreground)
@@ -785,6 +786,10 @@ impl UsagePanels {
 
     pub fn height(&self) -> f32 {
         views_height(&self.views())
+    }
+
+    pub(crate) fn visibility(&self) -> PanelVisibility {
+        self.visibility
     }
 
     fn views(&self) -> Views {
@@ -1384,6 +1389,7 @@ fn panel_root(id: &'static str, label: &'static str, theme: PaletteTheme) -> Sta
         .aria_label(label)
         .flex()
         .flex_col()
+        .flex_shrink_0()
         .gap(px(PANEL_GAP))
         .pt(px(PANEL_PAD_TOP))
         .pb(px(PANEL_PAD_BOTTOM))
@@ -1657,6 +1663,7 @@ fn render_stats(view: &StatsView, theme: PaletteTheme) -> Stateful<Div> {
         .aria_label("System utilization")
         .flex()
         .flex_row()
+        .flex_shrink_0()
         .gap(px(16.0))
         .pt(px(PANEL_PAD_TOP))
         .pb(px(PANEL_PAD_BOTTOM))

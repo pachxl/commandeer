@@ -16,11 +16,12 @@ use crate::{
         resize::{LogicalSize, PhysicalBounds, ResizeDecision, ResizeOutcome, ResizeToken},
     },
     shell,
+    usage_panels::PanelVisibility,
     views::{
         detail_pane::detail_pane_height,
         layout::{
             self, BASE_WIDTH, FormLayout, GRID_COLUMNS, HeaderLayout, PaletteLayout, ResultsLayout,
-            content_height, grid_cell_height, palette_scale,
+            SectionBorders, content_height, grid_cell_height, palette_scale,
         },
     },
 };
@@ -42,7 +43,8 @@ pub(crate) struct LayoutSnapshot {
     pub(crate) window_height: i32,
     pub(crate) scale: f64,
     pub(crate) step: Option<(StepId, StepInstanceId)>,
-    pub(crate) holding: bool,
+    pub(crate) panel_visibility: PanelVisibility,
+    show_usage_panels: bool,
 }
 
 impl LayoutSnapshot {
@@ -53,7 +55,8 @@ impl LayoutSnapshot {
             window_height: 0,
             scale: 1.0,
             step: None,
-            holding: false,
+            panel_visibility: PanelVisibility::default(),
+            show_usage_panels: false,
         }
     }
 
@@ -63,6 +66,10 @@ impl LayoutSnapshot {
 
     pub(crate) fn mixer_height(&self) -> f32 {
         self.mixer_height
+    }
+
+    pub(crate) fn section_borders(&self) -> SectionBorders {
+        self.layout.section_borders(self.show_usage_panels)
     }
 }
 
@@ -147,13 +154,17 @@ impl Palette {
             show_empty_state: vm.empty.is_some(),
             results,
             form,
+            show_mixer: vm.is_volume_mixer_step,
             show_footer: true,
         }
     }
 
     fn compute_layout_snapshot(&self, cx: &App) -> LayoutSnapshot {
         let layout = self.build_palette_layout();
-        let usage_height = self.usage_panels.read(cx).height();
+        let (panel_visibility, usage_height) = {
+            let panels = self.usage_panels.read(cx);
+            (panels.visibility(), panels.height())
+        };
         let mixer_height = if self.vm.is_volume_mixer_step {
             self.mixer.read(cx).height()
         } else {
@@ -173,7 +184,8 @@ impl Palette {
             window_height: height,
             scale: self.scale,
             step,
-            holding: false,
+            panel_visibility,
+            show_usage_panels: usage_height > 0.0,
         }
     }
 
@@ -228,7 +240,8 @@ impl Palette {
         self.ensure_form_observer(window, cx);
         let snapshot = self.compute_layout_snapshot(cx);
         let desired_changed = snapshot.window_height != self.geometry.window_height;
-        let step_changed = snapshot.step != self.geometry.step;
+        let explicit_layout_change = snapshot.step != self.geometry.step
+            || snapshot.panel_visibility != self.geometry.panel_visibility;
         let scale_changed = (snapshot.scale - self.geometry.scale).abs() > 1e-9;
         let target_logical = LogicalSize {
             width: shell::width_for_scale(snapshot.scale),
@@ -243,8 +256,8 @@ impl Palette {
         }
         let decision = if scale_changed || dpi != self.resize.dpi() {
             self.resize.scale_dpi_changed(target_logical, dpi, now)
-        } else if step_changed {
-            self.resize.step_changed(target_logical, now)
+        } else if explicit_layout_change {
+            self.resize.layout_changed(target_logical, now)
         } else {
             self.resize.set_target(target_logical, now)
         };
@@ -283,12 +296,8 @@ impl Palette {
             return;
         };
         let now = cx.background_executor().now();
-        let was_holding = self.geometry.holding;
         let decision = self.resize.external_resize(bounds, dpi, now);
         self.drive_resize(decision, window, cx);
-        if self.geometry.holding != was_holding {
-            cx.notify();
-        }
     }
 
     pub(crate) fn request_paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -316,12 +325,8 @@ impl Palette {
     ) {
         loop {
             match decision {
-                ResizeDecision::Nothing => {
-                    self.update_geometry_holding();
-                    break;
-                }
+                ResizeDecision::Nothing => break,
                 ResizeDecision::WaitUntil { deadline, token } => {
-                    self.update_geometry_holding();
                     self.ensure_resize_timer(deadline, token, window, cx);
                     break;
                 }
@@ -351,7 +356,6 @@ impl Palette {
                         window.defer(cx, |window, cx| window.bounds_changed(cx));
                         self.request_paint(window, cx);
                     }
-                    self.update_geometry_holding();
                 }
             }
         }
@@ -385,16 +389,6 @@ impl Palette {
         });
         self.resize_task = Some(task);
         self.resize_task_token = Some(token);
-    }
-
-    fn update_geometry_holding(&mut self) {
-        let holding = self.resize.is_holding();
-        if self.geometry.holding == holding {
-            return;
-        }
-        let mut next = (*self.geometry).clone();
-        next.holding = holding;
-        self.geometry = Rc::new(next);
     }
 }
 

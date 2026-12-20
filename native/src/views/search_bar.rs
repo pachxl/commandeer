@@ -18,6 +18,7 @@ pub fn search_bar(
     input: Entity<TextInput>,
     loading: bool,
     preview: Option<&LivePreview>,
+    bottom_border: bool,
 ) -> AnyElement {
     let has_sublabel = preview
         .and_then(|preview| preview.sublabel.as_ref())
@@ -29,6 +30,7 @@ pub fn search_bar(
         search_leading_icon(SEARCH_ICON_SIZE, theme.muted)
     };
     let mut shell = div()
+        .debug_selector(|| "palette-search-bar".into())
         .flex()
         .items_center()
         .flex_shrink_0()
@@ -37,22 +39,23 @@ pub fn search_bar(
         .gap(px(10.))
         .px(px(14.))
         .py(px(8.))
-        .border_b_1()
-        .border_color(theme.divider)
-        .overflow_hidden()
-        .child(leading)
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .h(px(20.))
-                .font_family(FONT_FAMILY)
-                .text_size(px(15.))
-                .line_height(px(20.))
-                .font_weight(FontWeight::NORMAL)
-                .text_color(theme.foreground)
-                .child(input),
-        );
+        .overflow_hidden();
+    if bottom_border {
+        // Fixed border-box height keeps this divider inside SEARCH_HEIGHT.
+        shell = shell.border_b_1().border_color(theme.divider);
+    }
+    shell = shell.child(leading).child(
+        div()
+            .flex_1()
+            .min_w(px(0.))
+            .h(px(20.))
+            .font_family(FONT_FAMILY)
+            .text_size(px(15.))
+            .line_height(px(20.))
+            .font_weight(FontWeight::NORMAL)
+            .text_color(theme.foreground)
+            .child(input),
+    );
     if let Some(preview) = preview {
         let mut column = div()
             .flex()

@@ -2,9 +2,10 @@
 //!
 //! No GPUI or Win32 types live here: callers pass a monotonic time and execute
 //! the returned decision through [`NativeResize`]. Growth, width changes,
-//! scale/DPI changes, step changes and initial show apply immediately. Shrink
-//! waits for one hold window; an unchanged pending shrink keeps its original
-//! deadline and changed shrink targets keep the same bounded deadline.
+//! scale/DPI changes, explicit layout changes (step or panel visibility) and
+//! initial show apply immediately. Typing-driven shrink waits for one hold
+//! window; an unchanged pending shrink keeps its original deadline and changed
+//! shrink targets keep the same bounded deadline.
 
 use std::time::{Duration, Instant};
 
@@ -194,6 +195,7 @@ impl ResizeController {
         self.confirmed_known.then_some(self.confirmed)
     }
 
+    #[cfg(test)]
     pub(crate) fn is_holding(&self) -> bool {
         self.pending.is_some_and(|pending| {
             self.confirmed_known
@@ -335,7 +337,7 @@ impl ResizeController {
         self.reconcile(false, now)
     }
 
-    pub(crate) fn step_changed(&mut self, target: LogicalSize, now: Instant) -> ResizeDecision {
+    pub(crate) fn layout_changed(&mut self, target: LogicalSize, now: Instant) -> ResizeDecision {
         self.desired_logical = target;
         if !self.visible {
             self.cancel_pending();
@@ -1156,13 +1158,13 @@ mod tests {
     }
 
     #[test]
-    fn step_change_during_hold_applies_immediately() {
+    fn explicit_layout_change_during_hold_applies_immediately() {
         let (mut controller, mut native, base) = setup(360, 96);
         let decision = controller.set_target(logical(180), base);
         let ResizeDecision::WaitUntil { token, .. } = decision else {
             panic!("expected hold");
         };
-        let decision = controller.step_changed(logical(180), at(base, 30));
+        let decision = controller.layout_changed(logical(180), at(base, 30));
         assert_eq!(
             decision,
             ResizeDecision::ApplyNow(PhysicalSize {

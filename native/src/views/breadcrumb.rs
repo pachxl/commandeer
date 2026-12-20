@@ -13,6 +13,7 @@ pub fn breadcrumb(theme: &PaletteTheme, steps: &[String]) -> AnyElement {
     let mut row = div()
         .flex()
         .items_center()
+        .flex_shrink_0()
         .w_full()
         .h(px(BREADCRUMB_HEIGHT))
         .gap(px(4.))

@@ -98,6 +98,19 @@ ranking, modes and navigation on synthetic data.
   `palette::tests::open::preload_detail_slow_load_bounds_prepare_and_applies_late`,
   `palette::tests::open::usage_panel_content_update_keeps_opened_height` and
   `usage_panels::tests::layout_height_uses_reserved_minimums_and_grows_for_notices`.
+- Panel visibility toggles are treated as explicit layout changes and resize
+  the palette immediately in the same update; during a typing-driven shrink
+  hold the window keeps its old height but content stays top-aligned at its
+  natural height with plain background below the footer (matching the Tauri
+  reference) instead of a growing spacer or stretched section. Adjacent
+  top-level sections share one 1px `theme.divider` line: the fixed-height
+  header/state panel suppresses its bottom border when the next section's top
+  border (first usage panel or footer) already draws it. Covered by
+  `palette::tests::geometry::panel_visibility_changes_resize_immediately_without_stretching`,
+  `palette::tests::geometry::typing_shrink_holds_without_stretching_content`,
+  `palette::tests::geometry::shrink_hold_keeps_content_height_and_blank_background_below_footer`,
+  `palette::tests::geometry::rendered_height_matches_computed_layout_and_footer_follows_panels`
+  and `views::layout::tests::adjacent_sections_paint_exactly_one_divider`.
 - The in-memory desktop capture passed two Escape/cancel cycles and showed a
   changed synthetic fixture on the second capture. The report includes DWM
   visibility and foreground observations. Displayed-frame timing, the saved
@@ -314,7 +327,8 @@ and `SPINNER_MAX_FPS = 30` in [icons.rs](../native/src/views/icons.rs);
   DPI changes and moving between monitors, screen-reader speech, global hotkey
   path after the `HotkeyBridge` change, pointer double-click-and-type drag.
 - Shrink-hold alternatives (immediate, one frame, 24 ms, 40 ms) not yet compared
-  by eye.
+  by eye. Panel-toggle immediate resizing and the single-line divider seams
+  also need an eye check on the real app.
 
 ## Shared build cache
 

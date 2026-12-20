@@ -633,7 +633,13 @@ impl Gallery {
                     .flex_col()
                     .flex_1()
                     .min_h(px(0.))
-                    .child(views::search_bar(&theme, self.input.clone(), false, None))
+                    .child(views::search_bar(
+                        &theme,
+                        self.input.clone(),
+                        false,
+                        None,
+                        true,
+                    ))
                     .child(views::results_list(
                         Arc::clone(&self.rows),
                         Rc::clone(&self.displays),
@@ -721,7 +727,13 @@ impl Gallery {
                     true,
                 );
                 frame
-                    .child(views::search_bar(&theme, self.input.clone(), false, None))
+                    .child(views::search_bar(
+                        &theme,
+                        self.input.clone(),
+                        false,
+                        None,
+                        true,
+                    ))
                     .child(grid)
                     .child(self.footer())
                     .into_any_element()
@@ -763,7 +775,13 @@ impl Gallery {
                     )))
                     .child(views::detail_pane(&theme, &detail));
                 frame
-                    .child(views::search_bar(&theme, self.input.clone(), false, None))
+                    .child(views::search_bar(
+                        &theme,
+                        self.input.clone(),
+                        false,
+                        None,
+                        true,
+                    ))
                     .child(row)
                     .child(self.footer())
                     .into_any_element()
@@ -782,6 +800,7 @@ impl Gallery {
                         sublabel: Some("6 × 7".into()),
                         copy: "42".into(),
                     }),
+                    true,
                 ))
                 .child(views::state_panel(
                     &theme,
@@ -789,6 +808,7 @@ impl Gallery {
                     "Something went wrong",
                     Some("Permission denied while reading the file."),
                     false,
+                    true,
                 ))
                 .child(views::breadcrumb(
                     &theme,
@@ -804,6 +824,7 @@ impl Gallery {
                     "Loading commands?",
                     Some("This may take a moment on the first load."),
                     false,
+                    true,
                 ))
                 .child(views::state_panel(
                     &theme,
@@ -811,6 +832,7 @@ impl Gallery {
                     "No commands matching ?zzz?",
                     Some("Try fewer words, or use @find for files."),
                     false,
+                    true,
                 ))
                 .child(self.footer())
                 .into_any_element(),
@@ -832,6 +854,7 @@ impl Gallery {
                         5.,
                         "eye",
                         on_change,
+                        true,
                     ))
                     .child(self.footer())
                     .into_any_element()
