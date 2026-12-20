@@ -804,7 +804,9 @@ function Wait-PaletteForeground([int]$TimeoutMs, [string]$Context) {
         $owner = [LatencyWin32]::Owner($foreground)
         if ($owner -eq [uint32]$script:appPid) {
             if ([LatencyWin32]::IsWindowVisible($foreground)) { return $foreground }
-        } elseif ($owner -ne [uint32]$script:fixturePid) {
+        } elseif ($owner -ne [uint32]$script:fixturePid -and $owner -ne 0) {
+            # Owner 0 (no foreground window) is a normal transient during
+            # activation; no input is sent while waiting, so keep polling.
             throw "Safety abort: foreground owner $owner is neither palette nor own fixture while waiting for palette ($Context)."
         }
         [Threading.Thread]::Sleep(4)
@@ -821,7 +823,9 @@ function Wait-PaletteHidden([int]$TimeoutMs, [string]$Context) {
         if ($visible -eq [IntPtr]::Zero) {
             $owner = [LatencyWin32]::ForegroundOwner()
             if ($owner -eq [uint32]$script:fixturePid) { return }
-            if ($owner -ne [uint32]$script:appPid) {
+            # Owner 0 is the brief no-foreground gap between the palette hiding
+            # and Windows activating the fixture again; keep polling.
+            if ($owner -ne [uint32]$script:appPid -and $owner -ne 0) {
                 throw "Safety abort: foreground owner $owner is neither palette nor own fixture after hide ($Context)."
             }
         }
@@ -1249,8 +1253,12 @@ function Invoke-NavigationTrial($TrialRecord) {
                     throw "Selected row name '$selectedName' did not identify a synthetic Perf Command ($blockB); Enter withheld."
                 }
                 $selectedNumber = [int]$match.Groups[1].Value
-                if ($selectedNumber -lt 1 -or $selectedNumber -gt 2) {
-                    throw "Selected row index $selectedNumber is outside bkt-b rows 1..2 ($blockB); Enter withheld."
+                # Fuzzy matching ranks every script whose joined keywords hold
+                # "bkt-" followed by a later "b" (scripts 1..50), not only the
+                # two exact bkt-b rows. Any synthetic script is safe to run; the
+                # marker check below proves Enter ran the selected one.
+                if ($selectedNumber -lt 1 -or $selectedNumber -gt 50) {
+                    throw "Selected row index $selectedNumber is outside synthetic bkt rows 1..50 ($blockB); Enter withheld."
                 }
                 $expectedId = Get-ScriptIdForIndex $selectedNumber
                 Assert-PaletteForeground "$blockB Enter activation"
