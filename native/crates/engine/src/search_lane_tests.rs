@@ -2350,8 +2350,9 @@ fn bench_search_latency_before_after() {
 #[test]
 #[ignore]
 fn bench_bookmark_search_20000_ht_before_after() {
-    // Broad bookmark query over a synthetic 20,000-entry snapshot. Every URL
-    // starts with https:// so "ht" matches all rows in both paths.
+    // Broad bookmark query over a synthetic 20,000-entry snapshot. Every name
+    // starts with "Example" so "ex" matches all rows in both paths (URL
+    // schemes are no longer matchable, so the historical "ht" matches none).
     const BOOKMARK_COUNT: usize = 20_000;
     const BEFORE_SAMPLES: usize = 60;
     const AFTER_SAMPLES: usize = 300;
@@ -2375,20 +2376,20 @@ fn bench_bookmark_search_20000_ht_before_after() {
     };
     let context = ToolsContext::new(1_797_681_600_000, "UTC");
 
-    let expected_rows = search_providers_from_snapshot("ht", &raw_snapshot, None, &context).len();
+    let expected_rows = search_providers_from_snapshot("ex", &raw_snapshot, None, &context).len();
     assert_eq!(expected_rows, BOOKMARK_COUNT);
 
     let mut before = Vec::with_capacity(BEFORE_SAMPLES);
     for _ in 0..BEFORE_SAMPLES {
         let start = Instant::now();
-        let rows = search_providers_from_snapshot("ht", &raw_snapshot, None, &context);
+        let rows = search_providers_from_snapshot("ex", &raw_snapshot, None, &context);
         before.push(ms(start.elapsed()));
         assert_eq!(rows.len(), expected_rows);
         let _ = std::hint::black_box(rows.len());
     }
 
     let after_rows =
-        search_provider_rows_from_prepared_snapshot("ht", &prepared_snapshot, None, &context);
+        search_provider_rows_from_prepared_snapshot("ex", &prepared_snapshot, None, &context);
     assert_eq!(after_rows.len(), expected_rows);
     drop(after_rows);
 
@@ -2396,7 +2397,7 @@ fn bench_bookmark_search_20000_ht_before_after() {
     for _ in 0..AFTER_SAMPLES {
         let start = Instant::now();
         let rows =
-            search_provider_rows_from_prepared_snapshot("ht", &prepared_snapshot, None, &context);
+            search_provider_rows_from_prepared_snapshot("ex", &prepared_snapshot, None, &context);
         after.push(ms(start.elapsed()));
         assert_eq!(rows.len(), expected_rows);
         let _ = std::hint::black_box(rows.len());
@@ -2409,7 +2410,7 @@ fn bench_bookmark_search_20000_ht_before_after() {
     let after_p50 = percentile(&after, 50.0);
     let after_p95 = percentile(&after, 95.0);
     println!(
-        "Bookmark search bench: 20,000 synthetic bookmarks, query \"ht\", {BOOKMARK_COUNT} matches"
+        "Bookmark search bench: 20,000 synthetic bookmarks, query \"ex\", {BOOKMARK_COUNT} matches"
     );
     println!(
         "before (raw snapshot search): n={BEFORE_SAMPLES} p50={before_p50:.4} ms p95={before_p95:.4} ms max={:.4} ms",

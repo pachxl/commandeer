@@ -1589,7 +1589,7 @@ mod unit_tests {
         for _ in 0..SAMPLES {
             let start = Instant::now();
             let snapshot = snapshots.bookmarks().expect("warmed bookmark snapshot");
-            let rows = snapshot.search("ht");
+            let rows = snapshot.search("ex");
             let elapsed = start.elapsed();
             assert_eq!(rows.len(), BOOKMARK_COUNT);
             black_box(&rows);
