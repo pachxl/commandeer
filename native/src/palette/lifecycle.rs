@@ -101,6 +101,7 @@ impl Palette {
             detail_task: None,
             last_placeholder: ROOT_PLACEHOLDER.to_owned(),
             last_panel_visibility: visibility,
+            mixer_error: None,
             list_scroll: UniformListScrollHandle::new(),
             grid_scroll: ScrollHandle::new(),
             action_scroll: ScrollHandle::new(),
@@ -187,10 +188,24 @@ impl Palette {
         }
         self.click_away = ClickAwayBoundary::new(ResidentSurface::Palette, self.auto_hide);
         let _ = self.click_away.shown_focused();
-        let vm = self.engine.apply_action(
+        let mut vm = self.engine.apply_action(
             &mut self.state,
             commandeer_core::palette::PaletteAction::PaletteShown,
         );
+        // The hotkey callback shows and focuses the native window before the
+        // queued `Shown` intent runs. Windows can deliver the first WM_CHAR
+        // during that gap, inserting text directly into the input while the
+        // palette is still marked hidden. Adopt that text instead of letting
+        // the sync below clear it.
+        let pending_input = self.input.read(cx).query().to_owned();
+        if !pending_input.is_empty() && pending_input != self.state.query {
+            vm = self.engine.apply_action(
+                &mut self.state,
+                commandeer_core::palette::PaletteAction::SetQuery {
+                    query: pending_input,
+                },
+            );
+        }
         let rc = Rc::new(vm);
         self.shown_vm = Rc::clone(&rc);
         self.vm = rc;
@@ -240,6 +255,7 @@ impl Palette {
         self.usage_panels
             .update(cx, |panels, cx| panels.set_palette_visible(false, cx));
         self.mixer.update(cx, |mixer, _| mixer.hide());
+        self.mixer_error = None;
         self.clear_form(cx);
         self.active_step = None;
         self.icons.pause();
