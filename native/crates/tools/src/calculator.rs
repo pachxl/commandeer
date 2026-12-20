@@ -145,7 +145,7 @@ pub fn calculator_search(
             label: format!("Google \"{query}\""),
             description: "Search this expression on Google".to_owned(),
             icon: "search".to_owned(),
-            source: ToolSource::Calculator,
+            source: ToolSource::Builtin,
             keywords,
             action: ToolEffect::open_url(format!(
                 "https://www.google.com/search?q={}",
@@ -250,6 +250,7 @@ mod tests {
         assert_eq!(rows[1].label, "Google \"6*7\"");
         assert_eq!(rows[1].description, "Search this expression on Google");
         assert_eq!(rows[1].icon, "search");
+        assert_eq!(rows[1].source, ToolSource::Builtin);
         assert_eq!(
             rows[1].action,
             ToolEffect::open_url("https://www.google.com/search?q=6*7")
@@ -264,6 +265,26 @@ mod tests {
         );
         // Non-evaluating queries still trigger the rates request but emit no rows.
         assert!(calculator_search("2 & 3", &ctx, &mut state, || calls += 1).is_empty());
+    }
+
+    #[test]
+    fn answer_row_is_calculator_source_google_row_is_builtin() {
+        let ctx = ToolsContext::new(1_797_681_600_000, "America/New_York");
+        let mut state = CurrencyRatesState::new();
+        let rows = calculator_search("2+2", &ctx, &mut state, || {});
+        assert_eq!(rows.len(), 2);
+
+        // Answer row: Calculator source, copy action — ranks as a confident
+        // tool answer so Enter copies the result.
+        assert_eq!(rows[0].id, "calculator:result");
+        assert_eq!(rows[0].source, ToolSource::Calculator);
+        assert!(matches!(rows[0].action, ToolEffect::CopyToClipboard { .. }));
+
+        // Google row: Builtin source, open-URL action — stays a secondary
+        // option below the answer instead of competing as a Calculator row.
+        assert_eq!(rows[1].id, "calculator:google");
+        assert_eq!(rows[1].source, ToolSource::Builtin);
+        assert!(matches!(rows[1].action, ToolEffect::OpenUrl { .. }));
     }
 
     #[test]

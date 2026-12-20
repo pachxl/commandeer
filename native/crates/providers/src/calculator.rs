@@ -146,7 +146,7 @@ mod tests {
             Some("Search this expression on Google")
         );
         assert_eq!(rows[1].icon, "search");
-        assert_eq!(rows[1].source, Some(CommandSource::Calculator));
+        assert_eq!(rows[1].source, Some(CommandSource::Builtin));
         assert_eq!(
             rows[1].action,
             Some(CommandAction::OpenUrl {
