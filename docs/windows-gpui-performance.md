@@ -6,6 +6,8 @@ Use that standard to decide what ships. **Speed always wins.** The first key bel
 
 This is an implementation plan for the Windows Default palette on `codex/gpui-migration`. Starting point `fa83cfd`. Keep the [Windows scope and evidence](windows-gpui-ledger.md), [handoff constraints](windows-gpui-handoff.md) and [Default comparison harness](../native/bench/README.md). Keep the Tauri reference runnable. No redesign, new style, platform expansion or release is part of this work.
 
+**Use this as a flexible outline.** If a new bug, bottleneck or simpler speed-up has more impact, tackle it first. Reorder, combine or skip ideas as the evidence changes. The numbers guide investigation. Stop when the interaction feels fast and stable and the relevant checks support that judgment.
+
 ## The standard in practice
 
 | Standard   | User-visible outcome                                                                                    | Proof                                                                                                                     |
@@ -16,7 +18,7 @@ This is an implementation plan for the Windows Default palette on `codex/gpui-mi
 
 Correctness comes first, then input latency, then consistent presentation, then optional motion. Reject any change that makes an earlier priority worse to improve a later one.
 
-## 1. Freeze a baseline and define budgets
+## Performance targets and reference measurements
 
 The [ledger](windows-gpui-ledger.md) reports 6.550 ms median and 11.369 ms p95 for 240 warmed view-model samples with 5,000 synthetic scripts. That benchmark excludes actual drawing. The previous zero-delay activation trace put 22 of 25 first characters in the native query field before the startup race fix. Repeat it on the current build. Neither number establishes current displayed latency.
 
@@ -37,16 +39,16 @@ The [ledger](windows-gpui-ledger.md) reports 6.550 ms median and 11.369 ms p95 f
 
 A refresh interval is 16.67 ms at 60 Hz, 6.94 at 144, 4.17 at 240 and 3.57 at 280. A search can span multiple frames without freezing input. During continuous changes, aim for fewer than 1% of expected visual updates missing their intended refresh and no unexplained gap longer than two refreshes. Exclude static scenes and intentional holds from this calculation. Report stalls individually. Never average different refresh rates together.
 
-### Measurement work before optimization
+### Measurement options
 
 - Add an opt-in bounded event buffer using one monotonic timebase. Carry session, input sequence, query generation, catalog revision, frame number and resize generation. Use synthetic IDs only. Capture timings and counts without query strings, clipboard contents, file paths or private labels. Flush outside the measured loop.
 - Mark hotkey, focus, text delivery, reducer, ranking queue/start/end, result adoption, layout, requested size, actual size, bounds notification, draw and present. Correlate with a Windows presentation trace and a deterministic visual change. Confirm ambiguous events with high-speed video. GPU submission, a GPUI render callback and a foreground HWND are all insufficient evidence of displayed content.
 - Count rank calls, candidate copies, row builds, invalidations by cause, scroll requests, icon batches, resize attempts, writes, dead-band skips and late worker results. Measure instrumentation overhead in an otherwise identical run.
 - Save baseline traces for open → type, broad → narrow → broad, repeated Up/Down, mouse hover, step entry/exit, empty → results and async icon bursts. For each slow frame determine whether CPU work, scheduling, resize, GPU or presentation dominated. Retain the worst trace alongside percentiles.
 
-## 2. Implementation order
+## Areas to explore
 
-Each stage is a separate reviewable checkpoint. Start with deterministic fixes. Preserve the direct rendering path as the control. Add complexity only where paired traces justify it.
+Start with the most noticeable problem and the smallest useful change. Preserve the direct rendering path as the control. Add complexity only where measurements justify it.
 
 ### A. Make geometry predictable
 
@@ -119,9 +121,11 @@ Start with motion **off**. Only experiment if a visible bottom-edge jump remains
 
 Use elapsed time and display-driven scheduling. Keep the top, input, first row and text scale fixed. Retarget from the current edge without overshoot. Never restart a full duration on each update. Catch up after a missed frame. Cancel on new input if the transition could delay it. No springs, bounce, scaling, blur animation, animated selection or artificial pause. If a direct transition ties the animated one in review, choose direct.
 
-## 3. Verification and delivery
+## Verification and delivery
 
-### Automated checks per checkpoint
+Choose checks proportional to the change. A focused regression test and a short before/after trace may be enough for a small fix. Reserve the larger sample counts and display matrix below for broad changes or final qualification.
+
+### Automated checks
 
 Add focused tests alongside each changed module. Use a fake clock and native geometry adapter for A, exact ranking and invalidation counters for B, GPUI pointer and scroll tests for C, deterministic worker scheduling for D, and frame-by-frame geometry tests at variable refresh intervals for E/F. Assert final bounds, monotonic progress, bounded retargeting and no requested frames after settling.
 
@@ -155,7 +159,7 @@ Use disposable synthetic profiles only. Follow [bench setup and safety checks](.
 
 Use identical power settings, driver, displays, data and release flags. Alternate build order across at least three paired batches of 100 interactions per primary case. Keep cold starts separate. Report sample counts, p50/p95/p99, worst frames, missed refreshes, geometry writes, ranking counts, memory and input errors per build and display. Include missing or dropped samples explicitly. Inspect any repeated regression, even when both builds meet the target.
 
-For every stage append a short entry to the [Windows ledger](windows-gpui-ledger.md) with commits, hardware, fixture, commands, before/after results, trace locations, exceptions and retain/revert decision. Distinguish measured results from unverified goals. Keep checkpoints on the migration branch.
+Summarize meaningful findings and decisions in the [Windows ledger](windows-gpui-ledger.md). Include enough context to reproduce measurements and distinguish results from goals. Keep checkpoints on the migration branch.
 
 - [ ] **Everything** — all input and activation traces correct. No waiting for presentation effects. Local latency targets met or remaining gaps documented.
 - [ ] **Zed** — no unexplained long frames, repeated native writes, redundant ranking on selection or redraw loop while hidden.
