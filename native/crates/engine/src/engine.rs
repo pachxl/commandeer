@@ -646,8 +646,16 @@ impl Engine {
         self.shared.request_catalog_refresh();
     }
 
-    /// Call before showing the palette (every show refreshes the catalog and
-    /// captures the foreground Explorer folder for `@search`).
+    /// Clear any previous Explorer folder snapshot before reveal without
+    /// resolving the new foreground window (that COM worker and all other
+    /// open-time refreshes run from [`Self::palette_shown`] after reveal).
+    pub fn prepare_palette_open(&self) {
+        self.shared.services.files.capture_folder(None);
+    }
+
+    /// Run the post-reveal open work: capture the Explorer folder for the
+    /// previously focused window (already captured before reveal), and start
+    /// snapshot, rates and catalog refreshes.
     pub fn palette_shown(&self, foreground_hwnd: Option<isize>) {
         self.shared.services.files.capture_folder(foreground_hwnd);
         self.shared.inline_poller.set_visible(true);

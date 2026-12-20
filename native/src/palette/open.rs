@@ -1,6 +1,6 @@
 //! Shared open orchestration: prepare GPUI state first, reveal natively
 //! outside any app update so WM_SHOWWINDOW paints the prepared frame, then
-//! finish or roll back. Used by hotkey, intents and the legacy Shown path.
+//! finish or roll back. Used by the hotkey bridge and queued intents.
 
 use std::{
     sync::{
@@ -83,12 +83,12 @@ impl NativeOpen for VirtualOpen {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum OpenRoute {
     Toggle,
     Open,
     NavigateCommand(String),
     CommandHotkey(String),
-    Shown(Option<Foreground>),
 }
 
 pub(crate) struct PreparedOpen {
@@ -97,11 +97,6 @@ pub(crate) struct PreparedOpen {
     pub(crate) scale: f64,
     pub(crate) window_id: isize,
     pub(crate) previous: Option<Foreground>,
-}
-
-pub(crate) struct OpeningState {
-    pub(crate) token: u64,
-    pub(crate) check_activation: bool,
 }
 
 pub(crate) enum PrepareOutcome {

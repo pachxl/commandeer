@@ -43,12 +43,7 @@ impl Palette {
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.visible {
-            if let Some(previous) = self.runtime.take_pending_show() {
-                self.begin_show(previous, window, cx);
-            }
-            if !self.visible {
-                return false;
-            }
+            return false;
         }
         if window.window_handle() != self.window_handle {
             return false;

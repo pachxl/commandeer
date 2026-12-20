@@ -576,7 +576,7 @@ fn overlays_keep_the_mouse_from_the_rows_behind(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn text_delivered_before_shown_intent_is_kept(cx: &mut TestAppContext) {
+fn text_delivered_before_open_intent_is_kept(cx: &mut TestAppContext) {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let (world, cx) = open_world(
         cx,
@@ -592,12 +592,8 @@ fn text_delivered_before_shown_intent_is_kept(cx: &mut TestAppContext) {
             .find("script:C:/synthetic/alpha.ps1")
             .is_some()
     });
-    // Emulate the hotkey callback: the native window is already shown and
-    // focused, the `Shown` intent is still queued, and a character message
-    // reaches the focused text input first.
-    world.view(cx, |palette| {
-        palette.runtime.set_pending_show(None);
-    });
+    // A character message reaches the input while the palette is still
+    // hidden and the Toggle intent is queued.
     cx.update(|window, cx| {
         world.palette.update(cx, |palette, cx| {
             palette.input.update(cx, |input, cx| {
@@ -606,7 +602,7 @@ fn text_delivered_before_shown_intent_is_kept(cx: &mut TestAppContext) {
         });
     });
     assert!(!world.view(cx, |palette| palette.visible));
-    world.intents.try_send(PaletteIntent::Shown(None)).unwrap();
+    world.intents.try_send(PaletteIntent::Toggle).unwrap();
     world.wait_until(cx, |palette| {
         palette.visible && palette.state.query == "alp"
     });

@@ -67,13 +67,22 @@ ranking, modes and navigation on synthetic data.
   launched the selected application with Enter, and reopened after dismissal.
 - The earlier 25-trial zero-delay GPUI trace observed the first character in 22
   query fields, in the previous editor twice, and in neither accessible field
-  once. The startup audit found a real Windows message-order race: the hotkey
-  callback shows/focuses the window before the queued `Shown` intent marks the
-  palette visible, so a `WM_CHAR` delivered in that gap reached `TextInput`
-  while hidden. `Palette::begin_show` now adopts text already present in the
-  input before syncing state, covered by
-  `palette::tests::flows::text_delivered_before_shown_intent_is_kept`. A fresh
-  live zero-delay trace has not been rerun in this environment.
+  once. The startup audit found a real Windows message-order race: the old
+  hotkey callback showed and focused the window before the queued `Shown`
+  intent marked the palette visible, so a `WM_CHAR` delivered in that gap
+  reached `TextInput` while hidden. The shared `run_open_action` flow now
+  captures the previous foreground window and prepares palette state before
+  native reveal, adopts input text already present before syncing, and defers
+  engine/usage polling to `finish_open`. Covered by
+  `palette::tests::flows::text_delivered_before_open_intent_is_kept`,
+  `palette::tests::redraw::fast_typing_before_open_keeps_every_character_once`
+  and `palette::tests::redraw::catalog_event_before_open_keeps_text_typed_early`.
+  A fresh live zero-delay trace has not been rerun in this environment.
+- The ignored release open benchmark
+  `palette::tests::open::bench_open_prepare_5000_commands_p95` uses 5,000
+  synthetic script commands, all usage panels enabled with synthetic cached
+  data, and synthetic services. It reports p50/p95/max for `prepare_open`,
+  `finish_open`, each prepare/finish stage and the first `window.draw`.
 - The in-memory desktop capture passed two Escape/cancel cycles and showed a
   changed synthetic fixture on the second capture. The report includes DWM
   visibility and foreground observations. Displayed-frame timing, the saved

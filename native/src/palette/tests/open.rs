@@ -1,15 +1,23 @@
 //! Open sequencing, paint requests and pointer seeding regressions.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use commandeer_core::{
     palette::SETTINGS_COMMAND_ID,
     perf::{self, Mark},
 };
+use commandeer_providers::FeatureFlags;
 use commandeer_runtime::focus::AutoHidePolicy;
+use commandeer_usage::{
+    AntigravityGroup, AntigravityLimit, AntigravityUsage, ClaudeLimit, ClaudeUsage, CodexCredits,
+    CodexRateLimit, CodexRateLimitWindow, CodexUsage,
+};
 use commandeer_windows::stats::SystemStats;
 use gpui::{
     EntityInputHandler, Modifiers, Pixels, Point, TestAppContext, VisualTestContext, point, px,
@@ -248,12 +256,6 @@ fn command_hotkey_intent_prepares_before_reveal(cx: &mut TestAppContext) {
         PaletteIntent::CommandHotkey(SETTINGS_COMMAND_ID.into()),
         true,
     );
-}
-
-#[gpui::test]
-fn shown_intent_prepares_before_reveal(cx: &mut TestAppContext) {
-    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-    run_intent_route(cx, PaletteIntent::Shown(None), false);
 }
 
 #[gpui::test]
@@ -734,4 +736,343 @@ fn burst_of_paint_requests_in_one_update_coalesces(cx: &mut TestAppContext) {
         });
     });
     assert_eq!(perf::count(Mark::PaintRequest) - before, 1);
+}
+
+fn open_synthetic_usage_prefs(prefs: &TestPrefs) {
+    *prefs.features.lock().unwrap() = FeatureFlags {
+        game_mode: false,
+        claude_usage: true,
+        codex_usage: true,
+        antigravity_usage: true,
+        web_search: true,
+        system_stats: true,
+    };
+}
+
+fn synthetic_stats() -> SystemStats {
+    SystemStats {
+        cpu: 12.5,
+        mem_used: 8 * 1024 * 1024 * 1024,
+        mem_total: 16 * 1024 * 1024 * 1024,
+        mem_percent: 50.0,
+        gpu: Some(4.0),
+    }
+}
+
+fn open_bench_synthetic_usage(init: &mut crate::palette::PaletteInit) {
+    init.usage_session.complete_claude(Ok(ClaudeUsage {
+        limits: vec![
+            ClaudeLimit {
+                kind: "session".into(),
+                percent: 42.0,
+                severity: "ok".into(),
+                resets_at: "2099-01-01T00:00:00Z".into(),
+                scope: None,
+            },
+            ClaudeLimit {
+                kind: "weekly_all".into(),
+                percent: 65.0,
+                severity: "warning".into(),
+                resets_at: "2099-01-08T00:00:00Z".into(),
+                scope: None,
+            },
+        ],
+    }));
+    init.usage_session.complete_codex(Ok(CodexUsage {
+        plan_type: Some("plus".into()),
+        rate_limit: Some(CodexRateLimit {
+            allowed: true,
+            limit_reached: false,
+            primary_window: Some(CodexRateLimitWindow {
+                used_percent: 30,
+                limit_window_seconds: Some(18_000),
+                reset_at: Some(4_102_444_800),
+            }),
+            secondary_window: Some(CodexRateLimitWindow {
+                used_percent: 55,
+                limit_window_seconds: Some(604_800),
+                reset_at: Some(4_103_049_600),
+            }),
+        }),
+        additional_rate_limits: Vec::new(),
+        credits: Some(CodexCredits {
+            has_credits: true,
+            unlimited: false,
+            balance: Some("12.50".into()),
+        }),
+    }));
+    init.usage_session
+        .complete_antigravity(Ok(AntigravityUsage {
+            groups: vec![AntigravityGroup {
+                name: "Gemini".into(),
+                models: "gemini-2.5-pro".into(),
+                limits: vec![
+                    AntigravityLimit {
+                        id: "5h".into(),
+                        window: "5h".into(),
+                        percent_used: 25.0,
+                        resets_at: "2099-01-01T00:00:00Z".into(),
+                    },
+                    AntigravityLimit {
+                        id: "weekly".into(),
+                        window: "weekly".into(),
+                        percent_used: 60.0,
+                        resets_at: "2099-01-08T00:00:00Z".into(),
+                    },
+                ],
+            }],
+        }));
+    init.stats_source = Some(Arc::new(synthetic_stats));
+}
+
+#[gpui::test]
+fn prepare_keeps_first_frame_ready_and_finish_starts_polling_without_resize(
+    cx: &mut TestAppContext,
+) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let stats_calls = Arc::new(AtomicUsize::new(0));
+    let stats_source = {
+        let stats_calls = Arc::clone(&stats_calls);
+        Arc::new(move || {
+            stats_calls.fetch_add(1, Ordering::SeqCst);
+            synthetic_stats()
+        }) as Arc<dyn Fn() -> SystemStats + Send + Sync>
+    };
+    let (world, cx) = open_world_with_prefs(
+        cx,
+        vec![
+            script("Alpha", "C:/synthetic/alpha.ps1"),
+            script("Beta", "C:/synthetic/beta.ps1"),
+        ],
+        open_synthetic_usage_prefs,
+        |init| {
+            open_bench_synthetic_usage(init);
+            init.stats_source = Some(stats_source);
+        },
+    );
+
+    let mut token = 0;
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            let prepared = match palette.prepare_open(OpenRoute::Open, window, cx) {
+                PrepareOutcome::Prepared(prepared) => prepared,
+                PrepareOutcome::Handled => panic!("expected prepared open"),
+            };
+            token = prepared.token;
+            assert_eq!(palette.catalog_refresh_calls, 0);
+            assert!(palette.usage_panels.read(cx).height() > 0.0);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        stats_calls.load(Ordering::SeqCst),
+        0,
+        "prepare must not start stats polling"
+    );
+    let prepared_height = world.view(cx, |palette| palette.geometry.window_height);
+
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            assert!(palette.finish_open(token, window, cx));
+        });
+    });
+    assert_eq!(world.view(cx, |palette| palette.catalog_refresh_calls), 1);
+    for _ in 0..20 {
+        cx.run_until_parked();
+        if stats_calls.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        cx.executor().advance_clock(Duration::from_millis(1));
+    }
+    assert!(
+        stats_calls.load(Ordering::SeqCst) > 0,
+        "finish_open starts usage polling"
+    );
+    assert_eq!(
+        world.view(cx, |palette| palette.geometry.window_height),
+        prepared_height,
+        "post-reveal usage startup must preserve the prepared geometry"
+    );
+    world.draw(cx);
+
+    let rows_before = world.view(cx, |palette| {
+        palette
+            .vm
+            .rows
+            .iter()
+            .map(|row| row.item.id.clone())
+            .collect::<Vec<_>>()
+    });
+    let layout_before = perf::count(Mark::Layout);
+    let resize_before = perf::count(Mark::ResizeRequest);
+    let calls_before = stats_calls.load(Ordering::SeqCst);
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert!(stats_calls.load(Ordering::SeqCst) > calls_before);
+    world.draw(cx);
+
+    let rows_after = world.view(cx, |palette| {
+        palette
+            .vm
+            .rows
+            .iter()
+            .map(|row| row.item.id.clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(rows_after, rows_before, "late stats must not reorder rows");
+    assert_eq!(
+        world.view(cx, |palette| palette.geometry.window_height),
+        prepared_height,
+        "late stats must not resize the opened palette"
+    );
+    assert_eq!(perf::count(Mark::Layout), layout_before);
+    assert_eq!(perf::count(Mark::ResizeRequest), resize_before);
+
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.hide_palette(window, cx, false);
+        });
+    });
+}
+
+fn open_bench_percentiles(label: &str, samples: &mut [f64]) {
+    samples.sort_by(|a, b| a.total_cmp(b));
+    let percentile = |p: f64| {
+        let index = ((samples.len() as f64 * p).ceil() as usize)
+            .saturating_sub(1)
+            .min(samples.len() - 1);
+        samples[index]
+    };
+    eprintln!(
+        "{label}: n={} p50={:.3}ms p95={:.3}ms max={:.3}ms",
+        samples.len(),
+        percentile(0.50),
+        percentile(0.95),
+        samples[samples.len() - 1]
+    );
+}
+
+/// Ignored release benchmark: 5,000 script commands, all usage panels enabled
+/// with synthetic cached data, synthetic host services. Run with:
+/// `cargo test --locked -p commandeer-gpui --release -- --ignored --nocapture bench_open_prepare_5000_commands_p95`
+#[gpui::test]
+#[ignore]
+fn bench_open_prepare_5000_commands_p95(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let scripts = (0..5_000)
+        .map(|index| {
+            script(
+                &format!("Script Command {index}"),
+                &format!("C:/synthetic/{index}.ps1"),
+            )
+        })
+        .collect();
+    let (world, cx) = open_world_with_prefs(
+        cx,
+        scripts,
+        open_synthetic_usage_prefs,
+        open_bench_synthetic_usage,
+    );
+    world.wait_until(cx, |palette| {
+        palette
+            .engine
+            .catalog()
+            .find("script:C:/synthetic/4999.ps1")
+            .is_some()
+    });
+    world.settle(cx);
+    eprintln!(
+        "catalog commands: {}",
+        world.view(cx, |palette| {
+            palette.engine.catalog().provider_commands().len()
+        })
+    );
+
+    const WARMUP: usize = 10;
+    const SAMPLES: usize = 100;
+    let mut total = Vec::with_capacity(SAMPLES);
+    let mut apply_shown = Vec::with_capacity(SAMPLES);
+    let mut view_model = Vec::with_capacity(SAMPLES);
+    let mut engine_shown = Vec::with_capacity(SAMPLES);
+    let mut usage = Vec::with_capacity(SAMPLES);
+    let mut transparency = Vec::with_capacity(SAMPLES);
+    let mut sync_ui = Vec::with_capacity(SAMPLES);
+    let mut focus = Vec::with_capacity(SAMPLES);
+    let mut finish = Vec::with_capacity(SAMPLES);
+    let mut finish_geometry = Vec::with_capacity(SAMPLES);
+    let mut finish_engine_shown = Vec::with_capacity(SAMPLES);
+    let mut finish_usage = Vec::with_capacity(SAMPLES);
+    let mut finish_transparency = Vec::with_capacity(SAMPLES);
+    let mut draw = Vec::with_capacity(SAMPLES);
+
+    for iteration in 0..WARMUP + SAMPLES {
+        let mut prepared_token = 0;
+        let mut prepare_ms = 0.0;
+        cx.update(|window, cx| {
+            world.palette.update(cx, |palette, cx| {
+                let started = Instant::now();
+                let prepared = match palette.prepare_open(OpenRoute::Open, window, cx) {
+                    PrepareOutcome::Prepared(prepared) => prepared,
+                    PrepareOutcome::Handled => panic!("expected prepared open"),
+                };
+                prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
+                prepared_token = prepared.token;
+            });
+        });
+        let mut finish_ms = 0.0;
+        cx.update(|window, cx| {
+            world.palette.update(cx, |palette, cx| {
+                let started = Instant::now();
+                assert!(palette.finish_open(prepared_token, window, cx));
+                finish_ms = started.elapsed().as_secs_f64() * 1000.0;
+            });
+        });
+        let timing = world.view(cx, |palette| palette.last_prepare_timing);
+
+        let started = Instant::now();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let draw_ms = started.elapsed().as_secs_f64() * 1000.0;
+        cx.run_until_parked();
+
+        if iteration >= WARMUP {
+            total.push(prepare_ms);
+            apply_shown.push(timing.apply_shown_ms);
+            view_model.push(timing.view_model_ms);
+            engine_shown.push(timing.engine_shown_ms);
+            usage.push(timing.usage_ms);
+            transparency.push(timing.transparency_ms);
+            sync_ui.push(timing.sync_ui_ms);
+            focus.push(timing.focus_ms);
+            finish.push(finish_ms);
+            finish_geometry.push(timing.finish_geometry_ms);
+            finish_engine_shown.push(timing.finish_engine_shown_ms);
+            finish_usage.push(timing.finish_usage_ms);
+            finish_transparency.push(timing.finish_transparency_ms);
+            draw.push(draw_ms);
+        }
+
+        cx.update(|window, cx| {
+            world.palette.update(cx, |palette, cx| {
+                palette.hide_palette(window, cx, false);
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    open_bench_percentiles("prepare_open total", &mut total);
+    open_bench_percentiles("  apply PaletteShown", &mut apply_shown);
+    open_bench_percentiles("  view model", &mut view_model);
+    open_bench_percentiles("  engine pre-reveal", &mut engine_shown);
+    open_bench_percentiles("  usage_panels prepare_visible", &mut usage);
+    open_bench_percentiles("  transparency (pre-reveal)", &mut transparency);
+    open_bench_percentiles("  sync_ui", &mut sync_ui);
+    open_bench_percentiles("  focus", &mut focus);
+    open_bench_percentiles("finish_open total", &mut finish);
+    open_bench_percentiles("  finish geometry", &mut finish_geometry);
+    open_bench_percentiles("  finish engine.palette_shown", &mut finish_engine_shown);
+    open_bench_percentiles("  finish usage start_polling", &mut finish_usage);
+    open_bench_percentiles("  finish transparency", &mut finish_transparency);
+    open_bench_percentiles("first window.draw", &mut draw);
 }

@@ -247,7 +247,6 @@ impl Palette {
             UiRequest::SetPaletteScale { scale, reply } => {
                 let clamped = shell::clamp_palette_scale(scale);
                 self.scale = clamped;
-                self.runtime.set_scale(clamped);
                 layout_calc::set_scale(clamped);
                 self.sync_window_height(window, cx);
                 reply.send(());

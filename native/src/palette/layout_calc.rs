@@ -234,11 +234,8 @@ impl Palette {
             width: shell::width_for_scale(snapshot.scale),
             height: snapshot.window_height,
         };
-        let target_height = snapshot.window_height;
         let dpi = self.window_dpi(window);
         let now = cx.background_executor().now();
-        self.runtime.set_height(target_height);
-        self.runtime.set_scale(self.scale);
         self.geometry = Rc::new(snapshot);
         if !self.visible {
             let _ = self.resize.scale_dpi_changed(target_logical, dpi, now);
