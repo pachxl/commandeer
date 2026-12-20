@@ -224,7 +224,9 @@ pub fn start(
         let window = opening.await?;
         // Draw once while hidden so the first show has no construction cost.
         // Through the untyped handle: the typed one would hold the palette while
-        // drawing needs it.
+        // drawing needs it. Pinned GPUI keeps `present` private and gates
+        // `present_if_needed` behind cfg(test, profiler), so the hidden warmup
+        // covers layout, text shaping and glyph rasterization only.
         let _ = AnyWindowHandle::from(window).update(cx, |_, window, cx| {
             window.bounds_changed(cx);
             window.draw(cx).clear(cx);

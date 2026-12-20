@@ -74,6 +74,7 @@ impl RuntimeShared {
             .store((scale as f32).to_bits(), Ordering::SeqCst);
     }
 
+    #[allow(dead_code)] // legacy Shown/pre-typing safety net and tests
     pub fn set_pending_show(&self, previous: Option<Foreground>) {
         *self
             .pending_show
@@ -96,8 +97,9 @@ pub(crate) enum PaletteIntent {
     NavigateCommand(String),
     Screenshot(Option<u64>),
     CommandHotkey(String),
-    /// The palette window was already shown and focused synchronously from the
-    /// hotkey callback so the very first keystrokes reach the input.
+    /// Compatibility route for callers/tests that report a pre-shown window;
+    /// the shared open flow still prepares state before finishing.
+    #[allow(dead_code)]
     Shown(Option<Foreground>),
     TraySetAutostart(bool),
     Quit,

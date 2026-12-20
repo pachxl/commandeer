@@ -10,13 +10,14 @@ use std::{
     thread::{self, ThreadId},
 };
 
-use gpui::{AsyncWindowContext, WeakEntity};
+use gpui::{AsyncWindowContext, Pixels, Point, WeakEntity};
 
 use crate::{palette::Palette, shell::Foreground};
 
 pub(crate) trait NativeOpen: Send + Sync {
     fn capture_foreground(&self) -> Option<Foreground>;
     fn prepare_show(&self, window_id: isize, height: i32, scale: f64) -> anyhow::Result<()>;
+    fn cursor_window_position(&self, window_id: isize) -> Option<Point<Pixels>>;
     fn reveal(&self, window_id: isize) -> anyhow::Result<()>;
     fn focus(&self, window_id: isize) -> anyhow::Result<()>;
     fn rollback(&self, window_id: isize, previous: Option<Foreground>);
@@ -47,6 +48,10 @@ impl NativeOpen for VirtualOpen {
 
     fn prepare_show(&self, _: isize, _: i32, _: f64) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    fn cursor_window_position(&self, _: isize) -> Option<Point<Pixels>> {
+        None
     }
 
     fn reveal(&self, _: isize) -> anyhow::Result<()> {
@@ -127,6 +132,13 @@ pub(crate) fn run_open_action(
 
     let native_result = native
         .prepare_show(prepared.window_id, prepared.height, prepared.scale)
+        .map(|()| {
+            if let Some(position) = native.cursor_window_position(prepared.window_id) {
+                let _ = palette.update_in(cx, |palette, _, _| {
+                    palette.record_pointer_position(position);
+                });
+            }
+        })
         .and_then(|()| native.reveal(prepared.window_id))
         .and_then(|()| native.focus(prepared.window_id));
     if let Err(error) = native_result {

@@ -29,8 +29,8 @@ use crate::catalog::Catalog;
 use crate::host::{NativeHost, UiReply, UiRequest};
 use crate::services::HostServices;
 use crate::view_model::{
-    ViewModel, ViewModelCache, ViewModelInput, compute, flat_cache_items, root_cache_items,
-    root_tools_preview,
+    ViewModel, ViewModelCache, ViewModelInput, ViewModelRevisions, compute_with_revisions,
+    flat_cache_items, root_cache_items, root_tools_preview,
 };
 
 #[derive(Debug)]
@@ -454,6 +454,8 @@ struct EngineShared {
     highlight_tracker: Mutex<HighlightTracker>,
     pref_writes: Mutex<Vec<JoinHandle<()>>>,
     revision: AtomicU64,
+    overrides_revision: AtomicU64,
+    frecency_revision: AtomicU64,
 }
 
 impl Drop for EngineShared {
@@ -559,6 +561,8 @@ impl Engine {
             highlight_tracker: Mutex::new(HighlightTracker::default()),
             pref_writes: Mutex::new(Vec::new()),
             revision: AtomicU64::new(0),
+            overrides_revision: AtomicU64::new(0),
+            frecency_revision: AtomicU64::new(0),
         });
 
         shared.inline_poller.start(&shared);
@@ -668,8 +672,6 @@ impl Engine {
         event: KeyEvent,
         shown: &ViewModel,
     ) -> KeyResult {
-        let visible_items: Vec<PaletteItem> =
-            shown.rows.iter().map(|row| row.item.clone()).collect();
         let mut action_items = Vec::new();
         if event.ctrl
             && let Key::Character(character) = event.key
@@ -685,7 +687,9 @@ impl Engine {
         }
         let catalog = self.catalog();
         let commands = catalog.core_commands();
-        let mut view = PaletteView::new(&visible_items, &action_items, commands);
+        let row_items = |index: usize| shown.rows.get(index).map(|row| &row.item);
+        let mut view =
+            PaletteView::from_row_items(shown.rows.len(), &row_items, &action_items, commands);
         if let Some(preview) = shown.live_preview.as_ref() {
             view = view.with_live_preview(preview);
         }
@@ -852,6 +856,13 @@ impl EngineShared {
     }
 
     fn view_model(&self, state: &PaletteState) -> ViewModel {
+        // Read the revisions before the data they describe. Writers store the
+        // data first, so a race can only cause one extra rebuild, never old
+        // data cached under a new revision.
+        let revisions = ViewModelRevisions {
+            overrides_revision: self.overrides_revision.load(Ordering::SeqCst),
+            frecency_revision: self.frecency_revision.load(Ordering::SeqCst),
+        };
         let catalog = self
             .catalog
             .read()
@@ -867,21 +878,19 @@ impl EngineShared {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let last_command = self
-            .last_command
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         let inline_outputs = self
             .inline_outputs
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let features = *self.features.read().unwrap_or_else(|e| e.into_inner());
-        let rates = self.rates.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let live_preview = self.current_preview(state, rates.as_ref());
+        let live_preview = {
+            let rates = self.rates.read().unwrap_or_else(|e| e.into_inner());
+            self.current_preview(state, rates.as_ref())
+        };
+        let last_command = self.last_command.read().unwrap_or_else(|e| e.into_inner());
         let mut cache = self.view_cache.lock().unwrap_or_else(|e| e.into_inner());
-        compute(
+        compute_with_revisions(
             ViewModelInput {
                 state,
                 catalog: &catalog,
@@ -893,6 +902,7 @@ impl EngineShared {
                 features,
                 live_preview: live_preview.as_ref(),
             },
+            revisions,
             &mut cache,
         )
     }
@@ -1050,51 +1060,72 @@ impl EngineShared {
                 if generation != latest_generation {
                     continue;
                 }
-                let revision = self.next_revision();
-                let catalog = Arc::new(Catalog::build(commands, revision));
-                *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = catalog.clone();
                 let features = self
                     .services
                     .preferences
                     .read_features()
                     .unwrap_or_else(|_| *self.features.read().unwrap_or_else(|e| e.into_inner()));
                 let features_changed = {
-                    let mut guard = self.features.write().unwrap_or_else(|e| e.into_inner());
-                    let changed = *guard != features;
-                    *guard = features;
-                    changed
+                    let guard = self.features.read().unwrap_or_else(|e| e.into_inner());
+                    *guard != features
                 };
                 let inline = inline_scripts(&scripts);
-                *self
-                    .inline_scripts
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner()) = inline.clone();
-                self.inline_poller.set_scripts(inline);
-                let overrides = self
-                    .overrides
+                let inline_changed = {
+                    let guard = self
+                        .inline_scripts
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *guard != inline
+                };
+                if inline_changed {
+                    *self
+                        .inline_scripts
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = inline.clone();
+                    self.inline_poller.set_scripts(inline);
+                }
+                let current_catalog = self
+                    .catalog
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                let last = self
-                    .last_command
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                let root_items = root_cache_items(&catalog, overrides.as_ref(), last.as_deref());
-                let flat_items = flat_cache_items(&catalog, overrides.as_ref());
-                let _ = self.emit_action(PaletteAction::SetItems {
-                    target: CacheKey::Root,
-                    items: root_items,
-                    preserve_selection: true,
-                });
-                let _ = self.emit_action(PaletteAction::SetItems {
-                    target: CacheKey::RootFlat,
-                    items: flat_items,
-                    preserve_selection: true,
-                });
-                let _ = self.emit(EngineEvent::CatalogChanged { revision });
-                if features_changed {
-                    let _ = self.emit(EngineEvent::FeaturesChanged(features));
+                let first_load = current_catalog.revision == 0;
+                let commands_changed = current_catalog.commands != commands;
+                let catalog_changed = first_load || commands_changed || features_changed;
+                if catalog_changed {
+                    let revision = self.next_revision();
+                    let catalog = Arc::new(Catalog::build(commands, revision));
+                    *self.catalog.write().unwrap_or_else(|e| e.into_inner()) = catalog.clone();
+                    if features_changed {
+                        *self.features.write().unwrap_or_else(|e| e.into_inner()) = features;
+                    }
+                    let overrides = self
+                        .overrides
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let last = self
+                        .last_command
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let root_items =
+                        root_cache_items(&catalog, overrides.as_ref(), last.as_deref());
+                    let flat_items = flat_cache_items(&catalog, overrides.as_ref());
+                    let _ = self.emit_action(PaletteAction::SetItems {
+                        target: CacheKey::Root,
+                        items: root_items,
+                        preserve_selection: true,
+                    });
+                    let _ = self.emit_action(PaletteAction::SetItems {
+                        target: CacheKey::RootFlat,
+                        items: flat_items,
+                        preserve_selection: true,
+                    });
+                    let _ = self.emit(EngineEvent::CatalogChanged { revision });
+                    if features_changed {
+                        let _ = self.emit(EngineEvent::FeaturesChanged(features));
+                    }
                 }
             }
             let mut state = self
@@ -1125,6 +1156,7 @@ impl EngineShared {
         if !changed {
             return;
         }
+        self.overrides_revision.fetch_add(1, Ordering::SeqCst);
         self.next_revision();
         let catalog = self
             .catalog
@@ -1240,6 +1272,7 @@ impl EngineShared {
             frecency.record_use(id, now);
             frecency.prune_to_limit(now);
         }
+        self.frecency_revision.fetch_add(1, Ordering::SeqCst);
         let id = id.to_string();
         self.spawn_preference_write("commandeer-pref-record", move |preferences| {
             let _ = preferences.record_use(&id, false, now);

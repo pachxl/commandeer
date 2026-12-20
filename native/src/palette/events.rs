@@ -17,6 +17,33 @@ use crate::{
 };
 
 impl Palette {
+    /// Input entity notifications also fire for caret moves and selection
+    /// changes; only a changed query should reach the engine.
+    pub(crate) fn on_input_observed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (query, composing) = {
+            let input = self.input.read(cx);
+            (input.query().to_owned(), input.composing())
+        };
+        if !self.visible {
+            self.last_input_query = query;
+            return;
+        }
+        if composing {
+            self.last_input_query = query;
+            self.request_paint(window, cx);
+            return;
+        }
+        if query == self.state.query {
+            let observed = self.last_input_query == query;
+            self.last_input_query = query;
+            if observed {
+                self.request_paint(window, cx);
+            }
+            return;
+        }
+        self.on_query_changed(query, false, window, cx);
+    }
+
     pub(crate) fn on_query_changed(
         &mut self,
         query: String,
@@ -62,6 +89,9 @@ impl Palette {
                     return;
                 }
                 let vm = self.engine.apply_action(&mut self.state, action);
+                if self.already_shows(&vm, cx) {
+                    return;
+                }
                 self.vm = Rc::new(vm);
                 self.sync_ui(window, cx);
             }
@@ -110,6 +140,9 @@ impl Palette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.already_shows(&vm, cx) {
+            return;
+        }
         self.vm = Rc::new(vm);
         self.sync_ui(window, cx);
     }
@@ -133,6 +166,10 @@ impl Palette {
         cx: &mut Context<Self>,
     ) {
         let vm = self.engine.apply_action(&mut self.state, action);
+        if self.already_shows(&vm, cx) {
+            self.shown_vm = Rc::clone(&self.vm);
+            return;
+        }
         let rc = Rc::new(vm);
         self.vm = Rc::clone(&rc);
         self.shown_vm = rc;
@@ -146,6 +183,9 @@ impl Palette {
         cx: &mut Context<Self>,
     ) {
         let vm = self.engine.dispatch(vec![effect], &self.state);
+        if self.already_shows(&vm, cx) {
+            return;
+        }
         self.vm = Rc::new(vm);
         self.sync_ui(window, cx);
         self.request_paint(window, cx);

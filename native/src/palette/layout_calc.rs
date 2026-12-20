@@ -347,14 +347,11 @@ impl Palette {
                     let native_write = self.os_shell
                         && self.window_id != 0
                         && matches!(outcome, ResizeOutcome::Applied(_));
-                    let resized = matches!(outcome, ResizeOutcome::Applied(_));
                     let now = cx.background_executor().now();
                     decision = self.resize.apply_result(target, outcome, now);
                     if native_write {
                         // The resize callback cannot reach GPUI during this update.
                         window.defer(cx, |window, cx| window.bounds_changed(cx));
-                    }
-                    if resized {
                         self.request_paint(window, cx);
                     }
                     self.update_geometry_holding();

@@ -4,7 +4,7 @@ use crate::palette::{
     open::NativeOpen,
     resize::{NativeResize, PhysicalBounds, PhysicalSize, ResizeOutcome, logical_to_physical},
 };
-use gpui::Window;
+use gpui::{Pixels, Point, Window, point, px};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::Mutex;
 use windows::Win32::{
@@ -13,7 +13,7 @@ use windows::Win32::{
         Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
         Gdi::{
             GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-            MonitorFromPoint, MonitorFromWindow,
+            MonitorFromPoint, MonitorFromWindow, ScreenToClient,
         },
     },
     System::Threading::{AttachThreadInput, GetCurrentThreadId},
@@ -64,6 +64,14 @@ pub struct Foreground {
 }
 
 impl Foreground {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            window: 0,
+            process_id: 0,
+        }
+    }
+
     pub(crate) fn capture() -> Option<Self> {
         let window = unsafe { GetForegroundWindow() };
         let mut process_id = 0;
@@ -169,11 +177,7 @@ fn monitor_for_window(handle: HWND) -> isize {
 }
 
 /// Position and size the hidden window on the cursor's monitor. Never shows it.
-fn place_hidden(
-    window: isize,
-    logical_width: i32,
-    height: i32,
-) -> anyhow::Result<ResizeOutcome> {
+fn place_hidden(window: isize, logical_width: i32, height: i32) -> anyhow::Result<ResizeOutcome> {
     let handle = HWND(window as *mut _);
     unsafe {
         let mut pointer = POINT::default();
@@ -295,6 +299,10 @@ impl NativeOpen for ShellOpen {
         Ok(())
     }
 
+    fn cursor_window_position(&self, window_id: isize) -> Option<Point<Pixels>> {
+        cursor_window_position(window_id)
+    }
+
     fn reveal(&self, window_id: isize) -> anyhow::Result<()> {
         reveal_hidden(window_id)
     }
@@ -337,6 +345,30 @@ pub(crate) fn physical_bounds(window: &Window) -> Option<PhysicalBounds> {
     let mut rect = RECT::default();
     unsafe { GetWindowRect(handle, &mut rect).ok()? };
     Some(rect_bounds(rect, monitor_for_window(handle)))
+}
+
+/// GPUI's Windows mouse conversion: client pixels divided by the window's
+/// DPI scale factor.
+pub(crate) fn logical_window_point(x: f32, y: f32, dpi: u32) -> Point<Pixels> {
+    let dpi = if dpi == 0 { 96 } else { dpi } as f32;
+    let scale_factor = dpi / 96.0;
+    point(px(x / scale_factor), px(y / scale_factor))
+}
+
+pub(crate) fn cursor_window_position(window_id: isize) -> Option<Point<Pixels>> {
+    if window_id == 0 {
+        return None;
+    }
+    let handle = HWND(window_id as *mut _);
+    unsafe {
+        let mut point = POINT::default();
+        GetCursorPos(&mut point).ok()?;
+        if !ScreenToClient(handle, &mut point).as_bool() {
+            return None;
+        }
+        let dpi = GetDpiForWindow(handle);
+        Some(logical_window_point(point.x as f32, point.y as f32, dpi))
+    }
 }
 
 pub fn request_paint(window_id: isize) {
@@ -557,6 +589,18 @@ pub(crate) fn set_foreground(window: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_window_point_matches_gpui_dpi_conversion() {
+        let p = logical_window_point(120.0, 60.0, 96);
+        assert_eq!(p, point(px(120.0), px(60.0)));
+        let p = logical_window_point(150.0, 75.0, 120);
+        assert_eq!(p, point(px(120.0), px(60.0)));
+        let p = logical_window_point(300.0, 150.0, 192);
+        assert_eq!(p, point(px(150.0), px(75.0)));
+        let p = logical_window_point(10.0, 20.0, 0);
+        assert_eq!(p, point(px(10.0), px(20.0)));
+    }
 
     #[test]
     fn transparency_cache_reapplies_on_style_or_value_change() {

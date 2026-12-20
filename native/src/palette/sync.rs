@@ -1,53 +1,142 @@
 //! Keeps the live GPUI entities (input, form, mixer, icons, detail pane and
 //! window size) in step with the engine state and view model.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use commandeer_core::{
     palette::{PaletteAction, StepKind},
     perf::{self, Mark},
 };
-use gpui::{AppContext, Context, Focusable, Window};
+use commandeer_engine::{FooterViewModel, ViewModel, ViewModelRow};
+use gpui::{App, AppContext, Context, Focusable, Pixels, Point, SharedString, Window};
 
 use crate::{
-    palette::{ActiveStep, Palette, detail},
-    views::{DetailContent, FormCancelled, FormSubmitted, FormView},
+    palette::{ActiveStep, Palette, detail, icons, icons::IconResult},
+    views::{
+        DetailContent, FormCancelled, FormSubmitted, FormView,
+        layout::{
+            GRID_CELL_MIN_HEIGHT, GRID_COLUMNS, RESULT_ROW_HEIGHT, RESULTS_LIST_PADDING_Y,
+            palette_scale, results_list_height,
+        },
+        result_row::{RowDisplays, row_displays},
+    },
 };
 
+#[derive(Default)]
+struct ScrollGate {
+    valid: bool,
+    session: u64,
+    rows: Option<Arc<Vec<ViewModelRow>>>,
+    selected: usize,
+    viewport: f32,
+    grid: bool,
+    columns: u32,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct FooterStrings {
+    pub(crate) selected_icon: Option<SharedString>,
+    pub(crate) primary_action: Option<SharedString>,
+    pub(crate) navigation_title: Option<SharedString>,
+    pub(crate) navigation_icon: Option<SharedString>,
+}
+
+#[derive(Default)]
+pub(crate) struct RedrawState {
+    pub(crate) last_pointer: Option<Point<Pixels>>,
+    keyboard_scroll: bool,
+    scroll: ScrollGate,
+    display_cache: Option<(Arc<Vec<ViewModelRow>>, RowDisplays)>,
+    footer: FooterStrings,
+}
+
+/// Fast equality for async results: identical shared rows plus equal remaining
+/// fields. A different rows Arc is treated as possibly different elsewhere.
+fn same_view_model(a: &ViewModel, b: &ViewModel) -> bool {
+    Arc::ptr_eq(&a.rows, &b.rows)
+        && a.total_matches == b.total_matches
+        && a.selected_index == b.selected_index
+        && a.selection_needs_reconcile == b.selection_needs_reconcile
+        && a.selected_item == b.selected_item
+        && a.highlight_query == b.highlight_query
+        && a.live_preview == b.live_preview
+        && a.placeholder == b.placeholder
+        && a.breadcrumb == b.breadcrumb
+        && a.footer == b.footer
+        && a.error == b.error
+        && a.loading == b.loading
+        && a.empty == b.empty
+        && a.is_input_step == b.is_input_step
+        && a.is_slider_step == b.is_slider_step
+        && a.is_form_step == b.is_form_step
+        && a.is_grid_step == b.is_grid_step
+        && a.is_volume_mixer_step == b.is_volume_mixer_step
+        && a.slider == b.slider
+        && a.confirm == b.confirm
+        && a.action_panel == b.action_panel
+        && a.detail_visible == b.detail_visible
+}
+
 impl Palette {
+    /// Whether adopting `vm` would change nothing. The view model alone is not
+    /// enough: a step can be replaced by one that looks the same, and the
+    /// engine can change the query without changing the rows.
+    pub(crate) fn already_shows(&self, vm: &ViewModel, cx: &App) -> bool {
+        let step = self
+            .active_step
+            .as_ref()
+            .map(|step| (&step.id, step.instance));
+        let current = self
+            .state
+            .current_step()
+            .map(|step| &step.id)
+            .zip(self.state.current_step_instance());
+        let input = self.input.read(cx);
+        step == current
+            && (!self.visible || input.composing() || input.query() == self.state.query)
+            && same_view_model(&self.vm, vm)
+    }
+
     pub(crate) fn sync_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let vm = Rc::clone(&self.vm);
         perf::mark(Mark::Adopt, vm.rows.len() as i64, vm.selected_index as i64);
         let composing = self.input.read(cx).composing();
         if !composing {
-            let query = self.state.query.clone();
-            if self.input.read(cx).query() != query {
+            // While hidden, the input can already hold text typed between the
+            // hotkey showing the window and the `Shown` intent. `begin_show`
+            // adopts it, so a late catalog event must not clear it first.
+            if self.visible && self.input.read(cx).query() != self.state.query {
+                let query = self.state.query.clone();
                 self.input
                     .update(cx, |input, cx| input.set_query(query, window, cx));
             }
-            let placeholder = vm.placeholder.clone();
-            if placeholder != self.last_placeholder {
+            if vm.placeholder != self.last_placeholder {
+                let placeholder = vm.placeholder.clone();
                 self.last_placeholder = placeholder.clone();
                 self.input
                     .update(cx, |input, cx| input.set_placeholder(&placeholder, cx));
             }
         }
 
-        let current = self.state.current_step().cloned();
+        let current_step = self.state.current_step();
         let instance = self.state.current_step_instance();
-        let identity = current.as_ref().and_then(|step| {
-            instance.map(|instance| (step.id.clone(), instance, step.kind.clone()))
-        });
-        let changed = match (&self.active_step, &identity) {
-            (None, None) => false,
-            (Some(active), Some((id, instance, kind))) => {
-                active.id != *id || active.instance != *instance || active.kind != *kind
+        let changed = match (&self.active_step, current_step, instance) {
+            (None, None, _) => false,
+            (Some(active), Some(step), Some(instance)) => {
+                active.id != step.id || active.instance != instance || active.kind != step.kind
             }
             _ => true,
         };
+        let next_step = if changed {
+            current_step.and_then(|step| {
+                instance.map(|instance| (step.id.clone(), instance, step.kind.clone()))
+            })
+        } else {
+            None
+        };
         if changed {
             self.active_step =
-                identity.map(|(id, instance, kind)| ActiveStep { id, instance, kind });
+                next_step.map(|(id, instance, kind)| ActiveStep { id, instance, kind });
             self.clear_form(cx);
             match self.active_step.as_ref().map(|step| step.kind.clone()) {
                 Some(StepKind::Form {
@@ -92,7 +181,9 @@ impl Palette {
             self.sync_detail(window, cx);
         }
         self.sync_window_height(window, cx);
-        cx.notify();
+        if self.visible {
+            cx.notify();
+        }
     }
 
     pub(crate) fn focus_current_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -145,8 +236,10 @@ impl Palette {
         self.apply_user_action(PaletteAction::PopStep, window, cx);
     }
 
-    fn sync_icons(&mut self, cx: &mut Context<Self>) {
-        let rows = std::sync::Arc::clone(&self.vm.rows);
+    pub(crate) fn sync_icons(&mut self, cx: &mut Context<Self>) {
+        if !self.visible || !self.icons.enabled() {
+            return;
+        }
         if self.active_step.as_ref().is_some_and(|step| {
             matches!(
                 step.kind,
@@ -158,36 +251,111 @@ impl Palette {
         }) {
             return;
         }
-        let signature = rows
-            .iter()
-            .map(|row| {
-                format!(
-                    "{}|{}|{}",
-                    row.item.id.as_str(),
-                    row.item.icon,
-                    row.item.icon_path.as_deref().unwrap_or("")
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if signature == self.icon_request_signature {
+        let rows = Arc::clone(&self.vm.rows);
+        let order = self.icon_request_order(&rows);
+        let jobs = self.icons.take_jobs(&rows, &order);
+        if jobs.is_empty() {
             return;
         }
-        self.icon_request_signature = signature;
-        let Some((worker, receiver)) = self.icons.request(&rows, cx.background_executor()) else {
-            return;
+        self.ensure_icon_worker(cx);
+        self.icons.send_jobs(jobs);
+    }
+
+    fn icon_request_order(&self, rows: &[ViewModelRow]) -> Vec<usize> {
+        let count = rows.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        let selected = self.vm.selected_index.min(count - 1);
+        let (top, visible) = if self.vm.is_grid_step {
+            let columns = match self.state.current_step().map(|step| &step.kind) {
+                Some(StepKind::Grid { columns }) => columns.unwrap_or(GRID_COLUMNS).max(1) as usize,
+                _ => GRID_COLUMNS as usize,
+            };
+            let top_item = self.grid_scroll.top_item();
+            let top = (top_item / columns) * columns;
+            let viewport = self.grid_scroll.bounds().size.height.to_f64();
+            let cell = (GRID_CELL_MIN_HEIGHT * palette_scale()) as f64;
+            let visible_rows = if viewport > 0.0 && cell > 0.0 {
+                (viewport / cell).ceil().max(1.0) as usize
+            } else {
+                2
+            };
+            (top.min(count), (visible_rows * columns).max(columns))
+        } else {
+            let state = self.list_scroll.0.borrow();
+            let item_height = state
+                .last_item_size
+                .and_then(|size| {
+                    let height = size.contents.height.to_f64() / count as f64;
+                    (height > 0.0).then_some(height)
+                })
+                .unwrap_or((RESULT_ROW_HEIGHT * palette_scale()) as f64);
+            let viewport = state
+                .last_item_size
+                .map(|size| size.item.height.to_f64())
+                .filter(|height| *height > 0.0)
+                .unwrap_or_else(|| (results_list_height(count) * palette_scale()) as f64);
+            let offset = (-state.base_handle.offset().y.to_f64()).max(0.0);
+            let padding = (RESULTS_LIST_PADDING_Y * palette_scale()) as f64;
+            let top = ((offset - padding).max(0.0) / item_height).floor() as usize;
+            let visible = ((viewport / item_height).ceil() as usize + 2).max(1);
+            (top.min(count), visible)
         };
+        let mut seen = vec![false; count];
+        let mut order = Vec::with_capacity(count);
+        let push = |index: usize, seen: &mut Vec<bool>, order: &mut Vec<usize>| {
+            if index < count && !seen[index] {
+                seen[index] = true;
+                order.push(index);
+            }
+        };
+        push(selected, &mut seen, &mut order);
+        for index in top..(top + visible).min(count) {
+            push(index, &mut seen, &mut order);
+        }
+        let half = visible / 2;
+        let around_start = selected.saturating_sub(half);
+        let around_end = (selected + half + 1).min(count);
+        for index in around_start..around_end {
+            push(index, &mut seen, &mut order);
+        }
+        for index in 0..count {
+            push(index, &mut seen, &mut order);
+        }
+        order
+    }
+
+    fn ensure_icon_worker(&mut self, cx: &mut Context<Self>) {
+        if self.icon_worker.is_some() && self.icon_task.is_some() && self.icons.has_worker() {
+            return;
+        }
+        let (jobs_tx, jobs_rx) = async_channel::unbounded::<icons::IconJob>();
+        let (results_tx, results_rx) = async_channel::unbounded::<IconResult>();
+        self.icons.attach_worker(jobs_tx);
+        let resolver = self.icons.resolver();
+        let worker = cx.background_executor().spawn(async move {
+            while let Ok(job) = jobs_rx.recv().await {
+                let result = icons::resolve_job(job, &resolver);
+                if results_tx.send(result).await.is_err() {
+                    break;
+                }
+            }
+        });
         self.icon_worker = Some(worker);
+        let epoch = self.icons.session();
         let task = cx.spawn(async move |this, cx| {
-            while let Ok((key, icon)) = receiver.recv().await {
-                if this
+            while let Ok(first) = results_rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(next) = results_rx.try_recv() {
+                    batch.push(next);
+                }
+                let keep_going = this
                     .update(cx, |palette, cx| {
-                        perf::mark(Mark::IconBatch, 1, 0);
-                        palette.icons.insert(&key, icon);
-                        cx.notify();
+                        palette.apply_icon_results(epoch, batch, cx)
                     })
-                    .is_err()
-                {
+                    .unwrap_or(false);
+                if !keep_going {
                     return;
                 }
             }
@@ -195,13 +363,123 @@ impl Palette {
         self.icon_task = Some(task);
     }
 
+    pub(crate) fn apply_icon_results(
+        &mut self,
+        epoch: u64,
+        batch: Vec<IconResult>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.visible || epoch != self.icons.session() {
+            perf::mark(Mark::StaleDrop, batch.len() as i64, 0);
+            return false;
+        }
+        let count = batch.len() as i64;
+        for (key, icon) in batch {
+            self.icons.insert(&key, icon);
+        }
+        perf::mark(Mark::IconBatch, count, 0);
+        self.sync_icons(cx);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn row_displays(&mut self, rows: &Arc<Vec<ViewModelRow>>) -> RowDisplays {
+        if let Some((cached_rows, displays)) = &self.redraw.display_cache {
+            if Arc::ptr_eq(cached_rows, rows) {
+                return Rc::clone(displays);
+            }
+            if cached_rows.as_ref() == rows.as_ref() {
+                let displays = Rc::clone(displays);
+                self.redraw.display_cache = Some((Arc::clone(rows), Rc::clone(&displays)));
+                return displays;
+            }
+        }
+        let displays = row_displays(rows);
+        self.redraw.display_cache = Some((Arc::clone(rows), Rc::clone(&displays)));
+        displays
+    }
+
+    pub(crate) fn scroll_gate(
+        &mut self,
+        vm: &ViewModel,
+        viewport: f32,
+        columns: Option<u32>,
+    ) -> bool {
+        let session = self.state.session_id.get();
+        let grid = vm.is_grid_step;
+        let columns = columns.unwrap_or(GRID_COLUMNS).max(1);
+        let keyboard_scroll = self.redraw.keyboard_scroll;
+        self.redraw.keyboard_scroll = false;
+        let gate = &mut self.redraw.scroll;
+        let rows_changed = match &gate.rows {
+            Some(prev) => !(Arc::ptr_eq(prev, &vm.rows) || prev.as_ref() == vm.rows.as_ref()),
+            None => true,
+        };
+        let selection_changed = gate.selected != vm.selected_index;
+        let session_changed = !gate.valid || gate.session != session;
+        let viewport_changed = !gate.valid
+            || gate.viewport != viewport
+            || gate.grid != grid
+            || gate.columns != columns;
+        let should_scroll = !gate.valid
+            || session_changed
+            || rows_changed
+            || viewport_changed
+            || (keyboard_scroll && selection_changed);
+        gate.valid = true;
+        gate.session = session;
+        gate.rows = Some(Arc::clone(&vm.rows));
+        gate.selected = vm.selected_index;
+        gate.viewport = viewport;
+        gate.grid = grid;
+        gate.columns = columns;
+        should_scroll
+    }
+
+    pub(crate) fn reset_scroll_gate(&mut self) {
+        self.redraw.scroll = ScrollGate::default();
+        self.redraw.keyboard_scroll = false;
+    }
+
+    pub(crate) fn note_keyboard_selection(&mut self) {
+        self.redraw.keyboard_scroll = true;
+    }
+
+    pub(crate) fn shared_footer(&mut self, footer: &FooterViewModel) -> FooterStrings {
+        fn sync(slot: &mut Option<SharedString>, value: Option<&String>) {
+            match (slot.as_ref(), value) {
+                (Some(existing), Some(value)) if existing.as_ref() == value => {}
+                (None, None) => {}
+                (_, Some(value)) => *slot = Some(SharedString::from(value.as_str())),
+                (_, None) => *slot = None,
+            }
+        }
+        sync(
+            &mut self.redraw.footer.selected_icon,
+            footer.selected_icon.as_ref(),
+        );
+        sync(
+            &mut self.redraw.footer.primary_action,
+            footer.primary_action.as_ref(),
+        );
+        sync(
+            &mut self.redraw.footer.navigation_title,
+            footer.navigation_title.as_ref(),
+        );
+        sync(
+            &mut self.redraw.footer.navigation_icon,
+            footer.navigation_icon.as_ref(),
+        );
+        self.redraw.footer.clone()
+    }
+
     fn sync_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = if self.vm.detail_visible {
-            self.vm.selected_item.clone()
+        let current_id = if self.vm.detail_visible {
+            self.vm.selected_item.as_ref().map(|item| item.id.as_str())
         } else {
             None
         };
-        let Some(item) = selected else {
+        let Some(id) = current_id else {
             if self.detail_item_id.is_some() || self.detail.has_content() {
                 self.detail_item_id = None;
                 self.detail_generation = self.detail_generation.wrapping_add(1);
@@ -210,11 +488,13 @@ impl Palette {
             }
             return;
         };
-        let id = item.id.as_str().to_owned();
-        if self.detail_item_id.as_deref() == Some(id.as_str()) {
+        if self.detail_item_id.as_deref() == Some(id) {
             return;
         }
-        self.detail_item_id = Some(id);
+        let Some(item) = self.vm.selected_item.clone() else {
+            return;
+        };
+        self.detail_item_id = Some(id.to_owned());
         self.detail_generation = self.detail_generation.wrapping_add(1);
         let generation = self.detail_generation;
         self.detail = detail::base_content(&item);
@@ -225,6 +505,7 @@ impl Palette {
             let content = worker.await;
             let _ = this.update_in(cx, |palette, window, cx| {
                 if palette.detail_generation != generation {
+                    perf::mark(Mark::StaleDrop, 1, 0);
                     return;
                 }
                 palette.detail = content;
@@ -233,6 +514,5 @@ impl Palette {
             });
         });
         self.detail_task = Some(task);
-        cx.notify();
     }
 }

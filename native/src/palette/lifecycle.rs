@@ -119,7 +119,7 @@ impl Palette {
             icons: icons::IconLoader::new(init.enable_icons),
             icon_task: None,
             icon_worker: None,
-            icon_request_signature: String::new(),
+            redraw: Default::default(),
             detail: DetailContent::default(),
             detail_item_id: None,
             detail_generation: 0,
@@ -207,10 +207,9 @@ impl Palette {
         }
         self.click_away = ClickAwayBoundary::new(ResidentSurface::Palette, self.auto_hide);
         let _ = self.click_away.shown_focused();
-        let mut vm = self.engine.apply_action(
-            &mut self.state,
-            PaletteAction::PaletteShown,
-        );
+        let mut vm = self
+            .engine
+            .apply_action(&mut self.state, PaletteAction::PaletteShown);
         // The hotkey callback shows and focuses the native window before the
         // queued `Shown` intent runs. Windows can deliver the first WM_CHAR
         // during that gap, inserting text directly into the input while the
@@ -392,7 +391,6 @@ impl Palette {
         self.icons.pause();
         self.icon_task = None;
         self.icon_worker = None;
-        self.icon_request_signature.clear();
         self.detail_generation = self.detail_generation.wrapping_add(1);
         self.detail_task = None;
         self.detail = DetailContent::default();
@@ -426,7 +424,7 @@ impl Palette {
         cx: &mut Context<Self>,
         restore: bool,
     ) {
-        let owned_focus = if self.os_shell {
+        let owned_focus = if self.os_shell || self.window_id != 0 {
             self.window_id != 0 && self.native_open.is_foreground(self.window_id)
         } else {
             true

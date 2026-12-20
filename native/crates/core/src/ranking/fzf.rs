@@ -575,6 +575,761 @@ pub(crate) fn match_text_with_pattern(text: &str, pattern: &[u32]) -> Option<Raw
     match_runes(&input, pattern, true)
 }
 
+/// Prepared normalized text for score-only matching across many queries.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedFzfText {
+    pub(crate) runes: Vec<u32>,
+    pub(crate) folded: Vec<u32>,
+    pub(crate) classes: Vec<u8>,
+    pub(crate) bonuses: Vec<i32>,
+    pub(crate) ascii: bool,
+}
+
+impl PreparedFzfText {
+    pub(crate) fn new(text: &str) -> Self {
+        let normalized = js::nfc(text);
+        let runes = js::utf16_units(&normalized);
+        let mut folded = Vec::with_capacity(runes.len());
+        let mut classes = Vec::with_capacity(runes.len());
+        let mut bonuses = Vec::with_capacity(runes.len());
+        let mut prev_class = 0u8;
+        let mut ascii = true;
+        for &rune in &runes {
+            if rune >= 128 {
+                ascii = false;
+            }
+            let class = char_class_of(rune);
+            let mut ch = rune;
+            if class == 2 {
+                if ch <= MAX_ASCII {
+                    ch += 32;
+                } else {
+                    ch = js::js_char_lower_first(ch);
+                }
+            }
+            folded.push(normalize_rune(ch));
+            bonuses.push(bonus_for(prev_class, class));
+            classes.push(class);
+            prev_class = class;
+        }
+        Self {
+            runes,
+            folded,
+            classes,
+            bonuses,
+            ascii,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RowMatch {
+    col: u32,
+    h: i16,
+    c: i16,
+    gap: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct FzfScratch {
+    h0: Vec<i16>,
+    c0: Vec<i16>,
+    f: Vec<i32>,
+    row_a: Vec<RowMatch>,
+    row_b: Vec<RowMatch>,
+    h_pos: Vec<i16>,
+    c_pos: Vec<i16>,
+}
+
+/// State after `nonmatch_cols` non-matching columns following a match cell
+/// with stored score `h` and gap flag `gap_after_match`. Returns the stored
+/// score and gap flag at the last visited column.
+fn evolve_gap(h: i32, gap_after_match: bool, nonmatch_cols: usize) -> (i32, bool) {
+    if nonmatch_cols == 0 {
+        return (h, gap_after_match);
+    }
+    if gap_after_match {
+        let value = h.saturating_sub(nonmatch_cols as i32);
+        return (value, value > 0);
+    }
+    let value = (h - 2 - nonmatch_cols as i32).max(0);
+    (value, value > 0)
+}
+
+fn try_skip_prepared(input: &[u32], ch: u32, from: usize) -> Option<usize> {
+    if from > input.len() {
+        return None;
+    }
+    let upper = if (SMALL_A_RUNE..=SMALL_Z_RUNE).contains(&ch) {
+        ch - 32
+    } else {
+        ch
+    };
+    for (offset, &rune) in input[from..].iter().enumerate() {
+        if rune == ch || rune == upper {
+            return Some(from + offset);
+        }
+    }
+    None
+}
+
+fn ascii_fuzzy_index_prepared(
+    input: &PreparedFzfText,
+    pattern: &[u32],
+    pattern_ascii: bool,
+) -> i32 {
+    if !input.ascii {
+        return 0;
+    }
+    if !pattern_ascii {
+        return -1;
+    }
+    let mut first_idx = 0usize;
+    let mut idx = 0usize;
+    for (pidx, &pchar) in pattern.iter().enumerate() {
+        match try_skip_prepared(&input.runes, pchar, idx) {
+            Some(found) => {
+                idx = found;
+                if pidx == 0 && idx > 0 {
+                    first_idx = idx - 1;
+                }
+                idx += 1;
+            }
+            None => return -1,
+        }
+    }
+    first_idx as i32
+}
+
+fn fuzzy_match_v2_prepared(
+    input: &PreparedFzfText,
+    pattern: &[u32],
+    pattern_ascii: bool,
+    scratch: &mut FzfScratch,
+) -> Option<f64> {
+    let m = pattern.len();
+    if m == 0 {
+        return Some(0.0);
+    }
+    let n = input.runes.len();
+    if n.saturating_mul(m) > SLAB_16_LEN {
+        return fuzzy_match_v1_prepared(input, pattern, pattern_ascii);
+    }
+    let idx = ascii_fuzzy_index_prepared(input, pattern, pattern_ascii);
+    if idx < 0 {
+        return None;
+    }
+    let idx = idx as usize;
+
+    let f = &mut scratch.f;
+    if f.len() < m {
+        f.resize(m, 0);
+    }
+    let idx_bonus = if idx > 0 {
+        bonus_for(0, input.classes[idx])
+    } else {
+        input.bonuses[idx]
+    };
+    let pchar0 = pattern[0];
+    let mut max_score: i32 = 0;
+    if m == 1 {
+        let mut prev_h0: i32 = 0;
+        let mut in_gap = false;
+        let mut matched = false;
+        for (offset, &ch) in input.folded[idx..n].iter().enumerate() {
+            let pos = idx + offset;
+            let bonus = if pos == idx {
+                idx_bonus
+            } else {
+                input.bonuses[pos]
+            };
+            if ch == pchar0 {
+                matched = true;
+                let score = SCORE_MATCH + bonus * BONUS_FIRST_CHAR_MULTIPLIER;
+                if score > max_score {
+                    max_score = score;
+                    if bonus == BONUS_BOUNDARY {
+                        break;
+                    }
+                }
+                in_gap = false;
+                prev_h0 = score;
+            } else {
+                let value = if in_gap {
+                    prev_h0 + SCORE_GAP_EXTENTION
+                } else {
+                    prev_h0 + SCORE_GAP_START
+                }
+                .max(0);
+                in_gap = true;
+                prev_h0 = value;
+            }
+        }
+        if !matched {
+            return None;
+        }
+        return Some(max_score as f64);
+    }
+
+    let mut pidx: usize = 0;
+    let mut last_idx: usize = 0;
+    let mut pchar = pattern[0];
+    for (offset, &ch) in input.folded[idx..n].iter().enumerate() {
+        let pos = idx + offset;
+        if ch == pchar {
+            if pidx < m {
+                f[pidx] = pos as i32;
+                pidx += 1;
+                pchar = pattern[pidx.min(m - 1)];
+            }
+            last_idx = pos;
+        }
+    }
+    if pidx != m {
+        return None;
+    }
+
+    let f0 = f[0] as usize;
+    let last_idx = if last_idx < f0 {
+        f[m - 1] as usize
+    } else {
+        last_idx
+    };
+    let mut prev = &mut scratch.row_a;
+    let mut next = &mut scratch.row_b;
+    prev.clear();
+    next.clear();
+
+    // Row 0: every match of the first pattern rune in [f0, last_idx].
+    for (pos, &ch) in input.folded[f0..=last_idx].iter().enumerate() {
+        let col = f0 + pos;
+        if ch == pchar0 {
+            let bonus = if col == idx {
+                idx_bonus
+            } else {
+                input.bonuses[col]
+            };
+            let score = (SCORE_MATCH + bonus * BONUS_FIRST_CHAR_MULTIPLIER) as i16;
+            prev.push(RowMatch {
+                col: col as u32,
+                h: score,
+                c: 1,
+                gap: false,
+            });
+        }
+    }
+
+    for pidx2 in 1..m {
+        next.clear();
+        let pchar2 = pattern[pidx2];
+        let fpos = f[pidx2] as usize;
+        let mut prev_cursor: isize = -1;
+        let mut last_col: Option<usize> = None;
+        let mut last_h: i32 = 0;
+        let mut last_gap = false;
+        for (offset, &ch) in input.folded[fpos..=last_idx].iter().enumerate() {
+            let pos = fpos + offset;
+            if ch != pchar2 {
+                continue;
+            }
+            let diag_x = pos - 1;
+            while (prev_cursor + 1) < prev.len() as isize
+                && prev[(prev_cursor + 1) as usize].col as usize <= diag_x
+            {
+                prev_cursor += 1;
+            }
+            let (h_diag, c_diag) = if prev_cursor < 0 {
+                (0i32, 0i16)
+            } else {
+                let matched = prev[prev_cursor as usize];
+                if matched.col as usize == diag_x {
+                    (matched.h as i32, matched.c)
+                } else {
+                    let (value, _) =
+                        evolve_gap(matched.h as i32, matched.gap, diag_x - matched.col as usize);
+                    (value, 0)
+                }
+            };
+            let (left_score, in_gap) = match last_col {
+                Some(previous_col) => evolve_gap(last_h, last_gap, pos - previous_col - 1),
+                None => (0, false),
+            };
+            let s2 = if in_gap {
+                left_score + SCORE_GAP_EXTENTION
+            } else {
+                left_score + SCORE_GAP_START
+            };
+            let mut s1_val = h_diag + SCORE_MATCH;
+            let mut bonus_val = input.bonuses[pos];
+            let mut consec = c_diag as i32 + 1;
+            if bonus_val == BONUS_BOUNDARY {
+                consec = 1;
+            } else if consec > 1 {
+                let b_idx = pos as isize - consec as isize + 1;
+                let b_run = if b_idx < idx as isize {
+                    0
+                } else if b_idx as usize == idx {
+                    idx_bonus
+                } else if (b_idx as usize) < n {
+                    input.bonuses[b_idx as usize]
+                } else {
+                    0
+                };
+                bonus_val = bonus_val.max(BONUS_CONSECUTIVE.max(b_run));
+            }
+            if s1_val + bonus_val < s2 {
+                s1_val += input.bonuses[pos];
+                consec = 0;
+            } else {
+                s1_val += bonus_val;
+            }
+            let in_gap_after = s1_val < s2;
+            let score = s1_val.max(s2).max(0);
+            let stored = score as i16;
+            if pidx2 == m - 1 && score > max_score {
+                max_score = score;
+            }
+            next.push(RowMatch {
+                col: pos as u32,
+                h: stored,
+                c: consec as i16,
+                gap: in_gap_after,
+            });
+            last_col = Some(pos);
+            last_h = stored as i32;
+            last_gap = in_gap_after;
+        }
+        std::mem::swap(&mut prev, &mut next);
+    }
+
+    Some(max_score as f64)
+}
+
+fn calculate_score_prepared(
+    input: &PreparedFzfText,
+    pattern: &[u32],
+    sidx: usize,
+    eidx: usize,
+) -> f64 {
+    let mut pidx = 0usize;
+    let mut score = 0.0f64;
+    let mut in_gap = false;
+    let mut consecutive = 0i32;
+    let mut first_bonus = 0i32;
+    let mut prev_char_class = if sidx > 0 { input.classes[sidx - 1] } else { 0 };
+
+    for idx in sidx..eidx {
+        let original_rune = input.runes[idx];
+        let char_class = input.classes[idx];
+        let rune = lower_and_normalize(original_rune);
+        if pidx < pattern.len() && rune == pattern[pidx] {
+            score += SCORE_MATCH as f64;
+            let mut bonus = bonus_for(prev_char_class, char_class);
+            if consecutive == 0 {
+                first_bonus = bonus;
+            } else {
+                if bonus == BONUS_BOUNDARY {
+                    first_bonus = bonus;
+                }
+                bonus = bonus.max(first_bonus).max(BONUS_CONSECUTIVE);
+            }
+            if pidx == 0 {
+                score += (bonus * BONUS_FIRST_CHAR_MULTIPLIER) as f64;
+            } else {
+                score += bonus as f64;
+            }
+            in_gap = false;
+            consecutive += 1;
+            pidx += 1;
+        } else {
+            if in_gap {
+                score += SCORE_GAP_EXTENTION as f64;
+            } else {
+                score += SCORE_GAP_START as f64;
+            }
+            in_gap = true;
+            consecutive = 0;
+            first_bonus = 0;
+        }
+        prev_char_class = char_class;
+    }
+    score
+}
+
+fn fuzzy_match_v1_prepared(
+    input: &PreparedFzfText,
+    pattern: &[u32],
+    pattern_ascii: bool,
+) -> Option<f64> {
+    if pattern.is_empty() {
+        return Some(0.0);
+    }
+    if ascii_fuzzy_index_prepared(input, pattern, pattern_ascii) < 0 {
+        return None;
+    }
+    let len_pattern = pattern.len();
+    let mut pidx = 0usize;
+    let mut sidx: isize = -1;
+    let mut eidx: isize = -1;
+    for (index, &original_rune) in input.runes.iter().enumerate() {
+        let rune = lower_and_normalize(original_rune);
+        let pchar = pattern[pidx];
+        if rune == pchar {
+            if sidx < 0 {
+                sidx = index as isize;
+            }
+            pidx += 1;
+            if pidx == len_pattern {
+                eidx = index as isize + 1;
+                break;
+            }
+        }
+    }
+    if sidx >= 0 && eidx >= 0 {
+        pidx -= 1;
+        let mut index = eidx - 1;
+        while index >= sidx {
+            let tidx = index as usize;
+            let rune = input.runes[tidx];
+            let lower = if (CAPITAL_A_RUNE..=CAPITAL_Z_RUNE).contains(&rune) {
+                rune + 32
+            } else if rune > MAX_ASCII {
+                js::js_char_lower_first(rune)
+            } else {
+                rune
+            };
+            let pchar = pattern[pidx];
+            if lower == pchar {
+                if pidx == 0 {
+                    sidx = index;
+                    break;
+                }
+                pidx -= 1;
+            }
+            index -= 1;
+        }
+        let score = calculate_score_prepared(input, pattern, sidx as usize, eidx as usize);
+        return Some(score);
+    }
+    None
+}
+
+/// Score-only fzf match over a prepared text. Equivalent to
+/// `match_text_with_pattern(text, pattern).map(|m| m.score)`.
+pub(crate) fn score_prepared_text(
+    input: &PreparedFzfText,
+    pattern: &[u32],
+    pattern_ascii: bool,
+    scratch: &mut FzfScratch,
+) -> Option<f64> {
+    if pattern.is_empty() {
+        return Some(0.0);
+    }
+    if pattern.len() > input.runes.len() {
+        return None;
+    }
+    if input.runes.len().saturating_mul(pattern.len()) > SLAB_16_LEN {
+        fuzzy_match_v1_prepared(input, pattern, pattern_ascii)
+    } else {
+        fuzzy_match_v2_prepared(input, pattern, pattern_ascii, scratch)
+    }
+}
+
+fn fuzzy_match_v2_positions_prepared(
+    input: &PreparedFzfText,
+    pattern: &[u32],
+    pattern_ascii: bool,
+    scratch: &mut FzfScratch,
+) -> Option<Vec<usize>> {
+    let m = pattern.len();
+    if m == 0 {
+        return Some(Vec::new());
+    }
+    let n = input.runes.len();
+    if n.saturating_mul(m) > SLAB_16_LEN {
+        return fuzzy_match_v1_positions_prepared(input, pattern, pattern_ascii);
+    }
+    let idx = ascii_fuzzy_index_prepared(input, pattern, pattern_ascii);
+    if idx < 0 {
+        return None;
+    }
+    let idx = idx as usize;
+
+    let h0 = &mut scratch.h0;
+    if h0.len() < n {
+        h0.resize(n, 0);
+    }
+    let c0 = &mut scratch.c0;
+    if c0.len() < n {
+        c0.resize(n, 0);
+    }
+    let f = &mut scratch.f;
+    if f.len() < m {
+        f.resize(m, 0);
+    }
+    let idx_bonus = if idx > 0 {
+        bonus_for(0, input.classes[idx])
+    } else {
+        input.bonuses[idx]
+    };
+    let mut max_score: i32 = 0;
+    let mut max_score_pos: usize = 0;
+    let mut pidx: usize = 0;
+    let mut last_idx: usize = 0;
+    let pchar0 = pattern[0];
+    let mut pchar = pattern[0];
+    let mut prev_h0: i32 = 0;
+    let mut in_gap = false;
+
+    for pos in idx..n {
+        let ch = input.folded[pos];
+        let bonus = if pos == idx {
+            idx_bonus
+        } else {
+            input.bonuses[pos]
+        };
+        if ch == pchar {
+            if pidx < m {
+                f[pidx] = pos as i32;
+                pidx += 1;
+                pchar = pattern[pidx.min(m - 1)];
+            }
+            last_idx = pos;
+        }
+        if ch == pchar0 {
+            let score = SCORE_MATCH + bonus * BONUS_FIRST_CHAR_MULTIPLIER;
+            h0[pos] = score as i16;
+            c0[pos] = 1;
+            if m == 1 && score > max_score {
+                max_score = score;
+                max_score_pos = pos;
+                if bonus == BONUS_BOUNDARY {
+                    break;
+                }
+            }
+            in_gap = false;
+        } else {
+            let value = if in_gap {
+                prev_h0 + SCORE_GAP_EXTENTION
+            } else {
+                prev_h0 + SCORE_GAP_START
+            }
+            .max(0);
+            h0[pos] = value as i16;
+            c0[pos] = 0;
+            in_gap = true;
+        }
+        prev_h0 = h0[pos] as i32;
+    }
+    if pidx != m {
+        return None;
+    }
+    if m == 1 {
+        return Some(vec![max_score_pos]);
+    }
+
+    let f0 = f[0] as usize;
+    let width = last_idx - f0 + 1;
+    let len = width * m;
+    let h = &mut scratch.h_pos;
+    h.clear();
+    h.resize(len, 0);
+    let c = &mut scratch.c_pos;
+    c.clear();
+    c.resize(len, 0);
+    h[..width].copy_from_slice(&h0[f0..f0 + width]);
+    c[..width].copy_from_slice(&c0[f0..f0 + width]);
+    for pidx2 in 1..m {
+        let mut in_gap2 = false;
+        let pchar2 = pattern[pidx2];
+        let row = pidx2 * width;
+        let fpos = f[pidx2] as usize;
+        let mut left_score: i32 = 0;
+        for col in fpos..=last_idx {
+            let col_idx = col - f0;
+            let mut s1: i32 = 0;
+            let s2 = if in_gap2 {
+                left_score + SCORE_GAP_EXTENTION
+            } else {
+                left_score + SCORE_GAP_START
+            };
+            let mut consecutive: i16 = 0;
+            if pchar2 == input.folded[col] {
+                let diag_idx = (pidx2 - 1) * width + col_idx - 1;
+                let mut s1_val = h[diag_idx] as i32 + SCORE_MATCH;
+                let mut bonus_val = input.bonuses[col];
+                let mut consec = c[diag_idx] as i32 + 1;
+                if bonus_val == BONUS_BOUNDARY {
+                    consec = 1;
+                } else if consec > 1 {
+                    let b_idx = col as isize - consec as isize + 1;
+                    let b_run = if b_idx < idx as isize {
+                        0
+                    } else if b_idx as usize == idx {
+                        idx_bonus
+                    } else if (b_idx as usize) < n {
+                        input.bonuses[b_idx as usize]
+                    } else {
+                        0
+                    };
+                    bonus_val = bonus_val.max(BONUS_CONSECUTIVE.max(b_run));
+                }
+                if s1_val + bonus_val < s2 {
+                    s1_val += input.bonuses[col];
+                    consec = 0;
+                } else {
+                    s1_val += bonus_val;
+                }
+                s1 = s1_val;
+                consecutive = consec as i16;
+            }
+            c[row + col_idx] = consecutive;
+            in_gap2 = s1 < s2;
+            let score = s1.max(s2).max(0);
+            if pidx2 == m - 1 && score > max_score {
+                max_score = score;
+                max_score_pos = col;
+            }
+            let stored = score as i16;
+            h[row + col_idx] = stored;
+            left_score = stored as i32;
+        }
+    }
+
+    let mut positions = Vec::new();
+    let mut i = (m - 1) as isize;
+    let mut j = max_score_pos as isize;
+    let mut prefer_match = true;
+    loop {
+        let iu = i as usize;
+        let ju = j as usize;
+        let row_base = iu * width;
+        let j0 = j - f0 as isize;
+        if i < 0 || j0 < 0 || j0 as usize >= width {
+            break;
+        }
+        let j0u = j0 as usize;
+        let s = h[row_base + j0u] as i32;
+        let mut s1 = 0i32;
+        let mut s2 = 0i32;
+        if i > 0 && j >= f[iu] as isize && j0u >= 1 {
+            s1 = h[(iu - 1) * width + j0u - 1] as i32;
+        }
+        if j > f[iu] as isize && j0u >= 1 {
+            s2 = h[row_base + j0u - 1] as i32;
+        }
+        if s > s1 && (s > s2 || (s == s2 && prefer_match)) {
+            positions.push(ju);
+            if i == 0 {
+                break;
+            }
+            i -= 1;
+        }
+        let cidx = row_base + j0u;
+        let next_idx = row_base + width + j0u + 1;
+        prefer_match = c[cidx] > 1 || (next_idx < c.len() && c[next_idx] > 0);
+        j -= 1;
+        if j < 0 {
+            break;
+        }
+    }
+    positions.sort_unstable();
+    Some(positions)
+}
+
+fn fuzzy_match_v1_positions_prepared(
+    input: &PreparedFzfText,
+    pattern: &[u32],
+    pattern_ascii: bool,
+) -> Option<Vec<usize>> {
+    if pattern.is_empty() {
+        return Some(Vec::new());
+    }
+    if ascii_fuzzy_index_prepared(input, pattern, pattern_ascii) < 0 {
+        return None;
+    }
+    let len_pattern = pattern.len();
+    let mut pidx = 0usize;
+    let mut sidx: isize = -1;
+    let mut eidx: isize = -1;
+    for (index, &original_rune) in input.runes.iter().enumerate() {
+        let rune = lower_and_normalize(original_rune);
+        let pchar = pattern[pidx];
+        if rune == pchar {
+            if sidx < 0 {
+                sidx = index as isize;
+            }
+            pidx += 1;
+            if pidx == len_pattern {
+                eidx = index as isize + 1;
+                break;
+            }
+        }
+    }
+    if sidx < 0 || eidx < 0 {
+        return None;
+    }
+    pidx -= 1;
+    let mut index = eidx - 1;
+    while index >= sidx {
+        let tidx = index as usize;
+        let rune = input.runes[tidx];
+        let lower = if (CAPITAL_A_RUNE..=CAPITAL_Z_RUNE).contains(&rune) {
+            rune + 32
+        } else if rune > MAX_ASCII {
+            js::js_char_lower_first(rune)
+        } else {
+            rune
+        };
+        let pchar = pattern[pidx];
+        if lower == pchar {
+            if pidx == 0 {
+                sidx = index;
+                break;
+            }
+            pidx -= 1;
+        }
+        index -= 1;
+    }
+    let mut positions = Vec::new();
+    let mut pidx = 0usize;
+    for (idx, &original_rune) in input
+        .runes
+        .iter()
+        .enumerate()
+        .take(eidx as usize)
+        .skip(sidx as usize)
+    {
+        let rune = lower_and_normalize(original_rune);
+        if pidx < pattern.len() && rune == pattern[pidx] {
+            positions.push(idx);
+            pidx += 1;
+        }
+    }
+    Some(positions)
+}
+
+/// Position-returning prepared fzf match, equivalent to
+/// `match_text_with_pattern(text, pattern).map(|m| m.positions)`.
+pub(crate) fn positions_prepared_text(
+    input: &PreparedFzfText,
+    pattern: &[u32],
+    pattern_ascii: bool,
+    scratch: &mut FzfScratch,
+) -> Option<Vec<usize>> {
+    if pattern.is_empty() {
+        return Some(Vec::new());
+    }
+    if pattern.len() > input.runes.len() {
+        return None;
+    }
+    if input.runes.len().saturating_mul(pattern.len()) > SLAB_16_LEN {
+        fuzzy_match_v1_positions_prepared(input, pattern, pattern_ascii)
+    } else {
+        fuzzy_match_v2_positions_prepared(input, pattern, pattern_ascii, scratch)
+    }
+}
+
 /// Run fzf for one text/query pair with the reference defaults
 /// (`casing: 'case-insensitive'`, `normalize: true`, `fuzzy: 'v2'`).
 pub(crate) fn match_text(text: &str, query: &str) -> Option<RawMatch> {
