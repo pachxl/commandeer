@@ -124,6 +124,14 @@ pub fn calculator_search(
         return Vec::new();
     }
     let rates = rates_state.currency_rates(start_fetch);
+    // A bare number is an identifier ("0472", "2022"), not a calculation:
+    // echoing it back would only push down the file or app it names.
+    if trimmed
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b','))
+    {
+        return Vec::new();
+    }
     let Some(result) = evaluate_smart(trimmed, rates.as_ref(), ctx) else {
         return Vec::new();
     };
@@ -168,6 +176,24 @@ mod tests {
             base: "USD".to_owned(),
             date: "2026-08-07".to_owned(),
             rates: map,
+        }
+    }
+
+    #[test]
+    fn bare_numbers_are_identifiers_not_calculations() {
+        let ctx = ToolsContext::system();
+        let mut state = CurrencyRatesState::default();
+        for query in ["0472", "143022", "3.14", " 1,000 "] {
+            assert!(
+                calculator_search(query, &ctx, &mut state, || {}).is_empty(),
+                "{query}"
+            );
+        }
+        for query in ["2+2", "-(4)", "50%"] {
+            assert!(
+                !calculator_search(query, &ctx, &mut state, || {}).is_empty(),
+                "{query}"
+            );
         }
     }
 

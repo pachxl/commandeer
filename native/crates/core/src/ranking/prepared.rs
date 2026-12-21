@@ -35,6 +35,12 @@ const SECONDARY_SCORE_SCALE: f64 = 100.0;
 const TYPO_BASE_SCORE: f64 = 32.0;
 const TOOL_ANSWER_SCORE: f64 = 10_000.0;
 const PIN_BONUS: f64 = 10.0;
+/// Apps are the usual launch target, so they win near-ties between prefix
+/// matches. Small enough that length, frecency and pins still decide.
+const APP_PREFIX_BONUS: f64 = 2.5;
+/// Cost per label word skipped before an app match ("player" in "VLC media
+/// player" is a weaker way to name the app than "excel" in "Microsoft Excel").
+const APP_SKIPPED_WORD_PENALTY: f64 = 1.0;
 /// Bound the second-pass typo scan so a complete miss stays predictable.
 const MAX_TYPO_SCAN: usize = 8_192;
 /// Long note/body fields are ignored for keyword-only matches so an incidental
@@ -281,6 +287,7 @@ pub struct PreparedRootRecord {
     /// before any token/fzf scanning. Typo matching bypasses this on purpose.
     search_mask: u64,
     calculator: bool,
+    app: bool,
     pinned: bool,
     script_tier: u8,
 }
@@ -351,10 +358,11 @@ impl PreparedRootRecord {
         )
     }
 
-    /// Attach the record source after construction; currently only
-    /// `SearchSource::Calculator` changes ranking behavior.
+    /// Attach the record source after construction. `Calculator` marks tool
+    /// answers and `App` enables later-word prefix matching.
     pub fn with_source(mut self, source: Option<SearchSource>) -> Self {
         self.calculator = matches!(source, Some(SearchSource::Calculator));
+        self.app = matches!(source, Some(SearchSource::App));
         self
     }
 
@@ -404,6 +412,7 @@ impl PreparedRootRecord {
             search_mask,
             // `from_parts` predates source-aware construction; recognize the
             // known inline tool result ids so existing callers keep working.
+            app: matches!(source, Some(SearchSource::App)),
             calculator: match source {
                 Some(source) => matches!(source, SearchSource::Calculator),
                 None => id == "calculator:result" || id == "time:result",
@@ -969,6 +978,61 @@ fn prefix_word_penalty(record: &PreparedRootRecord, query: &RootQuery) -> f64 {
         * 0.5
 }
 
+fn app_prefix_bonus(record: &PreparedRootRecord) -> f64 {
+    if record.app { APP_PREFIX_BONUS } else { 0.0 }
+}
+
+/// People name apps by a later word ("excel", "chrome") or by leading initials
+/// ("vs code"). When the whole query runs through consecutive label words like
+/// that, an app match is as intentional as a label prefix.
+fn app_later_word_score(
+    record: &PreparedRootRecord,
+    query: &RootQuery,
+    matches: &[Option<TokenMatch>],
+) -> Option<f64> {
+    if !record.app {
+        return None;
+    }
+    let mut previous_end: Option<usize> = None;
+    let mut unmatched_chars = 0usize;
+    for (matched, token) in matches.iter().zip(&query.tokens) {
+        let matched = (*matched)?;
+        match matched.kind {
+            TokenMatchKind::WordExact => {}
+            TokenMatchKind::WordPrefix => {
+                unmatched_chars += record.label_data.fold[matched.start..matched.end]
+                    .chars()
+                    .count()
+                    .saturating_sub(token.char_count);
+            }
+            TokenMatchKind::Initials if matched.start == 0 => {}
+            _ => return None,
+        }
+        if let Some(end) = previous_end
+            && !(end <= matched.start
+                && record.label_data.fold[end..matched.start]
+                    .chars()
+                    .all(is_separator))
+        {
+            return None;
+        }
+        previous_end = Some(matched.end);
+    }
+    let start = matches.first().copied().flatten()?.start;
+    let skipped_words = record
+        .label_data
+        .words
+        .iter()
+        .take_while(|word| word.start < start)
+        .count();
+    Some(
+        query.label_anchor_score + APP_PREFIX_BONUS
+            - label_length_penalty(record, query)
+            - unmatched_chars as f64 * 0.5
+            - skipped_words as f64 * APP_SKIPPED_WORD_PENALTY,
+    )
+}
+
 fn strong_score(
     record: &PreparedRootRecord,
     query: &RootQuery,
@@ -1216,7 +1280,8 @@ fn evaluate_multi(
         } else if label_lower.starts_with(q) {
             let score = query.label_anchor_score
                 - label_length_penalty(record, query)
-                - prefix_word_penalty(record, query);
+                - prefix_word_penalty(record, query)
+                + app_prefix_bonus(record);
             eval = Some(MatchEval {
                 class: MatchClass::Prefix,
                 score,
@@ -1240,9 +1305,15 @@ fn evaluate_multi(
             scratch.token_matches.resize(query.tokens.len(), None);
         }
         if all_label {
-            let score = strong_score(record, query, &scratch.token_matches);
+            let (class, score) = match app_later_word_score(record, query, &scratch.token_matches) {
+                Some(score) => (MatchClass::Prefix, score),
+                None => (
+                    MatchClass::Strong,
+                    strong_score(record, query, &scratch.token_matches),
+                ),
+            };
             eval = Some(MatchEval {
-                class: MatchClass::Strong,
+                class,
                 score,
                 alias_exact: false,
                 alias_prefix: false,

@@ -544,17 +544,18 @@ fn charset_prefilter_never_rejects_valid_token_initials_typo_or_unicode_matches(
         // Substitution typo: the query letter 'n' is absent from "Steam".
         ("stean", "steam", MatchClass::Typo),
         ("spotfiy", "steam", MatchClass::Typo),
-        ("power-toys", "power-toys", MatchClass::Strong),
-        ("power toys", "power-toys", MatchClass::Strong),
-        ("power_toys", "power-toys", MatchClass::Strong),
+        // Apps named by consecutive words count as prefix matches.
+        ("power-toys", "power-toys", MatchClass::Prefix),
+        ("power toys", "power-toys", MatchClass::Prefix),
+        ("power_toys", "power-toys", MatchClass::Prefix),
         ("C++", "cpp", MatchClass::Exact),
         (".env", "env", MatchClass::Strong),
         ("v1.2", "version", MatchClass::Strong),
-        ("vsc", "vsc", MatchClass::Strong),
-        ("gh", "gh", MatchClass::Strong),
+        ("vsc", "vsc", MatchClass::Prefix),
+        ("gh", "gh", MatchClass::Prefix),
         ("invoice april", "april", MatchClass::Strong),
         ("café", "cafe", MatchClass::Exact),
-        ("cafe", "cafe", MatchClass::Strong),
+        ("cafe", "cafe", MatchClass::Prefix),
         ("alpha", "keyword", MatchClass::Secondary),
         ("😀", "emoji", MatchClass::Prefix),
     ];
@@ -586,6 +587,53 @@ fn charset_prefilter_never_rejects_valid_token_initials_typo_or_unicode_matches(
             .unwrap_or_else(|| panic!("query {query:?} missing {expected_id}: {actual:?}"));
         assert_eq!(found.class, expected_class, "query {query:?}");
     }
+}
+
+#[test]
+fn apps_match_by_later_word_or_initials_like_a_prefix() {
+    let app = Some(SearchSource::App);
+    let script = Some(SearchSource::Script);
+    let records = [
+        rec("excel", "Microsoft Excel", None, None, app),
+        rec("excel-script", "Excel Merge Sheets", None, None, script),
+        rec("vscode", "Visual Studio Code", None, None, app),
+        rec("vs-script", "VS Code Sync", None, None, script),
+        rec("vlc", "VLC media player", None, None, app),
+        rec("play", "Play Music", None, None, script),
+        rec("word-script", "Export Microsoft Data", None, None, script),
+    ];
+    let prepared: Vec<PreparedRootRecord> = records
+        .iter()
+        .map(PreparedRootRecord::from_record)
+        .collect();
+    let rank = |query: &str| {
+        ranking::build_query_results_prepared(
+            &prepared,
+            &[],
+            query,
+            &FrecencyStore::new(),
+            0.0,
+            &mut RankingScratch::default(),
+        )
+    };
+    let first = |query: &str| records[rank(query)[0].index].id.clone();
+    assert_eq!(first("excel"), "excel");
+    assert_eq!(first("vs"), "vscode");
+    assert_eq!(first("vs code"), "vscode");
+    // A word deep inside an app name does not beat a real label prefix.
+    assert_eq!(first("pl"), "play");
+    let class_of = |query: &str, id: &str| {
+        rank(query)
+            .iter()
+            .find(|matched| records[matched.index].id == id)
+            .map(|matched| matched.class)
+    };
+    // Only apps are promoted, and only for consecutive words.
+    assert_eq!(
+        class_of("microsoft", "word-script"),
+        Some(MatchClass::Strong)
+    );
+    assert_eq!(class_of("code visual", "vscode"), Some(MatchClass::Strong));
 }
 
 #[test]

@@ -743,7 +743,7 @@ impl Gallery {
                     DetailContent {
                         title: "README.md".into(),
                         detail_markdown: Some(
-                            "## Usage\n\nRun **Commandeer** from anywhere.\n\n- Press `Ctrl+Space`\n- Type a command\n\n> Tip: use `@find` for files.".into(),
+                            "## Usage\n\nRun **Commandeer** from anywhere.\n\n- Press `Ctrl+Space`\n- Type a command\n\n> Tip: type a file name to find files.".into(),
                         ),
                         preview_text: Some("# README\n\nCommandeer is a command palette.".into()),
                         preview_is_markdown: true,
@@ -830,7 +830,7 @@ impl Gallery {
                     &theme,
                     views::StateKind::Empty,
                     "No commands matching ?zzz?",
-                    Some("Try fewer words, or use @find for files."),
+                    Some("Try fewer words or a different spelling."),
                     false,
                     true,
                 ))
