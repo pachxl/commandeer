@@ -800,11 +800,53 @@ pub fn search_folder_item(query: &str) -> PaletteItem {
     )
 }
 
+/// Whether the query names a URL rather than a local path/file. Explicit
+/// http/https schemes and bare hosts with common web TLDs are web intent.
+fn looks_like_url(query: &str) -> bool {
+    let q = js_trim(query);
+    let lower = q.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return q.len() > if lower.starts_with("https://") { 8 } else { 7 };
+    }
+    let Some(token) = q.split_whitespace().last() else {
+        return false;
+    };
+    let token_lower = token.to_ascii_lowercase();
+    if token_lower.starts_with("http://") || token_lower.starts_with("https://") {
+        return token_lower.len() > if token_lower.starts_with("https://") { 8 } else { 7 };
+    }
+    if token.is_empty() || token.contains(['/', '\\', '@', ':']) {
+        return false;
+    }
+    let Some((host, tld)) = token.rsplit_once('.') else {
+        return false;
+    };
+    if host.is_empty()
+        || !matches!(
+            tld.to_ascii_lowercase().as_str(),
+            "com" | "org" | "net" | "io" | "dev" | "app" | "co" | "uk"
+        )
+    {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
 /// Whether the trimmed query looks like a path or names a file extension.
-/// Email addresses are treated as literal text, not files.
+/// URLs and email addresses are treated as literal text, not files.
 pub fn query_has_file_intent(query: &str) -> bool {
     let q = js_trim(query);
     if q.is_empty() {
+        return false;
+    }
+    if looks_like_url(q) {
         return false;
     }
     if q.contains('/') || q.contains('\\') {
@@ -819,7 +861,7 @@ pub fn query_has_file_intent(query: &str) -> bool {
     let Some((stem, extension)) = token.rsplit_once('.') else {
         return false;
     };
-    !stem.is_empty()
+    (!stem.is_empty() || token.starts_with('.'))
         && (1..=8).contains(&extension.len())
         && extension.chars().all(|c| c.is_ascii_alphanumeric())
         && extension.chars().any(|c| c.is_ascii_alphabetic())
@@ -6819,6 +6861,9 @@ mod tests {
         assert!(query_has_file_intent("invoice april.xlsx"));
         assert!(query_has_file_intent("C:/docs/report"));
         assert!(query_has_file_intent("docs\\report"));
+        assert!(query_has_file_intent("main.rs"));
+        assert!(query_has_file_intent("C:\\x"));
+        assert!(query_has_file_intent(".env"));
         assert!(!query_has_file_intent("weather tomorrow"));
         assert!(!query_has_file_intent("alice@example.com"));
         assert!(!query_has_file_intent("v1.2"));
@@ -6842,6 +6887,46 @@ mod tests {
         assert_eq!(intent_first[1].id.as_str(), FALLBACK_SEARCH_FOLDER_ID);
         assert_eq!(intent_first[2].id.as_str(), "fallback:web");
         assert_eq!(intent_first[3].id.as_str(), "fallback:github");
+    }
+
+    #[test]
+    fn urls_are_not_file_intent_and_settle_with_web_first() {
+        for url in [
+            "example.com",
+            "example.org",
+            "example.net",
+            "sub.example.co.uk",
+            "my-app.io",
+            "site.dev",
+            "app.app",
+            "https://example.com",
+            "http://example.com/path/to/report.pdf",
+            "HTTPS://example.com/file.txt",
+        ] {
+            assert!(
+                !query_has_file_intent(url),
+                "{url:?} must not be treated as file intent"
+            );
+            let settled = build_root_fallback_items(url, false, false);
+            assert_eq!(
+                settled[0].id.as_str(),
+                "fallback:web",
+                "{url:?} settled fallback must lead with web search"
+            );
+        }
+        // Relative-looking paths and non-web extensions remain file intent.
+        for file in ["report.pdf", "main.rs", "C:\\x", ".env", "docs\\report.com"] {
+            assert!(
+                query_has_file_intent(file),
+                "{file:?} must remain file intent"
+            );
+            let settled = build_root_fallback_items(file, false, false);
+            assert_eq!(
+                settled[0].id.as_str(),
+                FALLBACK_FILES_ID,
+                "{file:?} fallback must lead with files"
+            );
+        }
     }
 
     #[test]
