@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     sync::mpsc::sync_channel,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Condvar, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -18,9 +18,9 @@ use commandeer_core::{
 };
 use commandeer_engine::{
     AppsBackend, AudioBackend, AutostartBackend, BookmarkBackend, ClipboardBackend, Clock,
-    ConfigBackend, Engine, FileSearchBackend, HostServices, MonitorBackend, PreferenceBackend,
-    ProcessBackend, RatesBackend, ScriptBackend, ShellBackend, StoreBackend, UiReply, UiRequest,
-    WindowsSettingsBackend,
+    ConfigBackend, Engine, FileSearchBackend, HostServices, IndexedFileBatch, IndexedFileCandidate,
+    MonitorBackend, PreferenceBackend, ProcessBackend, RatesBackend, ScriptBackend, ShellBackend,
+    StoreBackend, UiReply, UiRequest, WindowsSettingsBackend,
 };
 use commandeer_files::Bookmark;
 use commandeer_providers::{
@@ -338,20 +338,120 @@ impl RatesBackend for TestRates {
     }
 }
 
-struct TestFiles;
+pub(super) struct InlineBarrier {
+    state: Mutex<(bool, bool)>,
+    cv: Condvar,
+}
+
+impl InlineBarrier {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Mutex::new((false, false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(super) fn wait_entered(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap();
+        while !state.0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return state.0;
+            };
+            let (next, _) = self.cv.wait_timeout(state, remaining).unwrap();
+            state = next;
+        }
+        true
+    }
+
+    pub(super) fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.cv.notify_all();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TestFiles {
+    folder: Mutex<Option<Vec<commandeer_core::palette::PaletteItem>>>,
+    explorer: Mutex<Option<String>>,
+    inline_items: Mutex<Vec<IndexedFileCandidate>>,
+    inline_truncated: Mutex<bool>,
+    inline_barrier: Mutex<Option<Arc<InlineBarrier>>>,
+    pub(super) inline_calls: Mutex<Vec<String>>,
+    pub(super) global_calls: Mutex<Vec<String>>,
+    pub(super) indexed_calls: Mutex<Vec<String>>,
+}
+
+impl TestFiles {
+    pub(super) fn set_folder(&self, items: Vec<commandeer_core::palette::PaletteItem>) {
+        *self.folder.lock().unwrap() = Some(items);
+    }
+
+    pub(super) fn set_explorer(&self, folder: Option<&str>) {
+        *self.explorer.lock().unwrap() = folder.map(str::to_owned);
+    }
+
+    pub(super) fn set_inline_paths(&self, paths: &[&str], truncated: bool) {
+        *self.inline_items.lock().unwrap() = paths
+            .iter()
+            .map(|path| IndexedFileCandidate {
+                path: (*path).into(),
+                modified: 0,
+                size: 0,
+            })
+            .collect();
+        *self.inline_truncated.lock().unwrap() = truncated;
+    }
+
+    pub(super) fn hold_inline(&self) -> Arc<InlineBarrier> {
+        let barrier = Arc::new(InlineBarrier::new());
+        *self.inline_barrier.lock().unwrap() = Some(Arc::clone(&barrier));
+        barrier
+    }
+}
+
 impl FileSearchBackend for TestFiles {
     fn indexed(
         &self,
-        _: &str,
+        query: &str,
     ) -> Option<Result<Vec<commandeer_core::palette::PaletteItem>, String>> {
+        self.indexed_calls.lock().unwrap().push(query.to_owned());
         None
     }
-    fn global(&self, _: &str) -> Result<Vec<commandeer_core::palette::PaletteItem>, String> {
+    fn global(&self, query: &str) -> Result<Vec<commandeer_core::palette::PaletteItem>, String> {
+        self.global_calls.lock().unwrap().push(query.to_owned());
         Ok(Vec::new())
     }
     fn capture_folder(&self, _: Option<isize>) {}
     fn list_folder(&self) -> Result<Vec<commandeer_core::palette::PaletteItem>, String> {
-        Err("No File Explorer folder is focused".into())
+        match self.folder.lock().unwrap().clone() {
+            Some(items) => Ok(items),
+            None => Err("No File Explorer folder is focused".into()),
+        }
+    }
+    fn explorer_folder(&self) -> Option<String> {
+        self.explorer.lock().unwrap().clone()
+    }
+    fn inline_candidates(
+        &self,
+        query: &str,
+        _: usize,
+        _: &Arc<AtomicBool>,
+    ) -> Option<Result<IndexedFileBatch, String>> {
+        self.inline_calls.lock().unwrap().push(query.to_owned());
+        let barrier = self.inline_barrier.lock().unwrap().clone();
+        if let Some(barrier) = barrier {
+            let mut state = barrier.state.lock().unwrap();
+            state.0 = true;
+            barrier.cv.notify_all();
+            while !state.1 {
+                state = barrier.cv.wait(state).unwrap();
+            }
+        }
+        Some(Ok(IndexedFileBatch {
+            items: self.inline_items.lock().unwrap().clone(),
+            truncated: *self.inline_truncated.lock().unwrap(),
+        }))
     }
 }
 
@@ -375,6 +475,7 @@ pub(super) struct World {
     pub(super) shell: Arc<TestShell>,
     pub(super) prefs: Arc<TestPrefs>,
     pub(super) processes: Arc<TestProcesses>,
+    pub(super) files: Arc<TestFiles>,
     pub(super) intents: Sender<PaletteIntent>,
 }
 
@@ -412,6 +513,7 @@ pub(super) fn open_world_with_prefs(
     configure_prefs(&prefs);
     let shell = Arc::new(TestShell::default());
     let processes = Arc::new(TestProcesses::new());
+    let files = Arc::new(TestFiles::default());
     let usage_session = UsagePanels::open_session(&paths);
     let services = HostServices {
         paths,
@@ -429,7 +531,7 @@ pub(super) fn open_world_with_prefs(
         monitors: Arc::new(TestMonitors),
         windows: Arc::new(TestWindows),
         rates: Arc::new(TestRates),
-        files: Arc::new(TestFiles),
+        files: files.clone(),
         clock: Arc::new(TestClock),
     };
     let (engine, engine_events) = Engine::new(services);
@@ -468,6 +570,7 @@ pub(super) fn open_world_with_prefs(
         shell,
         prefs,
         processes,
+        files,
         intents,
     };
     // The first catalog load runs on an engine thread. Adopt it before the

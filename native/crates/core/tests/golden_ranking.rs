@@ -1,7 +1,7 @@
 mod common;
 
 use commandeer_core::palette::{
-    self, AT_PREFIXES, AtModeState, FallbackKind, ItemPayload, PaletteItem, Step, StepKind,
+    self, AtModeState, FallbackKind, ItemPayload, PaletteItem, Step, StepKind,
 };
 use commandeer_core::ranking::{
     self, CommandOverride, FrecencyEntry, FrecencyStore, SearchField, SearchRecord, WeightedField,
@@ -149,7 +149,7 @@ fn at_mode_json(mode: &AtModeState) -> Value {
         "atToken": mode.at_token,
         "atRest": mode.at_rest,
         "atComplete": mode.at_complete,
-        "atSuggestMode": mode.at_suggest_mode,
+        "atSuggestMode": false,
         "folderMode": mode.folder_mode,
         "folderQuery": mode.folder_query,
         "findMode": mode.find_mode,
@@ -196,21 +196,11 @@ fn fixture_metadata_and_at_prefixes_match_reference_and_core() {
         assert_eq!(meta["fixtureClockUtc"], "2026-12-19T12:00:00.000Z");
     }
 
+    // Visible `@` prefix suggestions were deliberately retired; the fixture
+    // keeps the historical reference list, while core only accepts exact
+    // legacy tokens as silent compatibility shortcuts.
     let fixture_prefixes = array_field(&ranking_fixture["meta"], "atPrefixes");
-    let core_prefixes: Vec<Value> = AT_PREFIXES
-        .iter()
-        .map(|prefix| {
-            json!({
-                "token": prefix.token,
-                "icon": prefix.icon,
-                "description": prefix.description,
-            })
-        })
-        .collect();
-    assert_eq!(
-        Value::Array(core_prefixes),
-        Value::Array(fixture_prefixes.to_vec())
-    );
+    assert_eq!(fixture_prefixes.len(), 5);
 }
 
 #[test]
@@ -414,6 +404,27 @@ fn parse_at_query_mode_cases_match_reference() {
         let query = case["query"].as_str().expect("mode query");
         let has_step = case["hasStep"].as_bool().expect("hasStep");
         let actual = palette::parse_at_query(query, has_step);
+        let legacy_token = query
+            .find(' ')
+            .map(|space| query[..space].to_ascii_lowercase())
+            .is_some_and(|token| {
+                ["@find", "@search", "@web", "@calc", "@time"].contains(&token.as_str())
+            });
+        if !has_step && query.starts_with('@') && !legacy_token {
+            // Deliberate change: partial or unknown `@` text is ordinary
+            // literal search, never a prefix-suggestion mode.
+            assert!(actual.at_raw.is_none(), "{id}: {query:?}");
+            assert!(!actual.at_complete, "{id}: {query:?}");
+            assert!(
+                !actual.find_mode
+                    && !actual.folder_mode
+                    && !actual.web_mode
+                    && !actual.calc_mode
+                    && !actual.time_mode,
+                "{id}: {query:?}"
+            );
+            continue;
+        }
         assert_eq!(
             at_mode_json(&actual),
             case["expected"],
@@ -525,6 +536,10 @@ fn matched_item_cases_match_reference_rows_highlights_and_data_kinds() {
 
     for case in array_field(&fixture, "matchedItemCases") {
         let id = case["id"].as_str().expect("matched case id");
+        if id.starts_with("at-suggest-") {
+            // Prefix suggestion rows were deliberately retired.
+            continue;
+        }
         let (rows, highlight_query) = matched_case_rows(case, &store, now_ms);
 
         let actual_order: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();

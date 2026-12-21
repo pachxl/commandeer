@@ -4,8 +4,8 @@ use std::{rc::Rc, sync::Arc};
 
 use commandeer_engine::ViewModelRow;
 use gpui::{
-    AnyElement, BoxShadow, CursorStyle, FontWeight, RenderImage, Rgba, Role, SharedString, div,
-    img, prelude::*, rgba,
+    AnyElement, BoxShadow, CursorStyle, FontWeight, MouseButton, RenderImage, Rgba, Role,
+    SharedString, div, img, prelude::*, rgba,
 };
 
 use crate::theme::font_family_mono;
@@ -138,6 +138,7 @@ pub fn result_row(
     icon_image: Option<Arc<RenderImage>>,
     theme: &PaletteTheme,
     on_select: RowSelectCallback,
+    on_release: RowSelectCallback,
     on_hover: RowSelectCallback,
 ) -> AnyElement {
     let item = &row.item;
@@ -331,11 +332,15 @@ pub fn result_row(
         );
     }
 
-    let select_callback = on_select.clone();
+    let select_callback = on_select;
+    let release_callback = on_release;
     let hover_callback = on_hover;
     row_div = row_div
-        .on_click(move |_, window, cx| {
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             select_callback(index, window, cx);
+        })
+        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+            release_callback(index, window, cx);
         })
         .on_mouse_move(move |_, window, cx| {
             hover_callback(index, window, cx);

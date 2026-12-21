@@ -15,7 +15,8 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use commandeer_core::palette::{
-    Command, FIND_DEBOUNCE_MS, ItemId, PaletteAction, RequestId, RequestLane,
+    Command, FIND_DEBOUNCE_MS, InlineFileResults, ItemId, PaletteAction, RequestId, RequestLane,
+    SessionId,
 };
 use commandeer_providers::{
     PreparedBookmarks, PreparedProviderSearchSnapshot, ProcessGroup, ProviderCommand,
@@ -755,6 +756,19 @@ impl ReplaceableJob for GlobalFindJob {
     }
 }
 
+pub(crate) struct InlineFileJob {
+    pub(crate) request: RequestId,
+    pub(crate) session: SessionId,
+    pub(crate) query: String,
+    pub(crate) query_revision: u64,
+}
+
+impl ReplaceableJob for InlineFileJob {
+    fn retire(self, shared: &EngineShared) {
+        shared.finish_request(self.request, RequestLane::InlineFiles);
+    }
+}
+
 pub(crate) struct SnapshotJob {
     source: SnapshotSource,
     generation: u64,
@@ -770,6 +784,7 @@ impl ReplaceableJob for SnapshotJob {
 
 pub(crate) struct SearchLanes {
     pub(crate) global_find: ReplaceableLane<GlobalFindJob>,
+    pub(crate) inline_files: ReplaceableLane<InlineFileJob>,
     pub(crate) bookmark_refresh: ReplaceableLane<SnapshotJob>,
     pub(crate) process_refresh: ReplaceableLane<SnapshotJob>,
 }
@@ -778,6 +793,7 @@ impl SearchLanes {
     pub(crate) fn new() -> Self {
         Self {
             global_find: ReplaceableLane::new(),
+            inline_files: ReplaceableLane::new(),
             bookmark_refresh: ReplaceableLane::new(),
             process_refresh: ReplaceableLane::new(),
         }
@@ -786,6 +802,8 @@ impl SearchLanes {
     pub(crate) fn start(&self, shared: &Arc<EngineShared>) {
         self.global_find
             .start(shared, "commandeer-global-find", run_global_find_job);
+        self.inline_files
+            .start(shared, "commandeer-inline-files", run_inline_file_job);
         self.bookmark_refresh.start(
             shared,
             "commandeer-bookmark-snapshot",
@@ -800,6 +818,7 @@ impl SearchLanes {
 
     pub(crate) fn stop(&self) {
         self.global_find.stop();
+        self.inline_files.stop();
         self.bookmark_refresh.stop();
         self.process_refresh.stop();
     }
@@ -924,6 +943,70 @@ fn run_global_find_job(
         let _ = shared.emit_action(PaletteAction::CompleteGlobalFind { request, result });
     }
     shared.finish_request(request, RequestLane::GlobalFind);
+}
+
+fn run_inline_file_job(
+    weak: Weak<EngineShared>,
+    job: InlineFileJob,
+    control: &LaneControl<InlineFileJob>,
+) {
+    let Some(shared) = weak.upgrade() else {
+        return;
+    };
+    let request = job.request;
+    let session = job.session;
+    let query_revision = job.query_revision;
+    let cancel = control.cancel_flag();
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if control.is_cancelled() || control.is_shutdown() {
+            return None;
+        }
+        // Adapter: index-only candidate lookup. Never Everything/walkdir.
+        let batch = match crate::inline_files::inline_file_candidates(
+            shared.services.files.as_ref(),
+            &job.query,
+            crate::inline_files::INLINE_CANDIDATE_LIMIT,
+            &cancel,
+        ) {
+            Some(Ok(batch)) => batch,
+            Some(Err(error)) => return Some(Err(error)),
+            None => {
+                return Some(Ok(InlineFileResults {
+                    query: job.query.clone(),
+                    items: Vec::new(),
+                    has_more: false,
+                }));
+            }
+        };
+        if cancel.load(Ordering::SeqCst) || control.is_shutdown() {
+            return None;
+        }
+        let explorer = shared.services.files.explorer_folder();
+        Some(Ok(crate::inline_files::rerank_inline_files(
+            &batch,
+            &job.query,
+            explorer.as_deref(),
+        )))
+    }));
+    let result = match result {
+        Ok(result) => result,
+        Err(payload) => Some(Err(format!(
+            "Provider panicked: {}",
+            panic_text(payload.as_ref())
+        ))),
+    };
+    if let Some(result) = result
+        && !cancel.load(Ordering::SeqCst)
+        && !control.is_shutdown()
+    {
+        let _ = shared.emit_action(PaletteAction::CompleteInlineFiles {
+            request,
+            session,
+            query_revision,
+            result,
+        });
+    }
+    shared.finish_request(request, RequestLane::InlineFiles);
 }
 
 // ── Provider result publication ─────────────────────────────────────────────

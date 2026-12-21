@@ -3,6 +3,7 @@
 pub mod catalog;
 pub mod engine;
 pub mod host;
+mod inline_files;
 mod search_lane;
 pub mod services;
 pub mod view_model;
@@ -23,9 +24,9 @@ pub use host::{
 };
 pub use services::{
     AppsBackend, AudioBackend, AutostartBackend, BookmarkBackend, ClipboardBackend,
-    ClipboardHandle, Clock, ConfigBackend, FileSearchBackend, HostServices, MonitorBackend,
-    PreferenceBackend, ProcessBackend, RatesBackend, ScriptBackend, ShellBackend, StoreBackend,
-    SystemClock, WindowsSettingsBackend,
+    ClipboardHandle, Clock, ConfigBackend, FileSearchBackend, HostServices, IndexedFileBatch,
+    IndexedFileCandidate, MonitorBackend, PreferenceBackend, ProcessBackend, RatesBackend,
+    ScriptBackend, ShellBackend, StoreBackend, SystemClock, WindowsSettingsBackend,
 };
 pub use view_model::{
     ActionPanelViewModel, BreadcrumbEntry, FooterViewModel, SliderViewModel, StatePanel, ViewModel,

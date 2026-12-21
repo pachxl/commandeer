@@ -20,6 +20,7 @@ use crate::{
 
 pub type IconMap = Rc<HashMap<String, Arc<RenderImage>>>;
 
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn results_list(
     rows: Arc<Vec<ViewModelRow>>,
     displays: RowDisplays,
@@ -27,6 +28,33 @@ pub fn results_list(
     theme: PaletteTheme,
     icons: IconMap,
     on_select: RowSelectCallback,
+    on_hover: RowSelectCallback,
+    scroll_handle: &UniformListScrollHandle,
+    scroll_to_selection: bool,
+) -> AnyElement {
+    results_list_with_release(
+        rows,
+        displays,
+        selected_index,
+        theme,
+        icons,
+        on_select.clone(),
+        on_select,
+        on_hover,
+        scroll_handle,
+        scroll_to_selection,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn results_list_with_release(
+    rows: Arc<Vec<ViewModelRow>>,
+    displays: RowDisplays,
+    selected_index: usize,
+    theme: PaletteTheme,
+    icons: IconMap,
+    on_select: RowSelectCallback,
+    on_release: RowSelectCallback,
     on_hover: RowSelectCallback,
     scroll_handle: &UniformListScrollHandle,
     scroll_to_selection: bool,
@@ -60,6 +88,7 @@ pub fn results_list(
                         icon_image,
                         &theme,
                         on_select.clone(),
+                        on_release.clone(),
                         on_hover.clone(),
                     )
                 })

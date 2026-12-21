@@ -54,7 +54,13 @@ impl Palette {
         let visibility = panel_visibility(features);
         let input = cx.new(|cx| {
             let mut input = TextInput::new(cx);
-            input.configure(false, ROOT_PLACEHOLDER, 15., px(20.), "Search commands");
+            input.configure(
+                false,
+                ROOT_PLACEHOLDER,
+                15.,
+                px(20.),
+                "Search apps, commands, and files",
+            );
             input
         });
         let mixer = cx.new(Mixer::new);
@@ -443,6 +449,9 @@ impl Palette {
         self.refresh_catalog_on_focus = false;
         self.paint_request_queued = false;
         self.action_panel_snapshot = None;
+        self.redraw.pointer_press = None;
+        self.redraw.root_scope_scroll = None;
+        self.redraw.restore_scope_scroll_pending = false;
         self.resize.hidden();
         self.resize_task = None;
         self.resize_task_token = None;

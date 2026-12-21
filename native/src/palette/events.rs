@@ -170,6 +170,9 @@ impl Palette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(action, PaletteAction::SetQuery { .. }) {
+            self.redraw.pointer_press = None;
+        }
         let vm = self.engine.apply_action(&mut self.state, action);
         if !self.state.action_panel.open {
             self.action_panel_snapshot = None;
