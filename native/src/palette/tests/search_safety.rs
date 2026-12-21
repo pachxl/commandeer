@@ -161,6 +161,7 @@ fn enter_before_paint_while_file_results_arrive_stays_on_painted_target(cx: &mut
                         query: "qwerty".into(),
                         items: vec![file],
                         has_more: false,
+                        best_class: None,
                     }),
                 }),
                 window,
@@ -377,6 +378,7 @@ fn dismiss_reopen_and_aba_discard_stale_inline_completions(cx: &mut TestAppConte
             ..PaletteItem::default()
         }],
         has_more: false,
+        best_class: None,
     };
     cx.update(|window, cx| {
         world.palette.update(cx, |palette, cx| {

@@ -18,8 +18,8 @@ use commandeer_core::ranking::{
     FrecencyStore, HighlightSegment, MatchClass, PreparedHighlightQuery, PreparedHighlightText,
     PreparedRootRecord, PreparedStepRecord, RankedMatch, RankingScratch, SearchRecord,
     SearchSource, build_query_results_prepared, build_query_results_prepared_subset,
-    can_narrow_ranked_query, classify_file, get_highlight_positions_prepared, highlight_segments,
-    js_trim, rank_step_items_prepared, rank_step_items_prepared_subset,
+    can_narrow_ranked_query, get_highlight_positions_prepared, highlight_segments, js_trim,
+    rank_step_items_prepared, rank_step_items_prepared_subset,
 };
 use commandeer_providers::{FeatureFlags, ProviderCommand};
 use commandeer_services::CommandOverride as StoreCommandOverride;
@@ -1337,14 +1337,8 @@ fn compute_impl(
                             .take(local_count)
                             .map(|hit| hit.class)
                             .collect();
-                        let best_file_class = results
-                            .items
-                            .first()
-                            .and_then(|item| {
-                                let path = item.icon_path.as_deref().unwrap_or_default();
-                                classify_file(&state.query, &item.label, path)
-                            })
-                            .map_or(MatchClass::Strong, |(class, _)| class);
+                        let best_file_class =
+                            results.best_class.unwrap_or(MatchClass::Strong);
                         let position = inline_file_insert_position(
                             &local_classes,
                             best_file_class,
@@ -1643,7 +1637,7 @@ mod tests {
         CommandSource, InlineFileResults, ItemId, PaletteAction, PaletteState, RootScopeKind, Step,
         StepKind, initial_state,
     };
-    use commandeer_core::ranking::FrecencyStore;
+    use commandeer_core::ranking::{FrecencyStore, MatchClass};
     use commandeer_providers::{CommandAction, ProviderCommand};
 
     fn command(id: &str, label: &str, source: CommandSource) -> ProviderCommand {
@@ -2938,6 +2932,7 @@ mod tests {
                 query: "invoice".into(),
                 items: vec![inline_file("C:/docs/April Invoice.pdf")],
                 has_more: true,
+                best_class: None,
             },
         );
         let settled = compute(
@@ -2983,6 +2978,7 @@ mod tests {
                 query: "report".into(),
                 items: vec![inline_file("C:/docs/report.pdf")],
                 has_more: true,
+                best_class: None,
             },
         );
         let merged = compute(
@@ -3013,6 +3009,54 @@ mod tests {
             vm.rows
                 .iter()
                 .any(|row| row.item.id.as_str() == "fallback:search-folder")
+        );
+    }
+
+    #[test]
+    fn view_model_uses_worker_best_class_instead_of_reclassifying_files() {
+        let catalog = Catalog::build(
+            vec![command(
+                "script:report-gen",
+                "Report Generator",
+                CommandSource::Script,
+            )],
+            1,
+        );
+        let overrides = HashMap::new();
+        let frecency = FrecencyStore::new();
+        let inline = HashMap::new();
+        let mut palette_state = state();
+        let mut cache = ViewModelCache::default();
+        palette_state.apply(PaletteAction::SetQuery {
+            query: "rprt".into(),
+        });
+        let pending = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        assert_eq!(pending.rows[0].item.id.as_str(), "script:report-gen");
+        complete_inline(
+            &mut palette_state,
+            InlineFileResults {
+                query: "rprt".into(),
+                items: vec![inline_file("C:/Docs/zzz")],
+                has_more: false,
+                best_class: Some(MatchClass::Fuzzy),
+            },
+        );
+        let arrived = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        let ids: Vec<&str> = arrived
+            .rows
+            .iter()
+            .map(|row| row.item.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["script:report-gen", "file:C:/Docs/zzz"],
+            "view model must use the worker's winning class, not reclassify"
         );
     }
 
@@ -3048,6 +3092,7 @@ mod tests {
                 query: "rprt".into(),
                 items: vec![inline_file("C:/Docs/rprt")],
                 has_more: false,
+                best_class: Some(MatchClass::Exact),
             },
         );
         let arrived = compute(
@@ -3090,6 +3135,7 @@ mod tests {
                 query: "report".into(),
                 items: vec![inline_file("C:/Docs/report")],
                 has_more: false,
+                best_class: Some(MatchClass::Exact),
             },
         );
         let arrived = compute(
@@ -3133,6 +3179,7 @@ mod tests {
                 query: "rprt".into(),
                 items: vec![inline_file("C:/Docs/rprt")],
                 has_more: false,
+                best_class: Some(MatchClass::Exact),
             },
         );
         let arrived = compute(
@@ -3173,6 +3220,7 @@ mod tests {
                 query: "alpha".into(),
                 items: vec![inline_file("C:/docs/alpha.pdf")],
                 has_more: false,
+                best_class: None,
             },
         );
         let found = compute(
@@ -3222,6 +3270,7 @@ mod tests {
                 query: "alpha".into(),
                 items: vec![inline_file("C:/docs/alpha.pdf")],
                 has_more: false,
+                best_class: None,
             },
         );
         let _ = compute(
@@ -3261,6 +3310,7 @@ mod tests {
                 query: "alpha".into(),
                 items: Vec::new(),
                 has_more: false,
+                best_class: None,
             },
         );
         let settled = compute(
@@ -3339,6 +3389,7 @@ mod tests {
                 query: "weather tomorrow".into(),
                 items: Vec::new(),
                 has_more: false,
+                best_class: None,
             },
         );
         let settled = compute(
@@ -3364,6 +3415,7 @@ mod tests {
                 query: "weather tomorrow".into(),
                 items: Vec::new(),
                 has_more: false,
+                best_class: None,
             },
         );
         let settled = compute(

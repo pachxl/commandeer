@@ -203,6 +203,7 @@ pub(crate) fn rerank_inline_files(
             query: query.to_owned(),
             items: Vec::new(),
             has_more: false,
+            best_class: None,
         };
     }
     let multiword = query.split_whitespace().nth(1).is_some();
@@ -226,6 +227,7 @@ pub(crate) fn rerank_inline_files(
             .then_with(|| right.2.total_cmp(&left.2))
             .then_with(|| left.0.cmp(&right.0))
     });
+    let best_class = scored.first().map(|(_, class, _)| *class);
     let plausible_total = scored.len();
     let selected: Vec<&IndexedFileCandidate> = scored
         .iter()
@@ -257,6 +259,7 @@ pub(crate) fn rerank_inline_files(
         items,
         has_more: plausible_total > INLINE_VISIBLE_FILES
             || (batch.truncated && plausible_total > 0),
+        best_class,
     }
 }
 
@@ -315,6 +318,24 @@ mod tests {
             "file:C:/Explorer/deep/report.pdf"
         );
         assert_eq!(result.items[2].sublabel.as_deref(), Some("elsewhere"));
+    }
+
+    #[test]
+    fn rerank_returns_the_winning_class_with_results() {
+        let batch = IndexedFileBatch {
+            items: vec![
+                candidate("C:/work/zzz-report.txt"),
+                candidate("C:/work/report.pdf"),
+            ],
+            truncated: false,
+        };
+        let exact = rerank_inline_files(&batch, "report.pdf", None);
+        assert_eq!(exact.best_class, Some(MatchClass::Exact));
+        let prefix = rerank_inline_files(&batch, "repo", None);
+        assert_eq!(prefix.best_class, Some(MatchClass::Prefix));
+        let empty = rerank_inline_files(&batch, "zzzzzz", None);
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.best_class, None);
     }
 
     #[test]

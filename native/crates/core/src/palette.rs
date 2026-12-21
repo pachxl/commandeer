@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::ranking::{js_trim, js_trim_start};
+use crate::ranking::{MatchClass, js_trim, js_trim_start};
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -1213,6 +1213,9 @@ pub struct InlineFileResults {
     pub items: Vec<PaletteItem>,
     /// More plausible matches exist beyond the inline cap.
     pub has_more: bool,
+    /// Winning match class among the returned file rows, computed on the
+    /// worker lane so the UI view model does not reclassify files.
+    pub best_class: Option<MatchClass>,
 }
 
 /// Coherent snapshot of the highlighted row at activation time.
@@ -6984,6 +6987,7 @@ mod tests {
             query: "alpha".into(),
             items: vec![item("file:C:/stale.txt", "stale.txt")],
             has_more: false,
+            best_class: None,
         };
         state.apply(PaletteAction::CompleteInlineFiles {
             request: request_a.0,
@@ -7012,6 +7016,7 @@ mod tests {
             query: "alpha".into(),
             items: vec![item("file:C:/fresh.txt", "fresh.txt")],
             has_more: false,
+            best_class: None,
         };
         let effect_before = state.async_result_revision;
         state.apply(PaletteAction::CompleteInlineFiles {
@@ -7046,6 +7051,7 @@ mod tests {
                 query: "gamma".into(),
                 items: vec![item("file:C:/late.txt", "late.txt")],
                 has_more: false,
+                best_class: None,
             }),
         });
         assert!(state.inline_files.is_none());
@@ -7063,6 +7069,7 @@ mod tests {
             query: "report".into(),
             items: vec![item("file:C:/report.txt", "report.txt")],
             has_more: true,
+            best_class: None,
         };
         let request = state.requests.inline_files.as_ref().unwrap().id;
         state.apply(PaletteAction::CompleteInlineFiles {

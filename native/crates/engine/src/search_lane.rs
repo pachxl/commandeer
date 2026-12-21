@@ -975,6 +975,7 @@ fn run_inline_file_job(
                     query: job.query.clone(),
                     items: Vec::new(),
                     has_more: false,
+                    best_class: None,
                 }));
             }
         };
