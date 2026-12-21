@@ -328,24 +328,11 @@ fn bulk_seed_new_schema(db: &Path, paths: &[String]) {
                     }
                     current.push(ch);
                 } else if let Some(start) = token_start.take() {
-                    if !current.is_empty() {
-                        if let Some(existing) = words.iter_mut().find(|(w, _)| *w == current) {
-                            existing.1 |= start == 0;
-                        } else {
-                            words.push((current.clone(), start == 0));
-                        }
-                        current.clear();
-                    }
+                    push_word(&mut words, std::mem::take(&mut current), start == 0);
                 }
             }
             if let Some(start) = token_start {
-                if !current.is_empty() {
-                    if let Some(existing) = words.iter_mut().find(|(w, _)| *w == current) {
-                        existing.1 |= start == 0;
-                    } else {
-                        words.push((current.clone(), start == 0));
-                    }
-                }
+                push_word(&mut words, current, start == 0);
             }
             let joined = words
                 .iter()
@@ -778,4 +765,11 @@ fn measure_old_vs_new_schema_db_size_for_100k_paths() {
         baseline_mem.0, mem_with_index.0, mem_with_index.1
     );
     assert!(old_bytes > 0 && new_bytes > 0);
+}
+
+fn push_word(words: &mut Vec<(String, bool)>, word: String, at_start: bool) {
+    match words.iter_mut().find(|(existing, _)| *existing == word) {
+        Some(existing) => existing.1 |= at_start,
+        None => words.push((word, at_start)),
+    }
 }
