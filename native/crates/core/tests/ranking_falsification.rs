@@ -159,15 +159,15 @@ fn unicode_and_symbol_labels_rank_without_panics_or_missed_matches() {
     // Diacritic-folded strong matches cross the accent boundary in both directions.
     assert_eq!(
         class_of(&records, "cafe", "cafe-accent"),
-        Some(MatchClass::Strong)
+        Some(MatchClass::Prefix)
     );
     assert_eq!(
         class_of(&records, "café", "cafe-ascii"),
-        Some(MatchClass::Strong)
+        Some(MatchClass::Prefix)
     );
     assert_eq!(
         class_of(&records, "istanbul", "istanbul"),
-        Some(MatchClass::Strong)
+        Some(MatchClass::Prefix)
     );
     assert_eq!(
         class_of(&records, "straße", "eszett"),
@@ -177,12 +177,12 @@ fn unicode_and_symbol_labels_rank_without_panics_or_missed_matches() {
     // Camel-case word and acronym boundaries.
     assert_eq!(
         class_of(&records, "http", "camel"),
-        Some(MatchClass::Strong)
+        Some(MatchClass::Prefix)
     );
-    assert_eq!(class_of(&records, "gh", "camel"), Some(MatchClass::Strong));
+    assert_eq!(class_of(&records, "gh", "camel"), Some(MatchClass::Prefix));
     assert_eq!(
         class_of(&records, "response", "camel"),
-        Some(MatchClass::Strong)
+        Some(MatchClass::Prefix)
     );
 
     // Empty/whitespace queries list every record, 1-char queries only matches.
@@ -284,14 +284,14 @@ fn prefilter_matches_fields_aliases_and_typography() {
     assert_eq!(find("zebra", "empty-alias"), None);
 
     // Unicode query vs ASCII record and ASCII query vs Unicode record.
-    assert_eq!(find("café", "ascii-e"), Some(MatchClass::Strong));
-    assert_eq!(find("cafe", "accented-e"), Some(MatchClass::Strong));
-    assert_eq!(find("eclair", "accented-e"), Some(MatchClass::Strong));
-    assert_eq!(find("éclair", "ascii-e"), Some(MatchClass::Strong));
+    assert_eq!(find("café", "ascii-e"), Some(MatchClass::Prefix));
+    assert_eq!(find("cafe", "accented-e"), Some(MatchClass::Prefix));
+    assert_eq!(find("eclair", "accented-e"), Some(MatchClass::Prefix));
+    assert_eq!(find("éclair", "ascii-e"), Some(MatchClass::Prefix));
     // ß folds to s in the word index, and fzf normalizes it the same way.
     assert_eq!(find("ß", "eszett"), Some(MatchClass::Strong));
     assert_eq!(find("ss", "eszett"), Some(MatchClass::Fuzzy));
-    assert_eq!(find("strase", "eszett"), Some(MatchClass::Strong));
+    assert_eq!(find("strase", "eszett"), Some(MatchClass::Prefix));
 
     // Typo pass bypasses the character mask (the missing letter is absent).
     assert_eq!(find("stean", "steam"), Some(MatchClass::Typo));
