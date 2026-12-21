@@ -17,7 +17,7 @@ use crate::{
         SliderChangeCallback, StateKind, action_panel, breadcrumb, confirm_overlay, detail_pane,
         footer, hud,
         layout::{GRID_COLUMNS, scaled_px as px},
-        results_grid, results_list, search_bar, slider_input, state_panel, toasts,
+        search_bar, slider_input, state_panel, toasts,
     },
 };
 
@@ -173,7 +173,15 @@ impl gpui::Render for Palette {
                 let weak = weak.clone();
                 Rc::new(move |index, window, cx| {
                     let _ = weak.update(cx, |palette, cx| {
-                        palette.on_row_click(index, window, cx);
+                        palette.on_row_press(index, window, cx);
+                    });
+                })
+            };
+            let on_release: RowSelectCallback = {
+                let weak = weak.clone();
+                Rc::new(move |index, window, cx| {
+                    let _ = weak.update(cx, |palette, cx| {
+                        palette.on_row_release(index, window, cx);
                     });
                 })
             };
@@ -186,7 +194,7 @@ impl gpui::Render for Palette {
                 })
             };
             let list_element = if vm.is_grid_step {
-                results_grid(
+                crate::views::results_grid_with_release(
                     &theme,
                     &vm.rows,
                     &displays,
@@ -194,18 +202,20 @@ impl gpui::Render for Palette {
                     columns,
                     &icons,
                     on_select,
+                    on_release,
                     on_hover,
                     &self.grid_scroll,
                     scroll_to_selection,
                 )
             } else {
-                results_list(
+                crate::views::results_list_with_release(
                     Arc::clone(&vm.rows),
                     displays,
                     vm.selected_index,
                     theme,
                     icons,
                     on_select,
+                    on_release,
                     on_hover,
                     &self.list_scroll,
                     scroll_to_selection,

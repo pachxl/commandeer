@@ -67,6 +67,7 @@ fn replaceable_lane(lane: RequestLane) -> bool {
         RequestLane::StepLoad
             | RequestLane::FolderLoad
             | RequestLane::GlobalFind
+            | RequestLane::InlineFiles
             | RequestLane::ProviderSearch
             | RequestLane::SliderLoad
     )
@@ -709,6 +710,7 @@ impl Engine {
         self.shared.inline_poller.set_visible(false);
         self.shared.snapshots.set_visible(false);
         self.shared.cancel_snapshot_refreshes();
+        self.shared.search_lanes.inline_files.cancel_all();
     }
 
     pub fn apply_action(&self, state: &mut PaletteState, action: PaletteAction) -> ViewModel {
@@ -999,6 +1001,7 @@ impl EngineShared {
             self.clear_provider_results();
         }
         let provider_results = self.provider_results();
+        let explorer_folder = self.services.files.explorer_folder();
         let mut cache = self.view_cache.lock().unwrap_or_else(|e| e.into_inner());
         compute_with_revisions(
             ViewModelInput {
@@ -1012,6 +1015,7 @@ impl EngineShared {
                 features,
                 live_preview: live_preview.as_ref(),
                 provider_results,
+                explorer_folder: explorer_folder.as_deref(),
             },
             revisions,
             &mut cache,
@@ -1648,6 +1652,14 @@ impl EngineShared {
             state.view_generation = state.view_generation.wrapping_add(1);
             vm = self.view_model(state);
         }
+        if let Some(anchor) = state.selection_anchor.take()
+            && let Some(index) = vm.rows.iter().position(|row| row.item.id == anchor)
+            && (state.selected_index != index || vm.selected_index != index)
+        {
+            state.selected_index = index;
+            state.view_generation = state.view_generation.wrapping_add(1);
+            vm = self.view_model(state);
+        }
         let vm = self.observe_with_vm(state, vm);
         if let Some(query) = searched_query {
             self.refresh_after_provider_query(&query);
@@ -1733,6 +1745,7 @@ impl EngineShared {
                 self.inline_poller.set_visible(false);
                 self.snapshots.set_visible(false);
                 self.cancel_snapshot_refreshes();
+                self.search_lanes.inline_files.cancel_all();
                 self.emit_ui_request(|reply| UiRequest::HidePalette { reply });
             }
             Effect::LoadStepItems {
@@ -1799,6 +1812,23 @@ impl EngineShared {
                     .global_find
                     .enqueue(crate::search_lane::GlobalFindJob { request, query }, flag);
             }
+            Effect::LoadInlineFiles {
+                request,
+                session,
+                query,
+                query_revision,
+            } => {
+                let flag = self.request_flag(request, RequestLane::InlineFiles);
+                let _ = self.search_lanes.inline_files.enqueue(
+                    crate::search_lane::InlineFileJob {
+                        request,
+                        session,
+                        query,
+                        query_revision,
+                    },
+                    flag,
+                );
+            }
             Effect::SearchProviders {
                 request,
                 session: _,
@@ -1849,8 +1879,10 @@ impl EngineShared {
             }
             Effect::CancelRequest { request, lane } => {
                 self.cancel_request(request);
-                if lane == RequestLane::GlobalFind {
-                    self.search_lanes.global_find.wake();
+                match lane {
+                    RequestLane::GlobalFind => self.search_lanes.global_find.wake(),
+                    RequestLane::InlineFiles => self.search_lanes.inline_files.wake(),
+                    _ => {}
                 }
             }
             Effect::StepExited { step_instance, .. } => {
@@ -2437,17 +2469,6 @@ impl EngineShared {
         }
 
         let id = item.id.as_str().to_owned();
-        if let Some(token) = id.strip_prefix("at:") {
-            let value = match &item.data {
-                commandeer_core::palette::ItemPayload::AtPrefix(token)
-                | commandeer_core::palette::ItemPayload::Text(token) => token.clone(),
-                _ => token.to_owned(),
-            };
-            let _ = self.emit_action(PaletteAction::SetQuery {
-                query: format!("{value} "),
-            });
-            return;
-        }
         if id == "calc:result" || id == "time:result" {
             let text = match &item.data {
                 commandeer_core::palette::ItemPayload::Text(text) => text.clone(),

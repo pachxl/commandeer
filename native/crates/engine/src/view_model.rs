@@ -7,10 +7,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use commandeer_core::palette::{
-    AT_PREFIXES, ActionItem, CacheKey, Command, CommandSource, ItemId, ItemPayload, LivePreview,
-    MAX_VISIBLE_ITEMS, PaletteItem, PaletteState, PendingConfirmation, SETTINGS_COMMAND_ID,
-    SessionId, StepId, StepInstanceId, StepKind, VOLUME_MIXER_COMMAND_ID, build_fallback_items,
-    command_to_item,
+    ActionItem, CacheKey, Command, CommandSource, FALLBACK_SEARCH_FOLDER_ID, ItemId, ItemPayload,
+    LivePreview, MAX_VISIBLE_ITEMS, PaletteItem, PaletteState, PendingConfirmation,
+    SETTINGS_COMMAND_ID, SessionId, StepId, StepInstanceId, StepKind, VOLUME_MIXER_COMMAND_ID,
+    build_root_fallback_items, command_to_item, query_has_file_intent, search_folder_item,
+    show_all_files_item,
 };
 use commandeer_core::perf::{self, Mark};
 use commandeer_core::ranking::{
@@ -24,6 +25,7 @@ use commandeer_providers::{FeatureFlags, ProviderCommand};
 use commandeer_services::CommandOverride as StoreCommandOverride;
 
 use crate::catalog::Catalog;
+use crate::inline_files::inline_file_insert_position;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatePanel {
@@ -120,6 +122,8 @@ pub struct ViewModelInput<'a> {
     pub features: FeatureFlags,
     pub live_preview: Option<&'a LivePreview>,
     pub provider_results: Arc<Vec<Arc<ProviderCommand>>>,
+    /// Folder captured from the foreground File Explorer window, when any.
+    pub explorer_folder: Option<&'a str>,
 }
 
 /// Explicit content revisions supplied by the engine. Direct callers use
@@ -139,6 +143,7 @@ pub struct ViewModelCache {
     provider: ProviderCache,
     ranked: Option<RankedCache>,
     base_rows: Option<BaseRowsCache>,
+    root_display: Option<RootDisplayCache>,
     rows: Option<RowsOverlayCache>,
     scratch: RankingScratch,
     next_revision: u64,
@@ -269,16 +274,28 @@ struct RankedCache {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BaseRowsKey {
     Empty,
-    Ranked(u64),
+    RankedStep(u64),
+    Ranked {
+        rank_revision: u64,
+        inline_revision: u64,
+        inline_pending: bool,
+        explorer: Option<String>,
+    },
     RootBrowse(u64),
     Find(u64),
-    Suggest(String),
     Web(String),
 }
 
 struct BaseRowsCache {
     key: BaseRowsKey,
     highlight_query: String,
+    rows: Arc<Vec<ViewModelRow>>,
+}
+
+struct RootDisplayCache {
+    session: SessionId,
+    query: String,
+    async_result_revision: u64,
     rows: Arc<Vec<ViewModelRow>>,
 }
 
@@ -644,6 +661,23 @@ fn store_base_rows(
     highlight_query: &str,
     items: Vec<PaletteItem>,
 ) -> Arc<Vec<ViewModelRow>> {
+    if let Some(cached) = cache.base_rows.as_ref()
+        && cached.highlight_query == highlight_query
+        && cached.rows.len() == items.len()
+        && cached
+            .rows
+            .iter()
+            .zip(items.iter())
+            .all(|(row, item)| &row.item == item)
+    {
+        let rows = Arc::clone(&cached.rows);
+        cache.base_rows = Some(BaseRowsCache {
+            key,
+            highlight_query: highlight_query.to_owned(),
+            rows: Arc::clone(&rows),
+        });
+        return rows;
+    }
     let prepared_query = PreparedHighlightQuery::new(highlight_query);
     let rows = build_base_rows(items, &prepared_query, &mut cache.scratch);
     cache.base_rows = Some(BaseRowsCache {
@@ -820,6 +854,84 @@ fn same_non_query_key(previous: &RankKey, probe: &RankProbe<'_>) -> bool {
         && previous.frecency_revision == probe.frecency_revision
 }
 
+/// Preserve the selected row's identity and position when late provider/file
+/// results arrive. New rows are placed below the selected row; existing row
+/// order is kept while their content refreshes from the fresh ranking.
+fn stabilize_root_items(
+    cache: &ViewModelCache,
+    session: SessionId,
+    state: &PaletteState,
+    fresh_items: Vec<PaletteItem>,
+) -> Vec<PaletteItem> {
+    let Some(old_rows) = cache
+        .root_display
+        .as_ref()
+        .filter(|display| display.session == session && display.query == state.query)
+        .map(|display| &display.rows)
+    else {
+        return fresh_items;
+    };
+    if old_rows.is_empty() {
+        return fresh_items;
+    }
+    let selected_index = state.selected_index.min(old_rows.len() - 1);
+    let selected_row = &old_rows[selected_index];
+    let selected_is_fallback = selected_row.item.id.as_str().starts_with("fallback:");
+    if !state.user_interacted {
+        if selected_is_fallback {
+            // Untouched fallback rows at row 0 may be replaced by real results.
+            return fresh_items;
+        }
+        let async_changed = cache
+            .root_display
+            .as_ref()
+            .is_some_and(|display| display.async_result_revision != state.async_result_revision);
+        if !async_changed {
+            // Explicit ranking changes (pin, alias, frecency) still apply
+            // before any user interaction or late async result.
+            return fresh_items;
+        }
+    }
+    let selected_id = &selected_row.item.id;
+    let old_ids: HashSet<&str> = old_rows.iter().map(|row| row.item.id.as_str()).collect();
+    let mut fresh_by_id: HashMap<&str, &PaletteItem> = HashMap::new();
+    for item in &fresh_items {
+        fresh_by_id.entry(item.id.as_str()).or_insert(item);
+    }
+    let mut merged: Vec<PaletteItem> = Vec::new();
+    let mut selected_pos: Option<usize> = None;
+    for (old_index, row) in old_rows.iter().enumerate() {
+        let old = &row.item;
+        if &old.id == selected_id {
+            selected_pos = Some(merged.len());
+        }
+        if let Some(updated) = fresh_by_id.get(old.id.as_str()) {
+            merged.push((*updated).clone());
+        } else if old_index <= selected_index || &old.id == selected_id {
+            // Keep rows above the selection in place (and the selected row
+            // itself) even when a late result replaced the fallback set, so
+            // the selected row keeps both identity and on-screen position.
+            merged.push(old.clone());
+        }
+    }
+    let selected_pos = selected_pos.unwrap_or(0);
+    let mut new_items: Vec<PaletteItem> = Vec::new();
+    let mut seen_new: HashSet<&str> = HashSet::new();
+    for item in &fresh_items {
+        if old_ids.contains(item.id.as_str()) || !seen_new.insert(item.id.as_str()) {
+            continue;
+        }
+        new_items.push(item.clone());
+    }
+    let desired = fresh_items
+        .iter()
+        .position(|item| !old_ids.contains(item.id.as_str()))
+        .unwrap_or(merged.len());
+    let insert_at = desired.max(selected_pos + 1).min(merged.len());
+    merged.splice(insert_at..insert_at, new_items);
+    merged
+}
+
 fn sorted_match_indices(ranked: &RankedCache) -> Vec<usize> {
     let mut indices: Vec<usize> = ranked.matches.iter().map(|matched| matched.index).collect();
     indices.sort_unstable();
@@ -906,31 +1018,6 @@ fn compute_impl(
             rows
         } else {
             store_base_rows(cache, key, &highlight_query, Vec::new())
-        }
-    } else if at.at_suggest_mode {
-        let prefix = at.at_token.as_deref().unwrap_or("@");
-        total_matches = AT_PREFIXES
-            .iter()
-            .filter(|prefix_item| prefix_item.token.starts_with(prefix))
-            .count();
-        let key = BaseRowsKey::Suggest(prefix.to_owned());
-        if let Some(rows) = base_rows_fresh(cache, &key, &highlight_query) {
-            rows
-        } else {
-            let items = AT_PREFIXES
-                .iter()
-                .filter(|prefix_item| prefix_item.token.starts_with(prefix))
-                .map(|prefix_item| PaletteItem {
-                    id: format!("at:{}", prefix_item.token).into(),
-                    label: prefix_item.token.to_owned(),
-                    sublabel: Some(prefix_item.description.to_owned()),
-                    icon: prefix_item.icon.to_owned(),
-                    data: ItemPayload::AtPrefix(prefix_item.token.to_owned()),
-                    action_label: Some("Use".into()),
-                    ..PaletteItem::default()
-                })
-                .collect();
-            store_base_rows(cache, key, &highlight_query, items)
         }
     } else if at.web_mode {
         total_matches = usize::from(!at.web_query.is_empty());
@@ -1054,7 +1141,7 @@ fn compute_impl(
             (ranked.revision, ranked.total_matches)
         };
         total_matches = total;
-        let key = BaseRowsKey::Ranked(rank_revision);
+        let key = BaseRowsKey::RankedStep(rank_revision);
         if let Some(rows) = base_rows_fresh(cache, &key, &highlight_query) {
             rows
         } else {
@@ -1133,11 +1220,7 @@ fn compute_impl(
                 perf::mark(Mark::RankEnd, scanned as i64, ranked.len() as i64);
                 ranked
             };
-            let total = if matches.is_empty() {
-                build_fallback_items(&state.query).len()
-            } else {
-                matches.len()
-            };
+            let total = matches.len();
             let revision = next_revision(cache);
             cache.ranked = Some(RankedCache {
                 key: RankKey {
@@ -1154,30 +1237,33 @@ fn compute_impl(
                 total_matches: total,
             });
         }
-        let (rank_revision, total) = {
-            let ranked = cache.ranked.as_ref().expect("ranked cache populated");
-            (ranked.revision, ranked.total_matches)
+        let rank_revision = cache
+            .ranked
+            .as_ref()
+            .expect("ranked cache populated")
+            .revision;
+        let explorer_folder = input.explorer_folder.filter(|folder| !folder.is_empty());
+        let key = BaseRowsKey::Ranked {
+            rank_revision,
+            inline_revision: state.inline_revision,
+            inline_pending: state.inline_pending(),
+            explorer: explorer_folder.map(str::to_owned),
         };
-        total_matches = total;
-        let key = BaseRowsKey::Ranked(rank_revision);
-        if let Some(rows) = base_rows_fresh(cache, &key, &highlight_query) {
+        let base_rows = if let Some(rows) = base_rows_fresh(cache, &key, &highlight_query) {
             rows
         } else {
-            let items = {
+            let fresh_items: Vec<PaletteItem> = {
                 let ranked = cache.ranked.as_ref().expect("ranked cache populated");
-                if ranked.matches.is_empty() {
-                    build_fallback_items(&state.query)
-                        .into_iter()
-                        .take(MAX_VISIBLE_ITEMS)
-                        .collect()
+                let static_items = &cache
+                    .catalog
+                    .as_ref()
+                    .expect("catalog cache populated")
+                    .flat_items;
+                let static_len = static_items.len();
+                let dynamic_items = &cache.provider.items;
+                let local_matches: Vec<PaletteItem> = if ranked.matches.is_empty() {
+                    Vec::new()
                 } else {
-                    let static_items = &cache
-                        .catalog
-                        .as_ref()
-                        .expect("catalog cache populated")
-                        .flat_items;
-                    let static_len = static_items.len();
-                    let dynamic_items = &cache.provider.items;
                     ranked
                         .matches
                         .iter()
@@ -1190,10 +1276,70 @@ fn compute_impl(
                             }
                         })
                         .collect()
+                };
+                let local_count = local_matches.len();
+                let files_first = state.inline_pending()
+                    || query_has_file_intent(&state.query)
+                    || state.user_interacted;
+                let mut items = if local_count == 0 {
+                    build_root_fallback_items(&state.query, files_first, explorer_folder.is_some())
+                } else {
+                    local_matches
+                };
+                let inline_results = state
+                    .inline_files
+                    .as_ref()
+                    .filter(|results| results.query == state.query && !results.items.is_empty());
+                if let Some(results) = inline_results {
+                    let mut file_rows: Vec<PaletteItem> = results.items.clone();
+                    if results.has_more {
+                        file_rows.push(show_all_files_item(&state.query));
+                    }
+                    if local_count == 0 && !state.user_interacted {
+                        // Untouched fallback rows at row 0 may be replaced by
+                        // real file results before any interaction.
+                        let mut replacement = file_rows;
+                        if explorer_folder.is_some() {
+                            replacement.push(search_folder_item(&state.query));
+                        }
+                        items = replacement;
+                    } else {
+                        let position = inline_file_insert_position(
+                            local_count,
+                            state.selected_index,
+                            state.user_interacted,
+                        )
+                        .min(items.len());
+                        items.splice(position..position, file_rows);
+                        if explorer_folder.is_some()
+                            && !items
+                                .iter()
+                                .any(|item| item.id.as_str() == FALLBACK_SEARCH_FOLDER_ID)
+                        {
+                            items.push(search_folder_item(&state.query));
+                        }
+                    }
+                } else if local_count > 0
+                    && explorer_folder.is_some()
+                    && !items
+                        .iter()
+                        .any(|item| item.id.as_str() == FALLBACK_SEARCH_FOLDER_ID)
+                {
+                    items.push(search_folder_item(&state.query));
                 }
+                items
             };
+            let items = stabilize_root_items(cache, session, state, fresh_items);
             store_base_rows(cache, key, &highlight_query, items)
-        }
+        };
+        total_matches = base_rows.len();
+        cache.root_display = Some(RootDisplayCache {
+            session,
+            query: state.query.clone(),
+            async_result_revision: state.async_result_revision,
+            rows: Arc::clone(&base_rows),
+        });
+        base_rows
     } else {
         let browse_revision = ensure_root_browse(
             cache,
@@ -1348,7 +1494,7 @@ fn compute_impl(
             "Nothing here yet".to_string()
         };
         let message = if !state.query.is_empty() {
-            "Try fewer words, or use @find for files.".to_string()
+            "Try fewer words, or search files instead.".to_string()
         } else {
             "Add an item or go back to choose another command.".to_string()
         };
@@ -1449,7 +1595,8 @@ pub fn file_item_record(item: &PaletteItem) -> SearchRecord {
 mod tests {
     use super::*;
     use commandeer_core::palette::{
-        CommandSource, PaletteAction, PaletteState, Step, StepKind, initial_state,
+        CommandSource, InlineFileResults, PaletteAction, PaletteState, Step, StepKind,
+        initial_state,
     };
     use commandeer_core::ranking::FrecencyStore;
     use commandeer_providers::{CommandAction, ProviderCommand};
@@ -1482,6 +1629,7 @@ mod tests {
             features: FeatureFlags::default(),
             live_preview: None,
             provider_results: Arc::new(Vec::new()),
+            explorer_folder: None,
         }
     }
 
@@ -1677,13 +1825,16 @@ mod tests {
             &mut cache,
         );
         let ids: Vec<&str> = vm.rows.iter().map(|row| row.item.id.as_str()).collect();
+        // Inline file lookup is pending for this eligible root query, so the
+        // safe file affordance leads and web search never sits at row 0.
         assert_eq!(
             ids,
-            vec!["fallback:web", "fallback:files", "fallback:github"]
+            vec!["fallback:files", "fallback:web", "fallback:github"]
         );
-        assert_eq!(vm.rows[0].item.label, "Search the web for “zzzz”");
-        assert!(vm.rows[0].item.sublabel.is_none());
-        assert_eq!(vm.rows[1].item.action_label.as_deref(), Some("Search"));
+        assert_eq!(vm.rows[0].item.label, "Search files for “zzzz”");
+        assert_eq!(vm.rows[0].item.action_label.as_deref(), Some("Search"));
+        assert_eq!(vm.rows[1].item.label, "Search the web for “zzzz”");
+        assert!(vm.rows[1].item.sublabel.is_none());
     }
 
     #[test]
@@ -1695,16 +1846,22 @@ mod tests {
         let mut state = state();
         let mut cache = ViewModelCache::default();
 
-        // @ suggestions
+        // Partial or unknown '@' text is ordinary literal search: no
+        // suggestion rows, normal fallback handling.
         state.apply(PaletteAction::SetQuery { query: "@".into() });
         let vm = compute(
             input(&state, &catalog, &overrides, &frecency, &inline),
             &mut cache,
         );
-        assert_eq!(vm.rows.len(), AT_PREFIXES.len());
-        assert_eq!(vm.rows[0].item.id.as_str(), "at:@find");
-        assert_eq!(vm.rows[0].item.action_label.as_deref(), Some("Use"));
-        assert_eq!(vm.highlight_query, "");
+        assert_eq!(vm.rows[0].item.id.as_str(), "fallback:web");
+        assert!(
+            vm.rows
+                .iter()
+                .all(|row| !row.item.id.as_str().starts_with("at:"))
+        );
+        assert_eq!(vm.highlight_query, "@");
+        // "@" has fewer than three useful characters, so no inline file
+        // lookup is pending and settled browser fallback may lead.
 
         // @web row / empty
         state.apply(PaletteAction::SetQuery {
@@ -1865,7 +2022,7 @@ mod tests {
             input(&state, &catalog, &overrides, &frecency, &inline),
             &mut cache,
         );
-        assert_eq!(vm.rows[0].item.id.as_str(), "fallback:web");
+        assert_eq!(vm.rows[0].item.id.as_str(), "fallback:files");
     }
 
     #[test]
@@ -1953,7 +2110,7 @@ mod tests {
         );
         let empty = vm.empty.as_ref().unwrap();
         assert_eq!(empty.title, "No commands matching “nope”");
-        assert_eq!(empty.message, "Try fewer words, or use @find for files.");
+        assert_eq!(empty.message, "Try fewer words, or search files instead.");
 
         // Error panel wins while error present.
         state.apply(PaletteAction::SetError {
@@ -2681,5 +2838,268 @@ mod tests {
             assert_eq!(cached.selected_index, fresh.selected_index);
             assert_eq!(cached.footer, fresh.footer);
         }
+    }
+
+    fn complete_inline(state: &mut PaletteState, result: InlineFileResults) {
+        let active = state
+            .requests
+            .inline_files
+            .as_ref()
+            .expect("inline request active");
+        let request = active.id;
+        let session = state.session_id;
+        let query_revision = state.query_revision;
+        state.apply(PaletteAction::CompleteInlineFiles {
+            request,
+            session,
+            query_revision,
+            result: Ok(result),
+        });
+    }
+
+    fn inline_file(path: &str) -> PaletteItem {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        PaletteItem {
+            id: format!("file:{path}").into(),
+            label: name.to_owned(),
+            icon: "file".into(),
+            icon_path: Some(path.to_owned()),
+            action_label: Some("Open".into()),
+            source: Some(CommandSource::File),
+            data: ItemPayload::Text(path.to_owned()),
+            ..PaletteItem::default()
+        }
+    }
+
+    #[test]
+    fn inline_files_replace_untouched_fallback_and_merge_below_local_results() {
+        let catalog = Catalog::build(Vec::new(), 1);
+        let overrides = HashMap::new();
+        let frecency = FrecencyStore::new();
+        let inline = HashMap::new();
+        let mut palette_state = state();
+        let mut cache = ViewModelCache::default();
+        palette_state.apply(PaletteAction::SetQuery {
+            query: "invoice".into(),
+        });
+        let pending = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        assert_eq!(pending.rows[0].item.id.as_str(), "fallback:files");
+        complete_inline(
+            &mut palette_state,
+            InlineFileResults {
+                query: "invoice".into(),
+                items: vec![inline_file("C:/docs/April Invoice.pdf")],
+                has_more: true,
+            },
+        );
+        let settled = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        let ids: Vec<&str> = settled
+            .rows
+            .iter()
+            .map(|row| row.item.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["file:C:/docs/April Invoice.pdf", "fallback:show-all-files"]
+        );
+        assert!(
+            settled
+                .rows
+                .iter()
+                .all(|row| row.item.id.as_str() != "fallback:web")
+        );
+
+        // Local matches stay ahead of inline files; arriving files do not rerank.
+        let mut report_a = command("script:report-a", "Report Alpha", CommandSource::Script);
+        report_a.description = Some("synthetic".into());
+        let report_b = command("script:report-b", "Report Beta", CommandSource::Script);
+        let catalog = Catalog::build(vec![report_a, report_b], 1);
+        let mut palette_state = state();
+        let mut cache = ViewModelCache::default();
+        palette_state.apply(PaletteAction::SetQuery {
+            query: "report".into(),
+        });
+        let initial = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        assert_eq!(initial.rows.len(), 2);
+        palette_state.apply(PaletteAction::SetSelection { index: 1 });
+        let rank_before = perf::count(Mark::RankStart);
+        complete_inline(
+            &mut palette_state,
+            InlineFileResults {
+                query: "report".into(),
+                items: vec![inline_file("C:/docs/report.pdf")],
+                has_more: true,
+            },
+        );
+        let merged = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        assert_eq!(perf::count(Mark::RankStart), rank_before);
+        let ids: Vec<&str> = merged.rows.iter().map(|row| row.item.id.as_str()).collect();
+        assert_eq!(ids[0], "script:report-a");
+        assert_eq!(ids[1], "script:report-b");
+        assert_eq!(ids[2], "file:C:/docs/report.pdf");
+        assert_eq!(ids[3], "fallback:show-all-files");
+        assert_eq!(merged.selected_index, 1);
+        assert_eq!(
+            merged.selected_item.as_ref().map(|item| item.id.as_str()),
+            Some("script:report-b")
+        );
+
+        // Explorer folder context adds the dedicated folder scope row.
+        let vm = compute(
+            ViewModelInput {
+                explorer_folder: Some("C:/Explorer"),
+                ..input(&palette_state, &catalog, &overrides, &frecency, &inline)
+            },
+            &mut cache,
+        );
+        assert!(
+            vm.rows
+                .iter()
+                .any(|row| row.item.id.as_str() == "fallback:search-folder")
+        );
+    }
+
+    #[test]
+    fn late_results_preserve_selected_identity_and_position() {
+        let catalog = Catalog::build(Vec::new(), 1);
+        let overrides = HashMap::new();
+        let frecency = FrecencyStore::new();
+        let inline = HashMap::new();
+        let mut palette_state = state();
+        let mut cache = ViewModelCache::default();
+        palette_state.apply(PaletteAction::SetQuery {
+            query: "rhino".into(),
+        });
+        palette_state.provider_commands = Arc::new(vec![Arc::new(
+            ProviderCommand::new("bookmark:one", "Rhino One", "bookmark").to_core_command(),
+        )]);
+        let first = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        assert_eq!(first.rows[0].item.id.as_str(), "bookmark:one");
+        palette_state.apply(PaletteAction::SetSelection { index: 0 });
+        // Late provider result would rank above the selected row.
+        palette_state.provider_commands = Arc::new(vec![
+            Arc::new(
+                ProviderCommand::new("bookmark:two", "Rhino Two", "bookmark").to_core_command(),
+            ),
+            Arc::new(
+                ProviderCommand::new("bookmark:one", "Rhino One", "bookmark").to_core_command(),
+            ),
+        ]);
+        palette_state.async_result_revision = palette_state.async_result_revision.wrapping_add(1);
+        let late = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        assert_eq!(late.rows[0].item.id.as_str(), "bookmark:one");
+        assert_eq!(late.rows[1].item.id.as_str(), "bookmark:two");
+        assert_eq!(late.selected_index, 0);
+        assert_eq!(
+            late.selected_item.as_ref().map(|item| item.id.as_str()),
+            Some("bookmark:one")
+        );
+
+        // While the inline lookup is pending, an untouched fallback order
+        // settles to web first; after navigation the old row stays put.
+        let mut untouched = state();
+        let mut untouched_cache = ViewModelCache::default();
+        untouched.apply(PaletteAction::SetQuery {
+            query: "weather tomorrow".into(),
+        });
+        let pending = compute(
+            input(&untouched, &catalog, &overrides, &frecency, &inline),
+            &mut untouched_cache,
+        );
+        assert_eq!(pending.rows[0].item.id.as_str(), "fallback:files");
+        complete_inline(
+            &mut untouched,
+            InlineFileResults {
+                query: "weather tomorrow".into(),
+                items: Vec::new(),
+                has_more: false,
+            },
+        );
+        let settled = compute(
+            input(&untouched, &catalog, &overrides, &frecency, &inline),
+            &mut untouched_cache,
+        );
+        assert_eq!(settled.rows[0].item.id.as_str(), "fallback:web");
+
+        let mut navigated = state();
+        let mut navigated_cache = ViewModelCache::default();
+        navigated.apply(PaletteAction::SetQuery {
+            query: "weather tomorrow".into(),
+        });
+        let pending = compute(
+            input(&navigated, &catalog, &overrides, &frecency, &inline),
+            &mut navigated_cache,
+        );
+        assert_eq!(pending.rows[0].item.id.as_str(), "fallback:files");
+        navigated.apply(PaletteAction::SetSelection { index: 1 });
+        complete_inline(
+            &mut navigated,
+            InlineFileResults {
+                query: "weather tomorrow".into(),
+                items: Vec::new(),
+                has_more: false,
+            },
+        );
+        let settled = compute(
+            input(&navigated, &catalog, &overrides, &frecency, &inline),
+            &mut navigated_cache,
+        );
+        assert_eq!(settled.rows[0].item.id.as_str(), "fallback:files");
+        assert_eq!(settled.rows[1].item.id.as_str(), "fallback:web");
+        assert_eq!(settled.selected_index, 1);
+        assert_eq!(
+            settled.selected_item.as_ref().map(|item| item.id.as_str()),
+            Some("fallback:web")
+        );
+
+        // A real provider result arriving after navigating onto a fallback row
+        // stays below it and cannot shift the selected row upward.
+        let mut fallback_selected = state();
+        let mut fallback_cache = ViewModelCache::default();
+        fallback_selected.apply(PaletteAction::SetQuery {
+            query: "rhino".into(),
+        });
+        let pending = compute(
+            input(&fallback_selected, &catalog, &overrides, &frecency, &inline),
+            &mut fallback_cache,
+        );
+        assert_eq!(pending.rows[0].item.id.as_str(), "fallback:files");
+        assert_eq!(pending.rows[1].item.id.as_str(), "fallback:web");
+        fallback_selected.apply(PaletteAction::SetSelection { index: 1 });
+        fallback_selected.provider_commands = Arc::new(vec![Arc::new(
+            ProviderCommand::new("bookmark:rhino", "Rhino Docs", "bookmark").to_core_command(),
+        )]);
+        fallback_selected.async_result_revision =
+            fallback_selected.async_result_revision.wrapping_add(1);
+        let late = compute(
+            input(&fallback_selected, &catalog, &overrides, &frecency, &inline),
+            &mut fallback_cache,
+        );
+        assert_eq!(late.rows[0].item.id.as_str(), "fallback:files");
+        assert_eq!(late.rows[1].item.id.as_str(), "fallback:web");
+        assert_eq!(late.rows[2].item.id.as_str(), "bookmark:rhino");
+        assert_eq!(late.selected_index, 1);
+        assert_eq!(
+            late.selected_item.as_ref().map(|item| item.id.as_str()),
+            Some("fallback:web")
+        );
     }
 }

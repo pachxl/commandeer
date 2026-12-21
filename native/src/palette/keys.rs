@@ -363,7 +363,9 @@ impl Palette {
         true
     }
 
-    pub(crate) fn on_row_click(
+    /// Pointer-down binds activation to the painted row identity and current
+    /// query revision. Results arriving before pointer-up can only cancel it.
+    pub(crate) fn on_row_press(
         &mut self,
         index: usize,
         window: &mut Window,
@@ -382,17 +384,62 @@ impl Palette {
                 .apply_action(&mut self.state, PaletteAction::CloseActionPanel);
             self.action_panel_snapshot = None;
         }
-        if self.rendered_vm.rows.get(index).is_none() {
+        let Some(row) = self.rendered_vm.rows.get(index) else {
+            self.redraw.pointer_press = None;
             return;
-        }
-        // Selection and Enter both use the painted VM: a late result that has
-        // not rendered yet cannot retarget the click.
+        };
+        self.redraw.pointer_press = Some(crate::palette::sync::PointerPress {
+            session: self.state.session_id,
+            query_revision: self.state.query_revision,
+            item_id: row.item.id.clone(),
+            index,
+        });
+        // Pointer contact counts as user interaction: late results must keep
+        // the row the user pressed on stable.
         let _ = self.engine.apply_action(
             &mut self.state,
             PaletteAction::SetSelection {
                 index: index as i64,
             },
         );
+    }
+
+    pub(crate) fn on_row_release(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(press) = self.redraw.pointer_press.take() else {
+            return;
+        };
+        if !self.visible
+            || self.input.read(cx).composing()
+            || self.state.confirmation.pending.is_some()
+        {
+            return;
+        }
+        if press.index != index
+            || press.session != self.state.session_id
+            || press.query_revision != self.state.query_revision
+        {
+            return;
+        }
+        // The painted row and the live row at this position must still be the
+        // exact row pressed; a replacement row is never activated.
+        let painted_ok = self
+            .rendered_vm
+            .rows
+            .get(index)
+            .is_some_and(|row| row.item.id == press.item_id);
+        let live_ok = self
+            .vm
+            .rows
+            .get(index)
+            .is_some_and(|row| row.item.id == press.item_id);
+        if !painted_ok || !live_ok {
+            return;
+        }
         let shown = Rc::clone(&self.rendered_vm);
         let result = self
             .engine
@@ -407,6 +454,17 @@ impl Palette {
             window,
             cx,
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_row_click(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_row_press(index, window, cx);
+        self.on_row_release(index, window, cx);
     }
 
     pub(crate) fn on_row_hover(

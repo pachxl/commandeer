@@ -48,41 +48,17 @@ pub const SETTINGS_COMMAND_ID: &str = "builtin:settings";
 /// Fixed Windows volume mixer command id.
 pub const VOLUME_MIXER_COMMAND_ID: &str = "volume:mixer";
 
-/// Root-level `@` prefix descriptions (Windows copy only).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AtPrefix {
-    pub token: &'static str,
-    pub icon: &'static str,
-    pub description: &'static str,
-}
+/// Compatibility-only legacy `@` mode tokens. Only an exact token followed by
+/// an ASCII space enters the matching mode; every other `@` query is ordinary
+/// literal search. Kept in one parser so it can be removed independently.
+const LEGACY_AT_TOKENS: [&str; 5] = ["@find", "@search", "@web", "@calc", "@time"];
 
-pub const AT_PREFIXES: [AtPrefix; 5] = [
-    AtPrefix {
-        token: "@find",
-        icon: "folder",
-        description: "Find files across your computer",
-    },
-    AtPrefix {
-        token: "@search",
-        icon: "folder",
-        description: "Search the focused Explorer folder",
-    },
-    AtPrefix {
-        token: "@web",
-        icon: "search",
-        description: "Search the web",
-    },
-    AtPrefix {
-        token: "@calc",
-        icon: "calculator",
-        description: "Calculate an expression (40+2, 100 usd to eur)",
-    },
-    AtPrefix {
-        token: "@time",
-        icon: "clock",
-        description: "Convert time zones (4pm bst to est)",
-    },
-];
+/// Stable id for the root fallback row that opens full file search.
+pub const FALLBACK_FILES_ID: &str = "fallback:files";
+/// Stable id for the root row that shows every plausible inline file match.
+pub const FALLBACK_SHOW_ALL_FILES_ID: &str = "fallback:show-all-files";
+/// Stable id for the contextual Explorer-folder scope row.
+pub const FALLBACK_SEARCH_FOLDER_ID: &str = "fallback:search-folder";
 
 // ── Stable IDs ──────────────────────────────────────────────────────────────
 
@@ -761,50 +737,160 @@ pub fn commands_to_flat_items(commands: &[Command]) -> Vec<PaletteItem> {
         .collect()
 }
 
-/// Actionable fallback rows shown when a root query matches nothing.
+fn fallback_item(
+    id: &str,
+    label: String,
+    icon: &str,
+    kind: FallbackKind,
+    query: &str,
+    action: &str,
+) -> PaletteItem {
+    PaletteItem {
+        id: ItemId::from(id),
+        label,
+        icon: icon.into(),
+        source: Some(CommandSource::Builtin),
+        data: ItemPayload::Fallback {
+            kind,
+            query: query.to_owned(),
+        },
+        action_label: Some(action.into()),
+        ..PaletteItem::default()
+    }
+}
+
+/// "Search files for “…”" fallback row. Enter opens the dedicated file view
+/// carrying the query without typing a prefix.
+pub fn fallback_files_item(query: &str) -> PaletteItem {
+    let q = js_trim(query);
+    fallback_item(
+        FALLBACK_FILES_ID,
+        format!("Search files for “{q}”"),
+        "folder",
+        FallbackKind::Files,
+        q,
+        "Search",
+    )
+}
+
+/// "Show all files for “…”" row appended after capped inline file rows.
+pub fn show_all_files_item(query: &str) -> PaletteItem {
+    let q = js_trim(query);
+    fallback_item(
+        FALLBACK_SHOW_ALL_FILES_ID,
+        format!("Show all files for “{q}”"),
+        "folder",
+        FallbackKind::Files,
+        q,
+        "Show all",
+    )
+}
+
+/// Contextual "Search this folder for “…”" row when the palette opened over
+/// File Explorer.
+pub fn search_folder_item(query: &str) -> PaletteItem {
+    let q = js_trim(query);
+    fallback_item(
+        FALLBACK_SEARCH_FOLDER_ID,
+        format!("Search this folder for “{q}”"),
+        "folder",
+        FallbackKind::Files,
+        q,
+        "Search",
+    )
+}
+
+/// Whether the trimmed query looks like a path or names a file extension.
+/// Email addresses are treated as literal text, not files.
+pub fn query_has_file_intent(query: &str) -> bool {
+    let q = js_trim(query);
+    if q.is_empty() {
+        return false;
+    }
+    if q.contains('/') || q.contains('\\') {
+        return true;
+    }
+    let Some(token) = q.split_whitespace().last() else {
+        return false;
+    };
+    if token.contains('@') {
+        return false;
+    }
+    let Some((stem, extension)) = token.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && (1..=8).contains(&extension.len())
+        && extension.chars().all(|c| c.is_ascii_alphanumeric())
+        && extension.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Inline file lookup runs for queries with three useful characters or clear
+/// file intent (path separator / extension).
+pub fn inline_file_eligible(query: &str) -> bool {
+    if query_has_file_intent(query) {
+        return true;
+    }
+    js_trim(query)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .count()
+        >= 3
+}
+
+/// Actionable fallback rows shown when a root query matches nothing. Browser
+/// search leads for settled non-file queries.
 pub fn build_fallback_items(query: &str) -> Vec<PaletteItem> {
+    build_root_fallback_items(query, false, false)
+}
+
+/// Root fallback rows with safe ordering: while an inline file lookup is
+/// pending or the query has file intent, "Search files" is row 0 and browser
+/// search never leads. `explorer_folder` adds the contextual folder scope row.
+pub fn build_root_fallback_items(
+    query: &str,
+    files_first: bool,
+    explorer_folder: bool,
+) -> Vec<PaletteItem> {
     let q = js_trim(query);
     if q.is_empty() {
         return Vec::new();
     }
-    vec![
-        PaletteItem {
-            id: ItemId::from("fallback:web"),
-            label: format!("Search the web for “{q}”"),
-            icon: "search".into(),
-            source: Some(CommandSource::Builtin),
-            data: ItemPayload::Fallback {
-                kind: FallbackKind::Web,
-                query: q.to_owned(),
-            },
-            action_label: Some("Open".into()),
-            ..PaletteItem::default()
-        },
-        PaletteItem {
-            id: ItemId::from("fallback:files"),
-            label: format!("Search files for “{q}”"),
-            icon: "folder".into(),
-            source: Some(CommandSource::Builtin),
-            data: ItemPayload::Fallback {
-                kind: FallbackKind::Files,
-                query: q.to_owned(),
-            },
-            action_label: Some("Search".into()),
-            ..PaletteItem::default()
-        },
-        PaletteItem {
-            id: ItemId::from("fallback:github"),
-            label: format!("Search GitHub for “{q}”"),
-            icon: "search".into(),
-            source: Some(CommandSource::Builtin),
-            data: ItemPayload::Fallback {
-                kind: FallbackKind::GitHub,
-                query: q.to_owned(),
-            },
-            action_label: Some("Open".into()),
-            ..PaletteItem::default()
-        },
-    ]
+    let files_first = files_first || query_has_file_intent(q);
+    let web = fallback_item(
+        "fallback:web",
+        format!("Search the web for “{q}”"),
+        "search",
+        FallbackKind::Web,
+        q,
+        "Open",
+    );
+    let files = fallback_files_item(q);
+    let github = fallback_item(
+        "fallback:github",
+        format!("Search GitHub for “{q}”"),
+        "search",
+        FallbackKind::GitHub,
+        q,
+        "Open",
+    );
+    let mut items = Vec::with_capacity(4);
+    if files_first {
+        items.push(files);
+        if explorer_folder {
+            items.push(search_folder_item(q));
+        }
+        items.push(web);
+        items.push(github);
+    } else {
+        items.push(web);
+        items.push(files);
+        if explorer_folder {
+            items.push(search_folder_item(q));
+        }
+        items.push(github);
+    }
+    items
 }
 
 // ── Query prefix modes ──────────────────────────────────────────────────────
@@ -815,7 +901,6 @@ pub struct AtModeState {
     pub at_token: Option<String>,
     pub at_rest: String,
     pub at_complete: bool,
-    pub at_suggest_mode: bool,
     pub folder_mode: bool,
     pub folder_query: String,
     pub find_mode: bool,
@@ -828,28 +913,27 @@ pub struct AtModeState {
     pub time_query: String,
 }
 
-/// Parse an `@`-prefixed root query. `@modes` are root-only; a pushed step
-/// disables them (`has_step`).
+/// Compatibility parser for the retired `@` prefixes. Only an exact legacy
+/// token (`@find`, `@search`, `@web`, `@calc`, `@time`, case-insensitive)
+/// followed by a space enters its mode; everything else stays ordinary
+/// literal search. This is the single parser to delete when compatibility is
+/// retired.
 pub fn parse_at_query(query: &str, has_step: bool) -> AtModeState {
-    let at_raw: Option<&str> = if !has_step && query.starts_with('@') {
-        Some(query)
-    } else {
+    let legacy = if has_step {
         None
+    } else {
+        query.find(' ').and_then(|space| {
+            let token = query[..space].to_ascii_lowercase();
+            LEGACY_AT_TOKENS
+                .contains(&token.as_str())
+                .then(|| (query.to_owned(), token, query[space + 1..].to_owned()))
+        })
     };
-    let at_space_idx = at_raw.and_then(|raw| raw.find(' '));
-    let at_token = at_raw.map(|raw| match at_space_idx {
-        Some(idx) => raw[..idx].to_lowercase(),
-        None => raw.to_lowercase(),
-    });
-    let at_rest = match (at_raw, at_space_idx) {
-        (Some(raw), Some(idx)) => raw[idx + 1..].to_owned(),
-        _ => String::new(),
+    let (at_raw, at_token, at_rest) = match legacy {
+        Some((raw, token, rest)) => (Some(raw), Some(token), rest),
+        None => (None, None, String::new()),
     };
-    let at_complete = at_token.as_deref().is_some_and(|token| {
-        at_space_idx.is_some() && AT_PREFIXES.iter().any(|p| p.token == token)
-    });
-    let at_suggest_mode = at_raw.is_some() && !at_complete;
-
+    let at_complete = at_raw.is_some();
     let folder_mode = at_complete && at_token.as_deref() == Some("@search");
     let find_mode = at_complete && at_token.as_deref() == Some("@find");
     let web_mode = at_complete && at_token.as_deref() == Some("@web");
@@ -857,11 +941,10 @@ pub fn parse_at_query(query: &str, has_step: bool) -> AtModeState {
     let time_mode = at_complete && at_token.as_deref() == Some("@time");
 
     AtModeState {
-        at_raw: at_raw.map(str::to_owned),
+        at_raw,
         at_token,
         at_rest: at_rest.clone(),
         at_complete,
-        at_suggest_mode,
         folder_mode,
         folder_query: if folder_mode {
             js_trim_start(&at_rest).to_owned()
@@ -944,23 +1027,6 @@ pub fn root_results_or_fallback(query: &str, ranked: Vec<PaletteItem>) -> Vec<Pa
     }
 }
 
-fn at_prefix_items(at: &AtModeState) -> Vec<PaletteItem> {
-    let prefix = at.at_token.as_deref().unwrap_or("@");
-    AT_PREFIXES
-        .iter()
-        .filter(|p| p.token.starts_with(prefix))
-        .map(|p| PaletteItem {
-            id: ItemId::new(format!("at:{}", p.token)),
-            label: p.token.to_owned(),
-            sublabel: Some(p.description.to_owned()),
-            icon: p.icon.to_owned(),
-            data: ItemPayload::AtPrefix(p.token.to_owned()),
-            action_label: Some("Use".into()),
-            ..PaletteItem::default()
-        })
-        .collect()
-}
-
 /// Pure mode-shaping equivalent of `computeMatchedItems`, with ranking left to
 /// the ranking owner via [`MatchedItems`].
 pub fn resolve_matched_items(
@@ -972,9 +1038,6 @@ pub fn resolve_matched_items(
 ) -> MatchedItems {
     if current_step.is_some_and(|step| step.kind.suppresses_list_results()) {
         return MatchedItems::Empty;
-    }
-    if at.at_suggest_mode {
-        return MatchedItems::Items(at_prefix_items(at));
     }
     if at.web_mode {
         if at.web_query.is_empty() {
@@ -1050,6 +1113,7 @@ pub enum RequestLane {
     StepLoad,
     FolderLoad,
     GlobalFind,
+    InlineFiles,
     ProviderSearch,
     SliderLoad,
     StepOperation,
@@ -1064,6 +1128,9 @@ pub struct ActiveRequest {
     pub step_id: Option<StepId>,
     pub step_instance: Option<StepInstanceId>,
     pub query: Option<String>,
+    /// Monotonic root-query revision for inline file work (independent of
+    /// `view_generation`).
+    pub query_revision: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -1072,8 +1139,38 @@ pub struct RequestBook {
     pub step_load: Option<ActiveRequest>,
     pub folder_load: Option<ActiveRequest>,
     pub global_find: Option<ActiveRequest>,
+    pub inline_files: Option<ActiveRequest>,
     pub provider_search: Option<ActiveRequest>,
     pub slider_load: Option<ActiveRequest>,
+}
+
+/// Root scope entered without a visible prefix (Show all files / Search this
+/// folder). The input keeps carrying the query; Escape restores the saved root
+/// query, selected row and inline results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RootScopeKind {
+    Files,
+    Folder,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RootScopeState {
+    pub kind: RootScopeKind,
+    pub return_query: String,
+    pub return_selected_index: usize,
+    pub return_selected_id: Option<ItemId>,
+    pub return_query_revision: u64,
+    pub return_inline_files: Option<InlineFileResults>,
+}
+
+/// Completed inline indexed file results for a query revision.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct InlineFileResults {
+    pub query: String,
+    /// Up to three strong file rows.
+    pub items: Vec<PaletteItem>,
+    /// More plausible matches exist beyond the inline cap.
+    pub has_more: bool,
 }
 
 /// Coherent snapshot of the highlighted row at activation time.
@@ -1105,6 +1202,12 @@ pub enum Effect {
         request: RequestId,
         session: SessionId,
         query: String,
+    },
+    LoadInlineFiles {
+        request: RequestId,
+        session: SessionId,
+        query: String,
+        query_revision: u64,
     },
     SearchProviders {
         request: RequestId,
@@ -1345,7 +1448,22 @@ pub enum PaletteAction {
     /// Re-run the dynamic provider search for the current root query without
     /// changing the query or selection (used when a warmed snapshot changes).
     RefreshProviderSearch,
+    /// Enter the dedicated find/folder view without typing a prefix. The query
+    /// is carried into the scope; Escape restores the root query/selection.
+    EnterRootScope {
+        kind: RootScopeKind,
+        query: String,
+        return_selected_id: Option<ItemId>,
+    },
+    /// Leave a root scope and restore the saved root query and selection.
+    ExitRootScope,
     // Request completions.
+    CompleteInlineFiles {
+        request: RequestId,
+        session: SessionId,
+        query_revision: u64,
+        result: Result<InlineFileResults, String>,
+    },
     CompleteStepLoad {
         request: RequestId,
         result: Result<Vec<PaletteItem>, String>,
@@ -1435,6 +1553,25 @@ pub struct PaletteState {
     /// completion still counts, but they no longer block the next Enter.
     pub detached_operations: Vec<PendingOperation>,
     pub view_generation: u64,
+    /// Monotonic query revision, independent of `view_generation`, used to tag
+    /// inline file work and pointer activations.
+    pub query_revision: u64,
+    /// Root find/folder scope entered without a prefix.
+    pub root_scope: Option<RootScopeState>,
+    /// Completed inline indexed file results for the current root query.
+    pub inline_files: Option<InlineFileResults>,
+    /// Bumped whenever inline file state changes so view caches invalidate
+    /// without coupling to selection `view_generation`.
+    pub inline_revision: u64,
+    /// Bumped when an asynchronous provider/file result lands; the view model
+    /// uses it to keep the selected row's identity/position stable.
+    pub async_result_revision: u64,
+    /// True once the user navigated or pointed at a row for this query. Late
+    /// results must then keep the selected row's identity and position.
+    pub user_interacted: bool,
+    /// One-shot anchor set when a root scope exits so the engine can resolve
+    /// the restored selected row by id when row order changed.
+    pub selection_anchor: Option<ItemId>,
 }
 
 pub fn initial_state() -> PaletteState {
@@ -1460,6 +1597,13 @@ pub fn initial_state() -> PaletteState {
         pending_operation: None,
         detached_operations: Vec::new(),
         view_generation: 0,
+        query_revision: 0,
+        root_scope: None,
+        inline_files: None,
+        inline_revision: 0,
+        async_result_revision: 0,
+        user_interacted: false,
+        selection_anchor: None,
     }
 }
 
@@ -1495,11 +1639,11 @@ struct DerivedKeys {
     current_step: Option<CurrentStepInfo>,
     folder_active: bool,
     find_query: Option<String>,
+    inline_query: Option<(String, u64)>,
     provider_query: Option<String>,
     context_query: String,
     context_selected: usize,
     context_step_instance: Option<StepInstanceId>,
-    context_view_generation: u64,
 }
 
 impl PaletteState {
@@ -1516,7 +1660,33 @@ impl PaletteState {
     }
 
     pub fn at_mode(&self) -> AtModeState {
-        parse_at_query(&self.query, !self.step_stack.is_empty())
+        let has_step = !self.step_stack.is_empty();
+        let mut at = parse_at_query(&self.query, has_step);
+        if !has_step && let Some(scope) = self.root_scope.as_ref() {
+            let query = self.query.clone();
+            at.at_raw = Some(query.clone());
+            at.at_token = None;
+            at.at_rest = query.clone();
+            at.at_complete = true;
+            at.find_mode = matches!(scope.kind, RootScopeKind::Files);
+            at.find_query = if at.find_mode {
+                query.clone()
+            } else {
+                String::new()
+            };
+            at.folder_mode = matches!(scope.kind, RootScopeKind::Folder);
+            at.folder_query = if at.folder_mode { query } else { String::new() };
+            at.web_mode = false;
+            at.calc_mode = false;
+            at.time_mode = false;
+        }
+        at
+    }
+
+    /// Whether an inline indexed file lookup is currently in flight for the
+    /// visible root query.
+    pub fn inline_pending(&self) -> bool {
+        self.requests.inline_files.is_some()
     }
 
     /// Baseline `cacheKey = currentStep?.id ?? '__root__'`.
@@ -1579,7 +1749,7 @@ impl PaletteState {
 
     fn derived_keys(&self) -> DerivedKeys {
         let has_step = !self.step_stack.is_empty();
-        let at = parse_at_query(&self.query, has_step);
+        let at = self.at_mode();
         let current_step =
             self.step_stack
                 .last()
@@ -1590,9 +1760,14 @@ impl PaletteState {
                     has_load: step.capabilities.has_load,
                     has_on_exit: step.capabilities.has_on_exit,
                 });
-        let provider_query = if !has_step && at.at_raw.is_none() && !js_trim(&self.query).is_empty()
-        {
+        let ordinary_root = !has_step && at.at_raw.is_none();
+        let provider_query = if ordinary_root && !js_trim(&self.query).is_empty() {
             Some(self.query.clone())
+        } else {
+            None
+        };
+        let inline_query = if ordinary_root && inline_file_eligible(&self.query) {
+            Some((self.query.clone(), self.query_revision))
         } else {
             None
         };
@@ -1604,11 +1779,11 @@ impl PaletteState {
             } else {
                 None
             },
+            inline_query,
             provider_query,
             context_query: self.query.clone(),
             context_selected: self.selected_index,
             context_step_instance: self.current_step_instance(),
-            context_view_generation: self.view_generation,
         }
     }
 
@@ -1642,8 +1817,16 @@ impl PaletteState {
         self.provider_commands = Arc::new(Vec::new());
         self.folder_loaded = false;
         self.item_cache.remove(&CacheKey::Folder);
+        self.item_cache.remove(&CacheKey::Global);
         self.slider_value = 0.0;
         self.close_action_panel();
+        self.root_scope = None;
+        self.inline_files = None;
+        self.inline_revision = self.inline_revision.wrapping_add(1);
+        self.async_result_revision = self.async_result_revision.wrapping_add(1);
+        self.user_interacted = false;
+        self.selection_anchor = None;
+        self.query_revision = self.query_revision.wrapping_add(1);
         self.session_id = SessionId::new(self.session_id.get() + 1);
         self.bump_view_generation();
     }
@@ -1683,9 +1866,22 @@ impl PaletteState {
     fn apply_core(&mut self, action: PaletteAction, effects: &mut Vec<Effect>, hide: &mut bool) {
         match action {
             PaletteAction::SetQuery { query } => {
-                self.query = query;
+                if self.root_scope.is_some() && query.is_empty() {
+                    // Clearing the query from a scoped view returns to the
+                    // normal browsing root with an empty query.
+                    self.root_scope = None;
+                    self.query.clear();
+                } else {
+                    self.query = query;
+                }
                 self.selected_index = 0;
                 self.error = None;
+                self.user_interacted = false;
+                self.selection_anchor = None;
+                if self.inline_files.take().is_some() {
+                    self.inline_revision = self.inline_revision.wrapping_add(1);
+                }
+                self.query_revision = self.query_revision.wrapping_add(1);
                 self.bump_view_generation();
             }
             PaletteAction::SetItems {
@@ -1744,6 +1940,7 @@ impl PaletteState {
                 self.bump_view_generation();
             }
             PaletteAction::SetSelection { index } => {
+                self.user_interacted = true;
                 let next = index.max(0) as usize;
                 if next != self.selected_index {
                     self.selected_index = next;
@@ -1796,6 +1993,7 @@ impl PaletteState {
                     step_id: Some(step.id.clone()),
                     step_instance: Some(instance),
                     query: None,
+                    query_revision: None,
                 });
                 self.loading = true;
                 self.error = None;
@@ -1841,6 +2039,7 @@ impl PaletteState {
                         step_id: None,
                         step_instance: None,
                         query: Some(query.clone()),
+                        query_revision: None,
                     });
                     effects.push(Effect::SearchProviders {
                         request,
@@ -1848,6 +2047,85 @@ impl PaletteState {
                         query,
                     });
                 }
+            }
+            PaletteAction::EnterRootScope {
+                kind,
+                query,
+                return_selected_id,
+            } => {
+                if !self.step_stack.is_empty() || self.root_scope.is_some() {
+                    return;
+                }
+                let return_query = self.query.clone();
+                let return_selected_index = self.selected_index;
+                let return_query_revision = self.query_revision;
+                let return_inline_files = self.inline_files.take();
+                self.inline_revision = self.inline_revision.wrapping_add(1);
+                if self.query != query {
+                    self.query = query;
+                    self.query_revision = self.query_revision.wrapping_add(1);
+                }
+                self.root_scope = Some(RootScopeState {
+                    kind,
+                    return_query,
+                    return_selected_index,
+                    return_selected_id,
+                    return_query_revision,
+                    return_inline_files,
+                });
+                self.selected_index = 0;
+                self.error = None;
+                self.user_interacted = false;
+                self.selection_anchor = None;
+                self.bump_view_generation();
+            }
+            PaletteAction::ExitRootScope => {
+                let Some(scope) = self.root_scope.take() else {
+                    return;
+                };
+                let query_changed = self.query != scope.return_query;
+                self.query = scope.return_query;
+                self.selected_index = scope.return_selected_index;
+                self.selection_anchor = scope.return_selected_id;
+                self.inline_files = scope.return_inline_files;
+                self.inline_revision = self.inline_revision.wrapping_add(1);
+                if query_changed {
+                    self.query_revision = scope.return_query_revision;
+                }
+                self.user_interacted = true;
+                self.error = None;
+                self.bump_view_generation();
+            }
+            PaletteAction::CompleteInlineFiles {
+                request,
+                session,
+                query_revision,
+                result,
+            } => {
+                let matches = self.requests.inline_files.as_ref().is_some_and(|active| {
+                    active.id == request
+                        && active.session == self.session_id
+                        && active.session == session
+                        && active.query_revision == Some(query_revision)
+                        && self.query_revision == query_revision
+                }) && self.step_stack.is_empty()
+                    && self.root_scope.is_none()
+                    && self.at_mode().at_raw.is_none();
+                if !matches {
+                    return;
+                }
+                self.requests.inline_files.take();
+                match result {
+                    Ok(results) => {
+                        self.inline_files = Some(results);
+                    }
+                    Err(_) => {
+                        self.inline_files = None;
+                    }
+                }
+                self.inline_revision = self.inline_revision.wrapping_add(1);
+                self.async_result_revision = self.async_result_revision.wrapping_add(1);
+                self.bump_view_generation();
             }
             PaletteAction::CompleteStepLoad { request, result } => {
                 let matches = self.requests.step_load.as_ref().is_some_and(|active| {
@@ -1883,7 +2161,9 @@ impl PaletteState {
                 match result {
                     Ok(items) => {
                         self.item_cache.insert(CacheKey::Folder, items);
-                        self.selected_index = 0;
+                        if !self.user_interacted {
+                            self.selected_index = 0;
+                        }
                         self.folder_loaded = true;
                         self.recompute_loading();
                         self.bump_view_generation();
@@ -1905,7 +2185,9 @@ impl PaletteState {
                 match result {
                     Ok(items) => {
                         self.item_cache.insert(CacheKey::Global, items);
-                        self.selected_index = 0;
+                        if !self.user_interacted {
+                            self.selected_index = 0;
+                        }
                         self.recompute_loading();
                         self.bump_view_generation();
                     }
@@ -1927,10 +2209,11 @@ impl PaletteState {
                     return;
                 }
                 self.requests.provider_search.take();
-                if let Ok(commands) = result
-                    && self.provider_commands.as_slice() != commands.as_slice()
-                {
-                    self.provider_commands = Arc::new(commands);
+                if let Ok(commands) = result {
+                    if self.provider_commands.as_slice() != commands.as_slice() {
+                        self.provider_commands = Arc::new(commands);
+                    }
+                    self.async_result_revision = self.async_result_revision.wrapping_add(1);
                     self.bump_view_generation();
                 }
             }
@@ -2250,6 +2533,7 @@ impl PaletteState {
                             step_id: Some(step_id.clone()),
                             step_instance: Some(instance),
                             query: None,
+                            query_revision: None,
                         });
                         self.loading = true;
                         self.error = None;
@@ -2270,6 +2554,7 @@ impl PaletteState {
                                 step_id: Some(step_id.clone()),
                                 step_instance: Some(instance),
                                 query: None,
+                                query_revision: None,
                             });
                             effects.push(Effect::LoadSliderValue {
                                 request,
@@ -2300,6 +2585,7 @@ impl PaletteState {
                         step_id: None,
                         step_instance: None,
                         query: None,
+                        query_revision: None,
                     });
                     self.loading = true;
                     self.error = None;
@@ -2333,6 +2619,20 @@ impl PaletteState {
                     self.selected_index = 0;
                     self.bump_view_generation();
                 } else {
+                    // Never leave rows from the previous find query visible
+                    // while the new query is loading; Enter must not open a
+                    // stale file.
+                    if self
+                        .item_cache
+                        .get(&CacheKey::Global)
+                        .is_some_and(|items| !items.is_empty())
+                    {
+                        self.item_cache.insert(CacheKey::Global, Vec::new());
+                        if !self.user_interacted {
+                            self.selected_index = 0;
+                        }
+                        self.bump_view_generation();
+                    }
                     let request = self.alloc_request_id();
                     let session = self.session_id;
                     self.requests.global_find = Some(ActiveRequest {
@@ -2341,6 +2641,7 @@ impl PaletteState {
                         step_id: None,
                         step_instance: None,
                         query: Some(find_query.clone()),
+                        query_revision: None,
                     });
                     self.loading = true;
                     self.error = None;
@@ -2352,6 +2653,44 @@ impl PaletteState {
                 }
             }
             self.recompute_loading();
+        }
+
+        if before.inline_query != after.inline_query {
+            if let Some(active) = self.requests.inline_files.take() {
+                effects.push(Effect::CancelRequest {
+                    request: active.id,
+                    lane: RequestLane::InlineFiles,
+                });
+            }
+            let stale_inline = match &after.inline_query {
+                Some((query, _)) => self
+                    .inline_files
+                    .as_ref()
+                    .is_some_and(|results| results.query != *query),
+                None => self.inline_files.is_some(),
+            };
+            if stale_inline && self.inline_files.take().is_some() {
+                self.inline_revision = self.inline_revision.wrapping_add(1);
+                self.bump_view_generation();
+            }
+            if let Some((query, query_revision)) = after.inline_query.clone() {
+                let request = self.alloc_request_id();
+                let session = self.session_id;
+                self.requests.inline_files = Some(ActiveRequest {
+                    id: request,
+                    session,
+                    step_id: None,
+                    step_instance: None,
+                    query: Some(query.clone()),
+                    query_revision: Some(query_revision),
+                });
+                effects.push(Effect::LoadInlineFiles {
+                    request,
+                    session,
+                    query,
+                    query_revision,
+                });
+            }
         }
 
         if before.provider_query != after.provider_query {
@@ -2371,6 +2710,7 @@ impl PaletteState {
                         step_id: None,
                         step_instance: None,
                         query: Some(query.clone()),
+                        query_revision: None,
                     });
                     effects.push(Effect::SearchProviders {
                         request,
@@ -2389,8 +2729,7 @@ impl PaletteState {
 
         let context_changed = before.context_query != self.query
             || before.context_selected != self.selected_index
-            || before.context_step_instance != self.current_step_instance()
-            || before.context_view_generation != self.view_generation;
+            || before.context_step_instance != self.current_step_instance();
         if context_changed && self.action_panel.open {
             self.close_action_panel();
         }
@@ -2558,16 +2897,6 @@ impl PaletteState {
             view_generation: self.view_generation,
         };
 
-        if let Some(stripped) = id.strip_prefix("at:") {
-            let token = match &item.data {
-                ItemPayload::AtPrefix(token) | ItemPayload::Text(token) => token.clone(),
-                _ => stripped.to_owned(),
-            };
-            effects.extend(self.apply(PaletteAction::SetQuery {
-                query: format!("{token} "),
-            }));
-            return true;
-        }
         if id == "calc:result" || id == "time:result" {
             if let ItemPayload::Text(text) = &item.data {
                 effects.push(Effect::CopyText { text: text.clone() });
@@ -2625,8 +2954,15 @@ impl PaletteState {
             if let ItemPayload::Fallback { kind, query } = &item.data {
                 match kind {
                     FallbackKind::Files => {
-                        effects.extend(self.apply(PaletteAction::SetQuery {
-                            query: format!("@find {query}"),
+                        let scope_kind = if id == FALLBACK_SEARCH_FOLDER_ID {
+                            RootScopeKind::Folder
+                        } else {
+                            RootScopeKind::Files
+                        };
+                        effects.extend(self.apply(PaletteAction::EnterRootScope {
+                            kind: scope_kind,
+                            query: query.clone(),
+                            return_selected_id: Some(item.id.clone()),
                         }));
                     }
                     FallbackKind::Web | FallbackKind::GitHub => {
@@ -2743,10 +3079,12 @@ impl PaletteState {
         }
 
         if event.key == Key::Escape {
-            let action = if self.step_stack.is_empty() {
-                PaletteAction::Dismiss
-            } else {
+            let action = if !self.step_stack.is_empty() {
                 PaletteAction::PopStep
+            } else if self.root_scope.is_some() {
+                PaletteAction::ExitRootScope
+            } else {
+                PaletteAction::Dismiss
             };
             return KeyOutcome {
                 handled: true,
@@ -2819,10 +3157,12 @@ impl PaletteState {
 
         if event.key == Key::Backspace {
             if self.query.is_empty() {
-                let action = if self.step_stack.is_empty() {
-                    PaletteAction::Dismiss
-                } else {
+                let action = if !self.step_stack.is_empty() {
                     PaletteAction::PopStep
+                } else if self.root_scope.is_some() {
+                    PaletteAction::ExitRootScope
+                } else {
+                    PaletteAction::Dismiss
                 };
                 return KeyOutcome {
                     handled: true,
@@ -3610,11 +3950,11 @@ mod tests {
         state.apply(PaletteAction::SetSelection { index: 4 });
 
         let effects = state.apply(PaletteAction::PushStep { step: step("s1") });
-        // Leaving root non-@ query cancels the in-flight provider search.
+        // Leaving root non-@ query cancels in-flight root lane requests.
         assert!(effects.iter().all(|effect| matches!(
             effect,
             Effect::CancelRequest {
-                lane: RequestLane::ProviderSearch,
+                lane: RequestLane::ProviderSearch | RequestLane::InlineFiles,
                 ..
             }
         )));
@@ -3834,22 +4174,30 @@ mod tests {
     // ── Query prefix modes ──────────────────────────────────────────────────
 
     #[test]
-    fn parses_root_at_prefix_modes() {
-        let partial = parse_at_query("@fi", false);
-        assert_eq!(partial.at_raw.as_deref(), Some("@fi"));
-        assert_eq!(partial.at_token.as_deref(), Some("@fi"));
-        assert_eq!(partial.at_rest, "");
-        assert!(partial.at_suggest_mode);
-        assert!(!partial.at_complete);
-        assert!(!partial.find_mode);
-
-        let empty = parse_at_query("@", false);
-        assert_eq!(empty.at_token.as_deref(), Some("@"));
-        assert!(empty.at_suggest_mode);
+    fn parses_only_exact_legacy_at_tokens_followed_by_space() {
+        for ordinary in [
+            "@",
+            "@f",
+            "@fi",
+            "@find",
+            "@findx ",
+            "@team",
+            "@find.report",
+        ] {
+            let mode = parse_at_query(ordinary, false);
+            assert_eq!(mode.at_raw, None, "{ordinary:?}");
+            assert_eq!(mode.at_token, None, "{ordinary:?}");
+            assert!(!mode.at_complete, "{ordinary:?}");
+            assert!(!mode.find_mode, "{ordinary:?}");
+            assert!(!mode.folder_mode, "{ordinary:?}");
+            assert!(!mode.web_mode, "{ordinary:?}");
+            assert!(!mode.calc_mode, "{ordinary:?}");
+            assert!(!mode.time_mode, "{ordinary:?}");
+        }
+        assert_eq!(parse_at_query("alice@example.com", false).at_raw, None);
 
         let find = parse_at_query("@find  a b ", false);
         assert!(find.at_complete);
-        assert!(!find.at_suggest_mode);
         assert!(find.find_mode);
         assert_eq!(find.find_query, "a b ");
 
@@ -3873,15 +4221,9 @@ mod tests {
         assert!(time.time_mode);
         assert_eq!(time.time_query, "4pm bst to est");
 
-        let unknown = parse_at_query("@findx ", false);
-        assert!(!unknown.at_complete);
-        assert!(unknown.at_suggest_mode);
-        assert!(!unknown.find_mode);
-
         let hidden_in_step = parse_at_query("@find x", true);
         assert_eq!(hidden_in_step.at_raw, None);
         assert_eq!(hidden_in_step.at_token, None);
-        assert!(!hidden_in_step.at_suggest_mode);
         assert!(!hidden_in_step.find_mode);
 
         let not_at = parse_at_query("hello @find x", false);
@@ -3982,40 +4324,24 @@ mod tests {
             MatchedItems::Empty
         );
 
-        // Suggestions: '@' lists all five in order; '@f' filters.
-        let all = resolve_matched_items(&parse_at_query("@", false), None, &raw, "@", &provider);
-        match all {
-            MatchedItems::Items(items) => {
-                assert_eq!(items.len(), 5);
-                assert_eq!(items[0].id.as_str(), "at:@find");
-                assert_eq!(items[0].label, "@find");
-                assert_eq!(items[0].action_label.as_deref(), Some("Use"));
-                assert_eq!(items[0].data, ItemPayload::AtPrefix("@find".into()));
-                assert_eq!(
-                    items[1].sublabel.as_deref(),
-                    Some("Search the focused Explorer folder")
-                );
-                assert_eq!(items[4].id.as_str(), "at:@time");
+        // Non-legacy '@' text is ordinary literal root search (no suggestion
+        // rows) and delegates to the normal ranker.
+        for literal in ["@", "@f", "@team"] {
+            match resolve_matched_items(
+                &parse_at_query(literal, false),
+                None,
+                &raw,
+                literal,
+                &provider,
+            ) {
+                MatchedItems::RankRoot { query, candidates } => {
+                    assert_eq!(query, literal);
+                    // Duplicate id "a" from raw/provider is merged once.
+                    assert_eq!(candidates.len(), 3);
+                }
+                other => panic!("expected literal root ranking for {literal:?}, got {other:?}"),
             }
-            other => panic!("expected suggestions, got {other:?}"),
         }
-        let filtered =
-            resolve_matched_items(&parse_at_query("@f", false), None, &raw, "@f", &provider);
-        match filtered {
-            MatchedItems::Items(items) => {
-                assert_eq!(items.len(), 1);
-                assert_eq!(items[0].id.as_str(), "at:@find");
-            }
-            other => panic!("expected filtered suggestion, got {other:?}"),
-        }
-        let unknown = resolve_matched_items(
-            &parse_at_query("@zzz", false),
-            None,
-            &raw,
-            "@zzz",
-            &provider,
-        );
-        assert_eq!(unknown, MatchedItems::Items(vec![]));
 
         // @web row / empty.
         let web = resolve_matched_items(
@@ -4343,11 +4669,11 @@ mod tests {
         let effects = state.apply(PaletteAction::SetQuery {
             query: "@search ".into(),
         });
-        // Only provider cancellation from the intermediate root query; no new load.
+        // Only root-lane cancellations from the intermediate query; no new load.
         assert!(effects.iter().all(|effect| matches!(
             effect,
             Effect::CancelRequest {
-                lane: RequestLane::ProviderSearch,
+                lane: RequestLane::ProviderSearch | RequestLane::InlineFiles,
                 ..
             }
         )));
@@ -4544,10 +4870,25 @@ mod tests {
         assert!(!state.loading);
         assert_eq!(state.error, None);
 
-        // At-prefix query cancels timer/clears provider rows, without loading.
-        let effects = state.apply(PaletteAction::SetQuery { query: "@".into() });
+        // Ordinary '@' text is literal search and DOES run providers.
+        let effects = state.apply(PaletteAction::SetQuery {
+            query: "@team".into(),
+        });
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SearchProviders { query, .. } if query == "@team"
+        )));
+
+        // Exact legacy mode disables provider search and clears provider rows.
+        let effects = state.apply(PaletteAction::SetQuery {
+            query: "@find ".into(),
+        });
         assert!(state.provider_commands.is_empty());
-        assert!(effects.is_empty());
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::SearchProviders { .. }))
+        );
 
         // Root query with non-empty search again; pushing step clears/cancels.
         let effects = state.apply(PaletteAction::SetQuery {
@@ -5172,6 +5513,8 @@ mod tests {
     #[test]
     fn root_prefix_and_fallback_activations_route_to_typed_effects() {
         let mut state = initial_state();
+        // Legacy AtPrefix rows are no longer produced and activating one must
+        // not insert a prefix into the query.
         let suggestion = PaletteItem {
             id: ItemId::from("at:@find"),
             label: "@find".into(),
@@ -5184,23 +5527,37 @@ mod tests {
         let view = mk_view(&suggestions, &[], &[]);
         let outcome = state.handle_key(KeyEvent::new(Key::Enter), &view);
         assert!(outcome.effects.is_empty());
-        assert_eq!(state.query, "@find ");
+        assert_eq!(state.query, "");
         assert!(!state.loading);
         assert!(state.cached_items(&CacheKey::Global).is_empty());
 
-        // Fallback files hands off to @find in-place.
+        // Fallback files enters the dedicated find scope carrying the query
+        // without typing a prefix into the input.
         state.apply(PaletteAction::SetQuery {
             query: "rust".into(),
         });
-        let fallback = build_fallback_items("rust");
-        let files_item = vec![fallback[1].clone()];
+        let files_item = vec![fallback_files_item("rust")];
         let files_view = mk_view(&files_item, &[], &[]);
         let outcome = state.handle_key(KeyEvent::new(Key::Enter), &files_view);
         assert!(outcome.effects.iter().any(|e| matches!(
             e,
             Effect::LoadGlobalFiles { query, .. } if query == "rust"
         )));
-        assert_eq!(state.query, "@find rust");
+        assert_eq!(state.query, "rust");
+        assert_eq!(
+            state.root_scope.as_ref().map(|scope| scope.kind),
+            Some(RootScopeKind::Files)
+        );
+        let at = state.at_mode();
+        assert!(at.find_mode);
+        assert_eq!(at.find_query, "rust");
+        // Escape returns to the root query and previous selection.
+        let escape_view = mk_view(&files_item, &[], &[]);
+        let outcome = state.handle_key(KeyEvent::new(Key::Escape), &escape_view);
+        assert!(outcome.handled);
+        assert!(state.root_scope.is_none());
+        assert_eq!(state.query, "rust");
+        assert_eq!(state.selected_index, 0);
 
         // @web row opens Google URL through tracked operation.
         let mut state = initial_state();
@@ -5722,16 +6079,31 @@ mod tests {
         state.apply(PaletteAction::PushStep { step: step("s") });
         assert!(!state.action_panel.open);
 
-        // Reopen then item cache replacement -> closes stale menu.
+        // Reopen then item cache replacement: the panel stays open, bound to
+        // its original target snapshot.
         state.apply(PaletteAction::PopStep);
+        state.apply(PaletteAction::SetQuery { query: "q".into() });
         state.handle_key(KeyEvent::ctrl(Key::Character('k')), &view);
         assert!(state.action_panel.open);
+        let target = state
+            .action_panel
+            .target_item
+            .as_ref()
+            .map(|item| item.id.clone());
         state.apply(PaletteAction::SetItems {
-            target: CacheKey::Step(StepId::from("x")),
+            target: CacheKey::Root,
             items: vec![item("z", "Z")],
             preserve_selection: true,
         });
-        assert!(!state.action_panel.open);
+        assert!(state.action_panel.open);
+        assert_eq!(
+            state
+                .action_panel
+                .target_item
+                .as_ref()
+                .map(|item| item.id.clone()),
+            target
+        );
 
         // Ctrl+K is ignored for input/slider/form steps and empty actions.
         let input = Step::new("in", "In", "", StepKind::Input);
@@ -6217,8 +6589,10 @@ mod tests {
         let outcome = state.handle_key(KeyEvent::ctrl(Key::Character('m')), &view);
         assert_eq!(outcome.effects, vec![Effect::OpenVolumeMixer]);
 
-        // @-root mode disables footer shortcuts.
-        state.apply(PaletteAction::SetQuery { query: "@".into() });
+        // Exact legacy @find mode disables footer shortcuts.
+        state.apply(PaletteAction::SetQuery {
+            query: "@find ".into(),
+        });
         let outcome = state.handle_key(KeyEvent::ctrl(Key::Character(',')), &view);
         assert!(!outcome.handled);
         assert!(outcome.effects.is_empty());
@@ -6387,6 +6761,297 @@ mod tests {
         assert!(state.confirmation.suppressed_keys.contains("remembered"));
         assert!(state.confirmation.pending.is_none());
         assert!(!state.action_panel.open);
+        assert!(state.provider_commands.is_empty());
+    }
+
+    #[test]
+    fn literal_at_queries_run_providers_and_only_legacy_tokens_enter_modes() {
+        let mut state = initial_state();
+        for literal in ["@team", "alice@example.com"] {
+            let effects = state.apply(PaletteAction::SetQuery {
+                query: literal.into(),
+            });
+            assert!(effects.iter().any(|effect| matches!(
+                effect,
+                Effect::SearchProviders { query, .. } if query == literal
+            )));
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::LoadGlobalFiles { .. }))
+            );
+            let at = state.at_mode();
+            assert_eq!(at.at_raw, None);
+            assert!(!at.find_mode && !at.folder_mode && !at.web_mode);
+        }
+        // Exact legacy token + space keeps the old mode silently.
+        let effects = state.apply(PaletteAction::SetQuery {
+            query: "@find report".into(),
+        });
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::LoadGlobalFiles { query, .. } if query == "report"
+        )));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::SearchProviders { .. }))
+        );
+        assert!(
+            effects
+                .iter()
+                .all(|effect| !matches!(effect, Effect::LoadInlineFiles { .. }))
+        );
+        // "@find" without the space is ordinary literal search.
+        let effects = state.apply(PaletteAction::SetQuery {
+            query: "@find".into(),
+        });
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SearchProviders { query, .. } if query == "@find"
+        )));
+        assert!(!state.at_mode().find_mode);
+    }
+
+    #[test]
+    fn file_intent_and_pending_inline_lookup_keep_files_first() {
+        assert!(query_has_file_intent("report.pdf"));
+        assert!(query_has_file_intent("invoice april.xlsx"));
+        assert!(query_has_file_intent("C:/docs/report"));
+        assert!(query_has_file_intent("docs\\report"));
+        assert!(!query_has_file_intent("weather tomorrow"));
+        assert!(!query_has_file_intent("alice@example.com"));
+        assert!(!query_has_file_intent("v1.2"));
+        assert!(inline_file_eligible("abc"));
+        assert!(inline_file_eligible("a/"));
+        assert!(!inline_file_eligible("ab"));
+        assert!(!inline_file_eligible("a b"));
+
+        let pending = build_root_fallback_items("weather tomorrow", true, false);
+        assert_eq!(pending[0].id.as_str(), FALLBACK_FILES_ID);
+        assert_eq!(pending[1].id.as_str(), "fallback:web");
+        let settled = build_root_fallback_items("weather tomorrow", false, false);
+        assert_eq!(settled[0].id.as_str(), "fallback:web");
+        assert_eq!(settled[1].id.as_str(), FALLBACK_FILES_ID);
+        let intent = build_root_fallback_items("report.pdf", false, false);
+        // File intent keeps files at row 0 even when the pending flag is off.
+        assert_eq!(intent[0].id.as_str(), FALLBACK_FILES_ID);
+        assert_eq!(intent[1].id.as_str(), "fallback:web");
+        let intent_first = build_root_fallback_items("report.pdf", true, true);
+        assert_eq!(intent_first[0].id.as_str(), FALLBACK_FILES_ID);
+        assert_eq!(intent_first[1].id.as_str(), FALLBACK_SEARCH_FOLDER_ID);
+        assert_eq!(intent_first[2].id.as_str(), "fallback:web");
+        assert_eq!(intent_first[3].id.as_str(), "fallback:github");
+    }
+
+    #[test]
+    fn inline_requests_carry_revision_and_drop_stale_session_completions() {
+        let mut state = initial_state();
+        let effects = state.apply(PaletteAction::SetQuery {
+            query: "alpha".into(),
+        });
+        let request_a = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::LoadInlineFiles {
+                    request,
+                    session,
+                    query,
+                    query_revision,
+                } => Some((*request, *session, query.clone(), *query_revision)),
+                _ => None,
+            })
+            .expect("inline request");
+        assert_eq!(request_a.2, "alpha");
+        assert_eq!(request_a.3, state.query_revision);
+        assert!(state.inline_pending());
+        assert!(state.inline_files.is_none());
+
+        // A -> B -> A: old completion carries the old request/revision.
+        let effects = state.apply(PaletteAction::SetQuery {
+            query: "beta".into(),
+        });
+        let request_b = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::LoadInlineFiles { request, .. } => Some(*request),
+                _ => None,
+            })
+            .expect("beta inline request");
+        assert!(has_cancel(&effects, request_a.0, RequestLane::InlineFiles));
+        let effects = state.apply(PaletteAction::SetQuery {
+            query: "alpha".into(),
+        });
+        let request_a2 = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::LoadInlineFiles {
+                    request,
+                    query_revision,
+                    ..
+                } => Some((*request, *query_revision)),
+                _ => None,
+            })
+            .expect("second alpha inline request");
+        assert_ne!(request_a2.0, request_a.0);
+        assert_ne!(request_a2.1, request_a.3);
+        let stale_result = InlineFileResults {
+            query: "alpha".into(),
+            items: vec![item("file:C:/stale.txt", "stale.txt")],
+            has_more: false,
+        };
+        state.apply(PaletteAction::CompleteInlineFiles {
+            request: request_a.0,
+            session: request_a.1,
+            query_revision: request_a.3,
+            result: Ok(stale_result.clone()),
+        });
+        assert!(state.inline_files.is_none());
+        assert!(state.inline_pending());
+        // Wrong session/revision from the current request is also rejected.
+        state.apply(PaletteAction::CompleteInlineFiles {
+            request: request_a2.0,
+            session: SessionId::new(state.session_id.get() + 99),
+            query_revision: request_a2.1,
+            result: Ok(stale_result.clone()),
+        });
+        state.apply(PaletteAction::CompleteInlineFiles {
+            request: request_a2.0,
+            session: state.session_id,
+            query_revision: request_a2.1.wrapping_sub(1),
+            result: Ok(stale_result.clone()),
+        });
+        assert!(state.inline_files.is_none());
+
+        let fresh = InlineFileResults {
+            query: "alpha".into(),
+            items: vec![item("file:C:/fresh.txt", "fresh.txt")],
+            has_more: false,
+        };
+        let effect_before = state.async_result_revision;
+        state.apply(PaletteAction::CompleteInlineFiles {
+            request: request_a2.0,
+            session: state.session_id,
+            query_revision: request_a2.1,
+            result: Ok(fresh.clone()),
+        });
+        assert!(!state.inline_pending());
+        assert_eq!(state.inline_files, Some(fresh));
+        assert_eq!(state.async_result_revision, effect_before + 1);
+
+        // Dismiss cancels in-flight work; the next session drops late results.
+        let effects = state.apply(PaletteAction::SetQuery {
+            query: "gamma".into(),
+        });
+        let request_g = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::LoadInlineFiles { request, .. } => Some(*request),
+                _ => None,
+            })
+            .unwrap();
+        let effects = state.apply(PaletteAction::Dismiss);
+        assert!(has_cancel(&effects, request_g, RequestLane::InlineFiles));
+        let old_session = SessionId::new(state.session_id.get() - 1);
+        state.apply(PaletteAction::CompleteInlineFiles {
+            request: request_g,
+            session: old_session,
+            query_revision: state.query_revision,
+            result: Ok(InlineFileResults {
+                query: "gamma".into(),
+                items: vec![item("file:C:/late.txt", "late.txt")],
+                has_more: false,
+            }),
+        });
+        assert!(state.inline_files.is_none());
+        let _ = request_b;
+    }
+
+    #[test]
+    fn root_scope_carries_query_restores_selection_and_clears_on_empty_query() {
+        let mut state = initial_state();
+        state.apply(PaletteAction::SetQuery {
+            query: "report".into(),
+        });
+        state.apply(PaletteAction::SetSelection { index: 1 });
+        let inline = InlineFileResults {
+            query: "report".into(),
+            items: vec![item("file:C:/report.txt", "report.txt")],
+            has_more: true,
+        };
+        let request = state.requests.inline_files.as_ref().unwrap().id;
+        state.apply(PaletteAction::CompleteInlineFiles {
+            request,
+            session: state.session_id,
+            query_revision: state.query_revision,
+            result: Ok(inline.clone()),
+        });
+        let anchor = ItemId::from("file:C:/report.txt");
+        let effects = state.apply(PaletteAction::EnterRootScope {
+            kind: RootScopeKind::Files,
+            query: "report".into(),
+            return_selected_id: Some(anchor.clone()),
+        });
+        assert_eq!(state.query, "report");
+        assert_eq!(
+            state.root_scope.as_ref().map(|scope| scope.kind),
+            Some(RootScopeKind::Files)
+        );
+        assert!(state.at_mode().find_mode);
+        assert_eq!(state.at_mode().find_query, "report");
+        assert_eq!(state.selected_index, 0);
+        assert!(state.inline_files.is_none());
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::LoadGlobalFiles { query, .. } if query == "report"
+        )));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::SearchProviders { .. }))
+        );
+
+        // Typing filters the dedicated view; Escape restores root query,
+        // selection anchor and previous inline file rows.
+        state.apply(PaletteAction::SetQuery {
+            query: "rep".into(),
+        });
+        assert_eq!(state.at_mode().find_query, "rep");
+        let effects = state.apply(PaletteAction::ExitRootScope);
+        assert!(state.root_scope.is_none());
+        assert_eq!(state.query, "report");
+        assert_eq!(state.selected_index, 1);
+        assert_eq!(state.selection_anchor, Some(anchor.clone()));
+        assert_eq!(state.inline_files, Some(inline));
+        assert!(state.user_interacted);
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::SearchProviders { query, .. } if query == "report"
+        )));
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::LoadInlineFiles { query, .. } if query == "report"
+        )));
+
+        // Entering folder scope and clearing the query returns to normal root
+        // browsing with an empty query.
+        state.apply(PaletteAction::EnterRootScope {
+            kind: RootScopeKind::Folder,
+            query: "report".into(),
+            return_selected_id: Some(anchor.clone()),
+        });
+        assert!(state.at_mode().folder_mode);
+        let effects = state.apply(PaletteAction::SetQuery {
+            query: String::new(),
+        });
+        assert!(state.root_scope.is_none());
+        assert_eq!(state.query, "");
+        assert_eq!(state.at_mode().at_raw, None);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::SearchProviders { .. }))
+        );
         assert!(state.provider_commands.is_empty());
     }
 }

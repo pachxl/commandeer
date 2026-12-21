@@ -7,4 +7,5 @@ mod open;
 mod pointer;
 mod redraw;
 mod requests;
+mod search_safety;
 mod support;

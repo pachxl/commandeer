@@ -3,6 +3,7 @@
 //! sleeps to wait for a timer or touches a real profile/browser/process list.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -355,24 +356,38 @@ impl RatesBackend for TestRates {
 
 type IndexedSearch = Arc<dyn Fn(&str) -> Option<Result<Vec<PaletteItem>, String>> + Send + Sync>;
 type GlobalSearch = Arc<dyn Fn(&str) -> Result<Vec<PaletteItem>, String> + Send + Sync>;
+type InlineSearch = Arc<
+    dyn Fn(&str, usize, &Arc<AtomicBool>) -> Option<Result<IndexedFileBatch, String>> + Send + Sync,
+>;
 
 struct TestFiles {
     indexed: IndexedSearch,
     global: GlobalSearch,
+    inline: Option<InlineSearch>,
+    explorer: Option<String>,
     indexed_calls: Arc<Mutex<Vec<String>>>,
     global_calls: Arc<Mutex<Vec<String>>>,
+    inline_calls: Arc<Mutex<Vec<String>>>,
 }
 impl TestFiles {
     fn new(indexed: IndexedSearch, global: GlobalSearch) -> Self {
         Self {
             indexed,
             global,
+            inline: None,
+            explorer: None,
             indexed_calls: Arc::new(Mutex::new(Vec::new())),
             global_calls: Arc::new(Mutex::new(Vec::new())),
+            inline_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
     fn default_none() -> Self {
         Self::new(Arc::new(|_| None), Arc::new(|_| Ok(Vec::new())))
+    }
+    fn with_inline(mut self, inline: InlineSearch, explorer: Option<String>) -> Self {
+        self.inline = Some(inline);
+        self.explorer = explorer;
+        self
     }
 }
 impl FileSearchBackend for TestFiles {
@@ -387,6 +402,21 @@ impl FileSearchBackend for TestFiles {
     fn capture_folder(&self, _: Option<isize>) {}
     fn list_folder(&self) -> Result<Vec<PaletteItem>, String> {
         Err("No File Explorer folder is focused".into())
+    }
+    fn explorer_folder(&self) -> Option<String> {
+        self.explorer.clone()
+    }
+    fn inline_candidates(
+        &self,
+        query: &str,
+        limit: usize,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<Result<IndexedFileBatch, String>> {
+        lock(&self.inline_calls).push(query.to_string());
+        match &self.inline {
+            Some(inline) => inline(query, limit, cancel),
+            None => Some(Ok(IndexedFileBatch::default())),
+        }
     }
 }
 
@@ -1105,16 +1135,19 @@ fn changed_process_snapshot_corrects_visible_kill_rows_and_preserves_selection()
     let vm = harness
         .engine
         .apply_action(&mut harness.state, PaletteAction::RefreshProviderSearch);
+    // Once the user navigated, a late provider refresh keeps the selected
+    // row's identity and on-screen position instead of reordering above it.
     assert_eq!(
         row_ids(&vm),
-        vec!["process:kill:demo-1", "process:kill:demo-2"]
+        vec!["process:kill:demo-2", "process:kill:demo-1"]
     );
     assert_eq!(
         vm.selected_item.as_ref().map(|item| item.id.as_str()),
         Some("process:kill:demo-1"),
-        "selection must follow the item by identity"
+        "selection must keep the item by identity"
     );
-    assert_eq!(vm.rows[0].item.sublabel.as_deref(), Some("50 MB"));
+    assert_eq!(vm.selected_index, 1);
+    assert_eq!(vm.rows[1].item.sublabel.as_deref(), Some("50 MB"));
 }
 
 #[test]
@@ -2423,4 +2456,251 @@ fn bench_bookmark_search_20000_ht_before_after() {
         after_p95 < 2.0,
         "prepared bookmark search p95 {after_p95:.4} ms exceeds 2 ms target"
     );
+}
+
+#[test]
+fn inline_files_are_index_only_bounded_and_replace_untouched_fallback() {
+    use crate::services::{IndexedFileBatch, IndexedFileCandidate};
+    let batch = IndexedFileBatch {
+        items: vec![
+            IndexedFileCandidate {
+                path: "C:/elsewhere/qwerty.pdf".into(),
+                modified: 0,
+                size: 0,
+            },
+            IndexedFileCandidate {
+                path: "C:/Explorer/deep/qwerty.pdf".into(),
+                modified: 0,
+                size: 0,
+            },
+            IndexedFileCandidate {
+                path: "C:/Explorer/qwerty.pdf".into(),
+                modified: 0,
+                size: 0,
+            },
+            IndexedFileCandidate {
+                path: "C:/other/qwerty.pdf".into(),
+                modified: 0,
+                size: 0,
+            },
+        ],
+        truncated: false,
+    };
+    let batch_for_search = batch.clone();
+    let files = TestFiles::new(
+        Arc::new(|_| panic!("inline path must never use indexed @find fallback")),
+        Arc::new(|_| panic!("inline path must never use Everything/walk global search")),
+    )
+    .with_inline(
+        Arc::new(move |query, limit, cancel| {
+            assert!(!cancel.load(Ordering::SeqCst));
+            assert_eq!(limit, 50);
+            Some(Ok(if query == "qwerty" {
+                batch_for_search.clone()
+            } else {
+                IndexedFileBatch::default()
+            }))
+        }),
+        Some("C:/Explorer".into()),
+    );
+    let world = World::with_files(files);
+    let files = world.files.clone();
+    let mut harness = Harness::new(world.services());
+    harness.wait_catalog();
+    harness.drain();
+
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "qwerty".into(),
+        },
+    );
+    // Pending inline lookup: row 0 is the safe file-search affordance, never web.
+    assert_eq!(row_ids(&vm)[0], "fallback:files");
+    assert_ne!(row_ids(&vm)[0], "fallback:web");
+
+    assert!(
+        harness
+            .engine
+            .shared
+            .search_lanes
+            .inline_files
+            .wait_idle(Duration::from_secs(2))
+    );
+    let actions = drain_actions_now(&harness.rx);
+    let completion = actions
+        .into_iter()
+        .find_map(|action| match action {
+            PaletteAction::CompleteInlineFiles {
+                request,
+                session,
+                query_revision,
+                result,
+            } => Some((request, session, query_revision, result)),
+            _ => None,
+        })
+        .expect("inline file completion");
+    assert_eq!(completion.1, harness.state.session_id);
+    assert_eq!(completion.2, harness.state.query_revision);
+    let result = completion.3.expect("inline lookup result");
+    assert_eq!(result.items.len(), 3);
+    assert!(result.has_more);
+    assert_eq!(result.items[0].id.as_str(), "file:C:/Explorer/qwerty.pdf");
+    assert_eq!(
+        result.items[1].id.as_str(),
+        "file:C:/Explorer/deep/qwerty.pdf"
+    );
+    assert_eq!(result.items[0].label, "qwerty.pdf");
+    assert!(result.items.iter().all(|item| item.sublabel.is_some()));
+
+    let vm = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::CompleteInlineFiles {
+            request: completion.0,
+            session: completion.1,
+            query_revision: completion.2,
+            result: Ok(result),
+        },
+    );
+    let ids = row_ids(&vm);
+    assert_eq!(ids[0], "file:C:/Explorer/qwerty.pdf");
+    assert!(ids.contains(&"fallback:show-all-files"));
+    assert!(ids.contains(&"fallback:search-folder"));
+    assert!(
+        !ids.iter()
+            .any(|id| *id == "fallback:web" || *id == "fallback:github")
+    );
+    assert_eq!(*lock(&files.inline_calls), vec!["qwerty"]);
+    assert!(lock(&files.indexed_calls).is_empty());
+    assert!(lock(&files.global_calls).is_empty());
+
+    // Short non-file queries skip the inline lookup entirely.
+    let _ = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery { query: "ab".into() },
+    );
+    assert_eq!(*lock(&files.inline_calls), vec!["qwerty"]);
+}
+
+#[test]
+fn inline_files_discard_superseded_and_dismissed_work() {
+    use crate::services::{IndexedFileBatch, IndexedFileCandidate};
+    let gate = Arc::new(Gate::new());
+    let gate_for_search = Arc::clone(&gate);
+    let files = TestFiles::new(
+        Arc::new(|_| panic!("inline path must not call indexed fallback")),
+        Arc::new(|_| panic!("inline path must not call Everything/walk")),
+    )
+    .with_inline(
+        Arc::new(move |query, _, _| {
+            gate_for_search.enter();
+            Some(Ok(IndexedFileBatch {
+                items: vec![IndexedFileCandidate {
+                    path: format!("C:/synthetic/{query}.txt"),
+                    modified: 0,
+                    size: 0,
+                }],
+                truncated: false,
+            }))
+        }),
+        None,
+    );
+    let world = World::with_files(files);
+    let files = world.files.clone();
+    let mut harness = Harness::new(world.services());
+    harness.wait_catalog();
+    harness.drain();
+    gate.block_call(1);
+
+    let _ = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "alpha".into(),
+        },
+    );
+    gate.wait_entered(Duration::from_secs(2));
+    let _ = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "beta".into(),
+        },
+    );
+    let _ = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "alpha".into(),
+        },
+    );
+    gate.release();
+    assert!(
+        harness
+            .engine
+            .shared
+            .search_lanes
+            .inline_files
+            .wait_idle(Duration::from_secs(2))
+    );
+    let actions = drain_actions_now(&harness.rx);
+    let completions: Vec<_> = actions
+        .into_iter()
+        .filter_map(|action| match action {
+            PaletteAction::CompleteInlineFiles {
+                request,
+                session,
+                query_revision,
+                result,
+            } => Some((request, session, query_revision, result)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completions.len(), 1, "only newest alpha revision lands");
+    let active = harness
+        .state
+        .requests
+        .inline_files
+        .as_ref()
+        .expect("newest request active");
+    assert_eq!(completions[0].0, active.id);
+    assert_eq!(completions[0].2, harness.state.query_revision);
+    assert_eq!(
+        completions[0].3.as_ref().unwrap().items[0].id.as_str(),
+        "file:C:/synthetic/alpha.txt"
+    );
+
+    // Dismiss while a lookup is running cancels it; reopen/type starts fresh.
+    gate.block_call(3);
+    let _ = harness.engine.apply_action(
+        &mut harness.state,
+        PaletteAction::SetQuery {
+            query: "gamma".into(),
+        },
+    );
+    gate.wait_entered(Duration::from_secs(2));
+    let effects = harness.state.apply(PaletteAction::Dismiss);
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        Effect::CancelRequest {
+            lane: RequestLane::InlineFiles,
+            ..
+        }
+    )));
+    let _ = harness.engine.dispatch(effects, &harness.state);
+    harness.drain();
+    gate.release();
+    assert!(
+        harness
+            .engine
+            .shared
+            .search_lanes
+            .inline_files
+            .wait_idle(Duration::from_secs(2))
+    );
+    let actions = drain_actions_now(&harness.rx);
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, PaletteAction::CompleteInlineFiles { .. })),
+        "dismissed inline job must not publish: {actions:?}"
+    );
+    assert_eq!(*lock(&files.inline_calls), vec!["alpha", "alpha", "gamma"]);
 }

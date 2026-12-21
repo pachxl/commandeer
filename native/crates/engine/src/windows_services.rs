@@ -37,8 +37,9 @@ use windows::core::{PCWSTR, w};
 
 use crate::services::{
     AppsBackend, AudioBackend, AutostartBackend, BookmarkBackend, ClipboardBackend,
-    ClipboardHandle, FileSearchBackend, HostServices, MonitorBackend, PreferenceBackend,
-    ProcessBackend, RatesBackend, ShellBackend, SystemClock, WindowsSettingsBackend,
+    ClipboardHandle, FileSearchBackend, HostServices, IndexedFileBatch, IndexedFileCandidate,
+    MonitorBackend, PreferenceBackend, ProcessBackend, RatesBackend, ShellBackend, SystemClock,
+    WindowsSettingsBackend,
 };
 
 struct BridgePreferences {
@@ -561,6 +562,29 @@ fn ranked_files(results: Vec<FileResult>, query: &str) -> Vec<PaletteItem> {
         .collect()
 }
 
+impl RealFiles {
+    /// Return the already-open, already-ready index without opening or
+    /// scanning anything on this thread.
+    fn ready_index(&self) -> Option<FileIndex> {
+        let state = {
+            let guard = self.state.try_lock().ok()?;
+            guard.as_ref().map(Arc::clone)?
+        };
+        while let Ok(event) = state.watcher.try_recv_event() {
+            if let IndexEvent::Ready {
+                scan_error: None, ..
+            } = event
+            {
+                state.ready.store(true, Ordering::Relaxed);
+            }
+        }
+        if !state.ready.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some(state.search.index().clone())
+    }
+}
+
 impl FileSearchBackend for RealFiles {
     fn indexed(&self, query: &str) -> Option<Result<Vec<PaletteItem>, String>> {
         // Never wait for startup/index work here: return None so the engine can
@@ -625,6 +649,40 @@ impl FileSearchBackend for RealFiles {
                 row
             })
             .collect())
+    }
+
+    fn explorer_folder(&self) -> Option<String> {
+        self.explorer.location()
+    }
+
+    fn inline_candidates(
+        &self,
+        query: &str,
+        limit: usize,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<Result<IndexedFileBatch, String>> {
+        if cancel.load(Ordering::SeqCst) {
+            return Some(Ok(IndexedFileBatch::default()));
+        }
+        let index = self.ready_index()?;
+        // Adapter point: swap `FileIndex::search` for the merged
+        // `indexed_candidates(query, limit, cancel)` API when this branch
+        // rebases onto codex/gpui-migration.
+        let results = index.search(query, limit).map(|files| {
+            let truncated = files.len() >= limit;
+            IndexedFileBatch {
+                items: files
+                    .into_iter()
+                    .map(|file| IndexedFileCandidate {
+                        path: file.path,
+                        modified: file.modified,
+                        size: file.size,
+                    })
+                    .collect(),
+                truncated,
+            }
+        });
+        Some(results)
     }
 
     fn warm(&self) {

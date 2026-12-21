@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use commandeer_core::perf::{self, Mark};
 use commandeer_engine::ViewModelRow;
-use gpui::{AnyElement, CursorStyle, FontWeight, Role, ScrollHandle, div, img, prelude::*};
+use gpui::{
+    AnyElement, CursorStyle, FontWeight, MouseButton, Role, ScrollHandle, div, img, prelude::*,
+};
 
 use crate::theme::font_family_mono;
 use crate::views::layout::scaled_px as px;
@@ -21,6 +23,7 @@ use crate::{
     },
 };
 
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn results_grid(
     theme: &PaletteTheme,
     rows: &Arc<Vec<ViewModelRow>>,
@@ -29,6 +32,35 @@ pub fn results_grid(
     columns: Option<u32>,
     icons: &IconMap,
     on_select: RowSelectCallback,
+    on_hover: RowSelectCallback,
+    scroll_handle: &ScrollHandle,
+    scroll_to_selection: bool,
+) -> AnyElement {
+    results_grid_with_release(
+        theme,
+        rows,
+        displays,
+        selected_index,
+        columns,
+        icons,
+        on_select.clone(),
+        on_select,
+        on_hover,
+        scroll_handle,
+        scroll_to_selection,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn results_grid_with_release(
+    theme: &PaletteTheme,
+    rows: &Arc<Vec<ViewModelRow>>,
+    displays: &RowDisplays,
+    selected_index: usize,
+    columns: Option<u32>,
+    icons: &IconMap,
+    on_select: RowSelectCallback,
+    on_release: RowSelectCallback,
     on_hover: RowSelectCallback,
     scroll_handle: &ScrollHandle,
     scroll_to_selection: bool,
@@ -177,9 +209,15 @@ pub fn results_grid(
             );
         }
         let select_callback = on_select.clone();
+        let release_callback = on_release.clone();
         let hover_callback = on_hover.clone();
         cell = cell
-            .on_click(move |_, window, cx| select_callback(index, window, cx))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                select_callback(index, window, cx)
+            })
+            .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                release_callback(index, window, cx)
+            })
             .on_mouse_move(move |_, window, cx| hover_callback(index, window, cx));
         grid = grid.child(cell);
     }

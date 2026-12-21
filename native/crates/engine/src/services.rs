@@ -262,6 +262,21 @@ pub trait RatesBackend: Send + Sync {
     fn get_rates(&self) -> Result<CurrencyRates, String>;
 }
 
+/// Raw indexed-file candidate returned by an index-only inline lookup.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct IndexedFileCandidate {
+    pub path: String,
+    pub modified: i64,
+    pub size: i64,
+}
+
+/// Bounded indexed candidate batch for inline root file matches.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct IndexedFileBatch {
+    pub items: Vec<IndexedFileCandidate>,
+    pub truncated: bool,
+}
+
 /// Native two-stage file search and active-folder snapshot.
 pub trait FileSearchBackend: Send + Sync {
     /// Fast indexed results queried immediately; `None` falls back to the
@@ -281,6 +296,21 @@ pub trait FileSearchBackend: Send + Sync {
     fn capture_folder(&self, hwnd: Option<isize>);
     /// Enumerate the folder captured for this palette session.
     fn list_folder(&self) -> Result<Vec<PaletteItem>, String>;
+    /// Folder captured from File Explorer for the current palette session.
+    fn explorer_folder(&self) -> Option<String> {
+        None
+    }
+    /// Index-only bounded candidates for inline root file matches. Must NEVER
+    /// invoke Everything IPC, walkdir or filesystem scans. `None` means the
+    /// index is unavailable or not ready yet.
+    fn inline_candidates(
+        &self,
+        _query: &str,
+        _limit: usize,
+        _cancel: &Arc<AtomicBool>,
+    ) -> Option<Result<IndexedFileBatch, String>> {
+        Some(Ok(IndexedFileBatch::default()))
+    }
     /// Optional background warm-up started once at launch. Default no-op.
     fn warm(&self) {}
 }

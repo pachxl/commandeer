@@ -57,8 +57,8 @@ pub use layout::{
 };
 pub use markdown::{InlineSpan, MarkdownBlock, estimate_markdown_height, markdown_body};
 pub use result_row::RowSelectCallback;
-pub use results_grid::results_grid;
-pub use results_list::{IconMap, results_list};
+pub use results_grid::{results_grid, results_grid_with_release};
+pub use results_list::{IconMap, results_list, results_list_with_release};
 pub use search_bar::search_bar;
 pub use slider_input::{SliderChangeCallback, slider_input};
 pub use state_panel::{StateKind, state_panel};

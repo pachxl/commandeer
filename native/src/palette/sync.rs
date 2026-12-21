@@ -8,7 +8,10 @@ use std::{
 };
 
 use commandeer_core::{
-    palette::{ConfirmFocus, ConfirmationRequestId, PaletteAction, PaletteItem, StepKind},
+    palette::{
+        ConfirmFocus, ConfirmationRequestId, ItemId, PaletteAction, PaletteItem, SessionId,
+        StepKind,
+    },
     perf::{self, Mark},
 };
 use commandeer_engine::{FooterViewModel, ViewModel, ViewModelRow};
@@ -56,6 +59,15 @@ pub(crate) struct FooterStrings {
     pub(crate) navigation_icon: Option<SharedString>,
 }
 
+/// Pointer-down target bound to the query revision and painted row identity.
+#[derive(Clone)]
+pub(crate) struct PointerPress {
+    pub(crate) session: SessionId,
+    pub(crate) query_revision: u64,
+    pub(crate) item_id: ItemId,
+    pub(crate) index: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct RedrawState {
     pub(crate) last_pointer: Option<Point<Pixels>>,
@@ -67,6 +79,9 @@ pub(crate) struct RedrawState {
     confirm_request: Option<ConfirmationRequestId>,
     confirm_restore_focus: Option<FocusHandle>,
     pub(crate) slider_label: SharedString,
+    pub(crate) pointer_press: Option<PointerPress>,
+    pub(crate) root_scope_scroll: Option<Point<Pixels>>,
+    pub(crate) restore_scope_scroll_pending: bool,
 }
 
 /// Fast equality for async results: identical shared rows plus equal remaining
@@ -199,6 +214,7 @@ impl Palette {
             self.focus_current_step(window, cx);
         }
 
+        self.sync_root_scope_scroll();
         if self.visible {
             self.sync_icons(cx);
             self.sync_detail(window, cx);
@@ -537,6 +553,19 @@ impl Palette {
         displays
     }
 
+    /// Remember the root list scroll offset while a find/folder scope is open
+    /// and restore it when Escape returns to the root query.
+    fn sync_root_scope_scroll(&mut self) {
+        let in_scope = self.state.root_scope.is_some();
+        if in_scope && self.redraw.root_scope_scroll.is_none() {
+            let offset = self.list_scroll.0.borrow().base_handle.offset();
+            self.redraw.root_scope_scroll = Some(offset);
+        } else if !in_scope && let Some(offset) = self.redraw.root_scope_scroll.take() {
+            self.list_scroll.0.borrow().base_handle.set_offset(offset);
+            self.redraw.restore_scope_scroll_pending = true;
+        }
+    }
+
     pub(crate) fn scroll_gate(
         &mut self,
         vm: &ViewModel,
@@ -548,6 +577,7 @@ impl Palette {
         let columns = columns.unwrap_or(GRID_COLUMNS).max(1);
         let keyboard_scroll = self.redraw.keyboard_scroll;
         self.redraw.keyboard_scroll = false;
+        let restore_scope_scroll = std::mem::take(&mut self.redraw.restore_scope_scroll_pending);
         let gate = &mut self.redraw.scroll;
         let rows_changed = match &gate.rows {
             Some(prev) => !(Arc::ptr_eq(prev, &vm.rows) || prev.as_ref() == vm.rows.as_ref()),
@@ -559,11 +589,12 @@ impl Palette {
             || gate.viewport != viewport
             || gate.grid != grid
             || gate.columns != columns;
-        let should_scroll = !gate.valid
-            || session_changed
-            || rows_changed
-            || viewport_changed
-            || (keyboard_scroll && selection_changed);
+        let should_scroll = !restore_scope_scroll
+            && (!gate.valid
+                || session_changed
+                || rows_changed
+                || viewport_changed
+                || (keyboard_scroll && selection_changed));
         gate.valid = true;
         gate.session = session;
         gate.rows = Some(Arc::clone(&vm.rows));
