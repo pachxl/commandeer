@@ -14,9 +14,9 @@ use commandeer_core::palette::{
 use commandeer_core::ranking::{FrecencyStore, SearchRecord, SearchSource, rank_global_file_items};
 use commandeer_engine::{
     AppsBackend, AudioBackend, AutostartBackend, BookmarkBackend, ClipboardBackend, Clock,
-    ConfigBackend, Engine, EngineEvent, FileSearchBackend, HostServices, MonitorBackend,
-    PreferenceBackend, ProcessBackend, RatesBackend, ScriptBackend, ShellBackend, StoreBackend,
-    UiRequest, WindowsSettingsBackend,
+    ConfigBackend, Engine, EngineEvent, FileSearchBackend, HostServices, IndexedFileBatch,
+    IndexedFileCandidate, MonitorBackend, PreferenceBackend, ProcessBackend, RatesBackend,
+    ScriptBackend, ShellBackend, StoreBackend, UiRequest, WindowsSettingsBackend,
 };
 use commandeer_files::{Bookmark, FileIndex, FileResult, FileSearchService, SearchLocations};
 use commandeer_providers::{
@@ -292,6 +292,7 @@ pub const CAPTURED_FOLDER: &str = "C:/Users/demo/Documents/Reports";
 
 struct FakeFiles {
     search: FileSearchService,
+    index: FileIndex,
     all_paths: Arc<Vec<String>>,
     active_folder: Mutex<Option<String>>,
 }
@@ -355,6 +356,36 @@ impl FileSearchBackend for FakeFiles {
         // IPC or real filesystem walk is performed.
         Ok(self.ranked_indexed(query))
     }
+    fn explorer_folder(&self) -> Option<String> {
+        self.active_folder.lock().unwrap().clone()
+    }
+    /// Mirrors `RealFiles::inline_candidates`: index-only, cancellable.
+    fn inline_candidates(
+        &self,
+        query: &str,
+        limit: usize,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<Result<IndexedFileBatch, String>> {
+        if cancel.load(Ordering::SeqCst) {
+            return Some(Ok(IndexedFileBatch::default()));
+        }
+        Some(
+            self.index
+                .indexed_candidates(query, limit, cancel)
+                .map(|batch| IndexedFileBatch {
+                    items: batch
+                        .items
+                        .into_iter()
+                        .map(|file| IndexedFileCandidate {
+                            path: file.path,
+                            modified: file.modified,
+                            size: file.size,
+                        })
+                        .collect(),
+                    truncated: batch.truncated,
+                }),
+        )
+    }
     fn capture_folder(&self, hwnd: Option<isize>) {
         let mut active = self.active_folder.lock().unwrap();
         *active = match hwnd {
@@ -410,6 +441,7 @@ pub fn open_file_backend(paths: Arc<Vec<String>>, index: &FileIndex) -> Arc<dyn 
     );
     Arc::new(FakeFiles {
         search,
+        index: index.clone(),
         all_paths: paths,
         active_folder: Mutex::new(None),
     })
@@ -739,7 +771,7 @@ impl EngineSession {
         loop {
             self.drain_nonblocking(Some(&mut *state), &mut outcome);
             let elapsed = start.elapsed();
-            if state.loading && elapsed < max_wait {
+            if (state.loading || state.inline_pending()) && elapsed < max_wait {
                 thread::sleep(Duration::from_millis(1));
                 last_activity = Instant::now();
                 continue;
