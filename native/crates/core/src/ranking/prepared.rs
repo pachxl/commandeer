@@ -5,6 +5,7 @@
 //! normalization, case folding, word boundaries and character-class bonuses
 //! once so repeated queries only run the matcher and score accumulation.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -43,9 +44,16 @@ const APP_PREFIX_BONUS: f64 = 2.5;
 const APP_SKIPPED_WORD_PENALTY: f64 = 1.0;
 /// Bound the second-pass typo scan so a complete miss stays predictable.
 const MAX_TYPO_SCAN: usize = 8_192;
-/// Long note/body fields are ignored for keyword-only matches so an incidental
-/// mention cannot crowd out visible titles.
+/// Long note/body fields skip verbatim keyword matching so an incidental
+/// mention cannot crowd out visible titles, but a distinctive word still finds
+/// them through a bounded whole-word/word-prefix fallback.
 const MAX_SECONDARY_TEXT_CHARS: usize = 1_024;
+const LONG_NOTE_MIN_TOKEN_CHARS: usize = 4;
+/// Kept below the minimum short-text weight (`0.55 * SEARCH_TEXT_WEIGHT`) so
+/// long-note matches always sort below matches found in short text.
+const LONG_NOTE_WEIGHT: f64 = 0.2;
+const LONG_NOTE_WORD_QUALITY: f64 = 0.9;
+const LONG_NOTE_PREFIX_QUALITY: f64 = 0.8;
 /// Single-character label score at or above this value can never be beaten by
 /// a weighted secondary field (sublabel weight 0.5 * maximum 160).
 const SINGLE_CHAR_LABEL_DOMINATES: f64 = 80.0;
@@ -130,12 +138,62 @@ fn fold_char(c: char) -> char {
     char::from_u32(rune).unwrap_or(lower)
 }
 
+/// Combining dot above produced by lowercasing `İ` (`i` + U+0307). Record
+/// folding lowers per character (the Unicode lowercase of `İ` is `i`), so
+/// dropping the mark on both sides keeps query and record folds symmetric.
+const COMBINING_DOT_ABOVE: char = '\u{307}';
+
 fn fold_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
+        if c == COMBINING_DOT_ABOVE {
+            continue;
+        }
         out.push(fold_char(c));
     }
     out
+}
+
+fn starts_with_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+/// Remove URL scheme noise (`http://`, `https://` and an optional `www.`
+/// directly after the scheme) from text used for matching. Case-insensitive and
+/// applied to every occurrence; returns the original text when none appear.
+fn strip_url_scheme_noise(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last_copied = 0usize;
+    let mut index = 0usize;
+    while index + 7 <= bytes.len() {
+        let scheme_len = if starts_with_ascii_ci(&bytes[index..], b"https://") {
+            8
+        } else if starts_with_ascii_ci(&bytes[index..], b"http://") {
+            7
+        } else {
+            0
+        };
+        if scheme_len == 0 {
+            index += 1;
+            continue;
+        }
+        let mut skip = scheme_len;
+        if starts_with_ascii_ci(&bytes[index + skip..], b"www.") {
+            skip += 4;
+        }
+        let buffer = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buffer.push_str(&text[last_copied..index]);
+        index += skip;
+        last_copied = index;
+    }
+    match out {
+        Some(mut buffer) => {
+            buffer.push_str(&text[last_copied..]);
+            Cow::Owned(buffer)
+        }
+        None => Cow::Borrowed(text),
+    }
 }
 
 fn mask_bit(c: char) -> Option<u64> {
@@ -185,7 +243,10 @@ impl WordData {
             };
         }
         let normalized = js::nfc(text);
-        let chars: Vec<char> = normalized.chars().collect();
+        let chars: Vec<char> = normalized
+            .chars()
+            .filter(|&c| c != COMBINING_DOT_ABOVE)
+            .collect();
         let mut fold = String::with_capacity(text.len());
         let mut initials = Vec::new();
         let mut words = Vec::new();
@@ -386,8 +447,10 @@ impl PreparedRootRecord {
         let alias_text = alias.map(PreparedText::new);
         let alias_data = alias.map(|alias| WordData::new(alias, false));
         let label_data = WordData::new(label, true);
-        let sublabel_data = WordData::new(sublabel.unwrap_or(""), false);
-        let search_text_data = WordData::new(search_text.unwrap_or(""), false);
+        let sublabel_match = strip_url_scheme_noise(sublabel.unwrap_or(""));
+        let search_text_match = strip_url_scheme_noise(search_text.unwrap_or(""));
+        let sublabel_data = WordData::new(sublabel_match.as_ref(), false);
+        let search_text_data = WordData::new(search_text_match.as_ref(), false);
         let search_mask = label_data.mask
             | sublabel_data.mask
             | search_text_data.mask
@@ -396,10 +459,10 @@ impl PreparedRootRecord {
             id: id.to_owned(),
             label: PreparedText::new(label),
             sublabel: sublabel
-                .map(PreparedText::new)
+                .map(|_| PreparedText::new(sublabel_match.as_ref()))
                 .unwrap_or_else(PreparedText::empty),
             search_text: search_text
-                .map(PreparedText::new)
+                .map(|_| PreparedText::new(search_text_match.as_ref()))
                 .unwrap_or_else(PreparedText::empty),
             label_lower: js::js_to_lowercase(label),
             label_data,
@@ -490,7 +553,14 @@ struct RootQuery {
 
 impl RootQuery {
     fn new(query: &str) -> Self {
-        let trimmed = js::js_trim(query);
+        let raw_trimmed = js::js_trim(query);
+        let stripped = strip_url_scheme_noise(raw_trimmed);
+        let sanitized = js::js_trim(stripped.as_ref());
+        let trimmed = if sanitized.is_empty() {
+            raw_trimmed
+        } else {
+            sanitized
+        };
         let trimmed_lower = js::js_to_lowercase(trimmed);
         if trimmed_lower.is_empty() {
             return Self {
@@ -1110,12 +1180,77 @@ fn secondary_token_score(
                 best = weighted;
             }
         }
+        if best <= 0.0
+            && record.search_text_data.char_count > MAX_SECONDARY_TEXT_CHARS
+            && !record.search_text_data.empty
+            && token.char_count >= LONG_NOTE_MIN_TOKEN_CHARS
+            && mask_allows(record.search_text_data.mask, token.mask)
+            && let Some(quality) = match_token_in_long_text(token, &record.search_text_data)
+        {
+            best = quality * LONG_NOTE_WEIGHT;
+        }
         if best <= 0.0 {
             return None;
         }
         total += best;
     }
     Some((total / token_count as f64) * SECONDARY_SCORE_SCALE)
+}
+
+/// Bounded whole-word / word-prefix scan for long note bodies. Tokens must be
+/// word-like (`alphanumeric`), begin at a word boundary, and identify a unique
+/// word in the body; short substrings, letters inside a word and incidental
+/// repeated mentions never match.
+fn match_token_in_long_text(token: &QueryToken, data: &WordData) -> Option<f64> {
+    if token.char_count < LONG_NOTE_MIN_TOKEN_CHARS
+        || data.empty
+        || token.folded.is_empty()
+        || !token.chars.iter().all(|c| c.is_alphanumeric())
+    {
+        return None;
+    }
+    let fold = data.fold.as_str();
+    let needle = token.folded.as_str();
+    let mut found: Option<bool> = None;
+    let mut search_from = 0usize;
+    while search_from < fold.len() {
+        let Some(offset) = fold[search_from..].find(needle) else {
+            break;
+        };
+        let position = search_from + offset;
+        let at_boundary = position == 0
+            || fold[..position]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+        if at_boundary {
+            if found.is_some() {
+                return None;
+            }
+            let after = position + needle.len();
+            let whole_word = after >= fold.len()
+                || fold[after..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric());
+            found = Some(whole_word);
+            search_from = after;
+        } else {
+            search_from = position
+                + fold[position..]
+                    .chars()
+                    .next()
+                    .map(|c| c.len_utf8())
+                    .unwrap_or(1);
+        }
+    }
+    found.map(|whole_word| {
+        if whole_word {
+            LONG_NOTE_WORD_QUALITY
+        } else {
+            LONG_NOTE_PREFIX_QUALITY
+        }
+    })
 }
 
 fn evaluate_single_char(
@@ -1292,18 +1427,25 @@ fn evaluate_multi(
     }
     if eval.is_none() {
         scratch.token_matches.clear();
-        let mut all_label = label_may && !record.label.empty && !query.tokens.is_empty();
-        if all_label {
+        let has_label_tokens = !record.label.empty && !query.tokens.is_empty();
+        if has_label_tokens {
             for token in &query.tokens {
-                let matched = match_token_in_label(token, &record.label_data);
-                if matched.is_none() {
-                    all_label = false;
-                }
+                // Each token only needs its own mask; the full union mask above
+                // is reserved for whole-label matching so a token that matched
+                // the label stays visible to Secondary scoring when another
+                // token comes from a secondary field.
+                let matched = if mask_allows(record.label_data.mask, token.mask) {
+                    match_token_in_label(token, &record.label_data)
+                } else {
+                    None
+                };
                 scratch.token_matches.push(matched);
             }
         } else {
             scratch.token_matches.resize(query.tokens.len(), None);
         }
+        let all_label =
+            has_label_tokens && label_may && scratch.token_matches.iter().all(Option::is_some);
         if all_label {
             let (class, score) = match app_later_word_score(record, query, &scratch.token_matches) {
                 Some(score) => (MatchClass::Prefix, score),
@@ -1474,7 +1616,8 @@ fn typo_match(record: &PreparedRootRecord, query: &RootQuery) -> Option<f64> {
                     break;
                 }
             }
-            if !found {
+            if !found || used_typo {
+                // One edit for the whole query, not one per token.
                 return None;
             }
             used_typo = true;
@@ -1767,10 +1910,14 @@ pub fn build_query_results_prepared_subset(
 /// guaranteed to equal a fresh full ranking.
 ///
 /// Appending ASCII to a trimmed, single-token query preserves subsequence and
-/// token matches, so previous results contain every next result. Multi-token
-/// queries can add or reorder token matches, and any query with a typo-eligible
-/// token can trigger the bounded typo pass over records outside the previous
-/// subset, so both conservatively disable narrowing.
+/// token matches, so previous results contain every next result. Queries with
+/// any separator (spaces, hyphens, underscores, slashes) are rejected:
+/// composites tokenize differently across separators and fzf patterns require
+/// literal spaces, so a later query can add matches the previous one lacked.
+/// Multi-token space queries therefore stay unnarrowed as before. A query with
+/// a typo-eligible token can trigger the bounded typo pass over records outside
+/// the previous subset, and crossing the long-note word threshold can introduce
+/// a long-body word-prefix match, so both also conservatively disable narrowing.
 pub fn can_narrow_ranked_query(prev: &str, next: &str) -> bool {
     if prev.is_empty() || !next.starts_with(prev) || next.len() <= prev.len() {
         return false;
@@ -1784,9 +1931,7 @@ pub fn can_narrow_ranked_query(prev: &str, next: &str) -> bool {
     if js::utf16_len(prev) < 2 || js::utf16_len(next) < 2 {
         return false;
     }
-    if prev.bytes().any(|b| b.is_ascii_whitespace())
-        || next.bytes().any(|b| b.is_ascii_whitespace())
-    {
+    if prev.chars().any(is_query_separator) || next.chars().any(is_query_separator) {
         return false;
     }
     let lowered = js::js_to_lowercase(next);
@@ -1794,7 +1939,66 @@ pub fn can_narrow_ranked_query(prev: &str, next: &str) -> bool {
         let count = token.chars().count();
         (4..=64).contains(&count) && token.chars().all(|c| c.is_alphabetic())
     });
-    !typo_eligible
+    if typo_eligible {
+        return false;
+    }
+    // Calculator tool answers require a non-alphabetic expression; entering
+    // that mode can match a long search text the plain query never examined.
+    let next_tool_expression_like = lowered.chars().any(|c| !c.is_alphabetic());
+    let prev_tool_expression_like = prev.chars().any(|c| !c.is_alphabetic());
+    if next_tool_expression_like && !prev_tool_expression_like {
+        return false;
+    }
+    let prev_chars = prev.chars().count();
+    let next_chars = next.chars().count();
+    !(prev_chars < LONG_NOTE_MIN_TOKEN_CHARS && next_chars >= LONG_NOTE_MIN_TOKEN_CHARS)
+}
+
+/// Prepared query for classifying many file candidates while reusing the
+/// normalized query pattern and matcher scratch storage.
+pub struct FileClassifier {
+    query: RootQuery,
+    scratch: RankingScratch,
+}
+
+impl FileClassifier {
+    pub fn new(query: &str) -> Self {
+        Self {
+            query: RootQuery::new(query),
+            scratch: RankingScratch::default(),
+        }
+    }
+
+    /// Classify a file candidate (basename + full path) using the same match
+    /// classes and scoring scale as root ranking.
+    pub fn classify(&mut self, name: &str, path: &str) -> Option<(MatchClass, f64)> {
+        if self.query.trimmed_empty {
+            return None;
+        }
+        let record = PreparedRootRecord::from_parts(
+            "",
+            name,
+            None,
+            if path.is_empty() { None } else { Some(path) },
+            false,
+            None,
+            false,
+        );
+        let eval = if self.query.single_char {
+            evaluate_single_char(&record, &self.query, &mut self.scratch)
+        } else {
+            evaluate_multi(&record, &self.query, &mut self.scratch)
+        };
+        if let Some(eval) = eval {
+            return Some((eval.class, eval.score));
+        }
+        if self.query.typo_pass_eligible
+            && let Some(score) = typo_match(&record, &self.query)
+        {
+            return Some((MatchClass::Typo, score));
+        }
+        None
+    }
 }
 
 /// Classify a file candidate (basename + full path) using the same match
@@ -1803,34 +2007,7 @@ pub fn classify_file(query: &str, name: &str, path: &str) -> Option<(MatchClass,
     if js_trim(query).is_empty() {
         return None;
     }
-    let record = PreparedRootRecord::from_parts(
-        "",
-        name,
-        None,
-        if path.is_empty() { None } else { Some(path) },
-        false,
-        None,
-        false,
-    );
-    let query = RootQuery::new(query);
-    if query.trimmed_empty {
-        return None;
-    }
-    let mut scratch = RankingScratch::default();
-    let eval = if query.single_char {
-        evaluate_single_char(&record, &query, &mut scratch)
-    } else {
-        evaluate_multi(&record, &query, &mut scratch)
-    };
-    if let Some(eval) = eval {
-        return Some((eval.class, eval.score));
-    }
-    if query.typo_pass_eligible
-        && let Some(score) = typo_match(&record, &query)
-    {
-        return Some((MatchClass::Typo, score));
-    }
-    None
+    FileClassifier::new(query).classify(name, path)
 }
 
 /// Prepared highlight query shared by every visible row in one row build.
