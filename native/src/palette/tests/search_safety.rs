@@ -6,6 +6,7 @@ use std::time::Duration;
 use commandeer_core::palette::{
     InlineFileResults, ItemId, ItemPayload, PaletteAction, PaletteItem, RootScopeKind,
 };
+use commandeer_core::ranking::MatchClass;
 use commandeer_engine::EngineEvent;
 use gpui::{
     InputPreference, Keystroke, KeystrokeEvent, Modifiers, MouseButton, TestAppContext,
@@ -23,6 +24,15 @@ fn row_ids(cx: &mut VisualTestContext, world: &World) -> Vec<String> {
             .map(|row| row.item.id.as_str().to_owned())
             .collect()
     })
+}
+
+fn keystroke(name: &'static str) -> KeystrokeEvent {
+    KeystrokeEvent {
+        keystroke: Keystroke::parse(name).unwrap(),
+        input_preference: InputPreference::KeyBindings,
+        action: None,
+        context_stack: Vec::new(),
+    }
 }
 
 #[gpui::test]
@@ -187,6 +197,270 @@ fn enter_before_paint_while_file_results_arrive_stays_on_painted_target(cx: &mut
         Some(RootScopeKind::Files)
     );
     assert!(world.shell.opened_paths.lock().unwrap().is_empty());
+    assert!(world.shell.opened_urls.lock().unwrap().is_empty());
+    barrier.release();
+}
+
+#[gpui::test]
+fn navigation_before_paint_never_activates_an_unseen_async_file(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    world.draw(cx);
+    let barrier = world.files.hold_inline();
+    world.files.set_inline_paths(&["C:/Docs/qwerty.pdf"], false);
+    cx.simulate_input("qwerty");
+    assert!(barrier.wait_entered(Duration::from_secs(2)));
+    world.draw(cx);
+    assert_eq!(row_ids(cx, &world)[0], "fallback:files");
+
+    let (request, session, query_revision) = world.view(cx, |palette| {
+        let active = palette
+            .state
+            .requests
+            .inline_files
+            .as_ref()
+            .expect("inline request active");
+        (
+            active.id,
+            palette.state.session_id,
+            palette.state.query_revision,
+        )
+    });
+    let file = PaletteItem {
+        id: "file:C:/Docs/qwerty.pdf".into(),
+        label: "qwerty.pdf".into(),
+        icon: "file".into(),
+        icon_path: Some("C:/Docs/qwerty.pdf".into()),
+        action_label: Some("Open".into()),
+        data: ItemPayload::Text("C:/Docs/qwerty.pdf".into()),
+        source: Some(commandeer_core::palette::CommandSource::File),
+        ..PaletteItem::default()
+    };
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.on_engine_event(
+                EngineEvent::Action(PaletteAction::CompleteInlineFiles {
+                    request,
+                    session,
+                    query_revision,
+                    result: Ok(InlineFileResults {
+                        query: "qwerty".into(),
+                        items: vec![file],
+                        has_more: false,
+                        best_class: Some(MatchClass::Prefix),
+                    }),
+                }),
+                window,
+                cx,
+            );
+            // Painted list is the three fallbacks; Down then Enter land
+            // before the next paint.
+            assert!(palette.on_keystroke(&keystroke("down"), window, cx));
+            assert!(palette.on_keystroke(&keystroke("enter"), window, cx));
+        });
+    });
+    world.wait_until(cx, |palette| {
+        palette.state.root_scope.is_some()
+            || palette.state.pending_operation.is_some()
+            || !palette.visible
+    });
+    world.settle(cx);
+    assert_eq!(
+        world.view(cx, |palette| palette
+            .state
+            .root_scope
+            .as_ref()
+            .map(|s| s.kind)),
+        Some(RootScopeKind::Files)
+    );
+    assert!(
+        world.shell.opened_paths.lock().unwrap().is_empty(),
+        "Enter must not open the unseen async file"
+    );
+    assert!(world.shell.opened_urls.lock().unwrap().is_empty());
+    barrier.release();
+}
+
+#[gpui::test]
+fn rapid_navigation_before_paint_resolves_next_painted_row_by_id(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(
+        cx,
+        vec![
+            script("Qwrty Zeta", "C:/synthetic/qwrty-z.ps1"),
+            script("Qwerty Alpha", "C:/synthetic/qwrty-a.ps1"),
+            script("Qwerty Beta", "C:/synthetic/qwrty-b.ps1"),
+        ],
+    );
+    world.show(cx);
+    world.wait_until(cx, |palette| palette.vm.rows.len() >= 3);
+    let barrier = world.files.hold_inline();
+    world.files.set_inline_paths(&["C:/Docs/qwrty"], false);
+    cx.simulate_input("qwrty");
+    assert!(barrier.wait_entered(Duration::from_secs(2)));
+    world.draw(cx);
+    let painted = row_ids(cx, &world);
+    assert_eq!(painted.len(), 3, "painted rows: {painted:?}");
+    assert_eq!(painted[0], "script:C:/synthetic/qwrty-z.ps1");
+    assert!(painted.iter().all(|id| id.starts_with("script:")));
+    let expected_target = painted[2].trim_start_matches("script:").to_owned();
+
+    let (request, session, query_revision) = world.view(cx, |palette| {
+        let active = palette
+            .state
+            .requests
+            .inline_files
+            .as_ref()
+            .expect("inline request active");
+        (
+            active.id,
+            palette.state.session_id,
+            palette.state.query_revision,
+        )
+    });
+    let file = PaletteItem {
+        id: "file:C:/Docs/qwrty".into(),
+        label: "qwrty".into(),
+        icon: "file".into(),
+        icon_path: Some("C:/Docs/qwrty".into()),
+        action_label: Some("Open".into()),
+        data: ItemPayload::Text("C:/Docs/qwrty".into()),
+        source: Some(commandeer_core::palette::CommandSource::File),
+        ..PaletteItem::default()
+    };
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.on_engine_event(
+                EngineEvent::Action(PaletteAction::CompleteInlineFiles {
+                    request,
+                    session,
+                    query_revision,
+                    result: Ok(InlineFileResults {
+                        query: "qwrty".into(),
+                        items: vec![file],
+                        has_more: false,
+                        best_class: Some(MatchClass::Exact),
+                    }),
+                }),
+                window,
+                cx,
+            );
+            // The async exact file now sits between the strong and weak
+            // locals live, while the painted list is the three local scripts.
+            // Two Downs must select the third painted row by id before Enter,
+            // not skip over the unseen file.
+            assert_eq!(palette.vm.rows[1].item.id.as_str(), "file:C:/Docs/qwrty");
+            assert!(palette.on_keystroke(&keystroke("down"), window, cx));
+            assert!(palette.on_keystroke(&keystroke("down"), window, cx));
+            assert!(palette.on_keystroke(&keystroke("enter"), window, cx));
+        });
+    });
+    world.wait_until(cx, |palette| {
+        !world.scripts.runs.lock().unwrap().is_empty()
+            || !world.shell.opened_paths.lock().unwrap().is_empty()
+            || !palette.visible
+    });
+    world.settle(cx);
+    assert!(world.shell.opened_paths.lock().unwrap().is_empty());
+    assert_eq!(
+        world.scripts.runs.lock().unwrap().as_slice(),
+        [expected_target.as_str()]
+    );
+    barrier.release();
+}
+
+#[gpui::test]
+fn pointer_release_is_cancelled_when_selection_or_panel_changes(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    world.draw(cx);
+    let barrier = world.files.hold_inline();
+    world.files.set_inline_paths(&["C:/Docs/qwerty.pdf"], false);
+    cx.simulate_input("qwerty");
+    assert!(barrier.wait_entered(Duration::from_secs(2)));
+    world.draw(cx);
+    let rect = cx.debug_bounds("result-row-0").expect("row 0");
+    let target = rect.center();
+    cx.simulate_mouse_down(target, gpui::MouseButton::Left, gpui::Modifiers::default());
+    assert!(world.view(cx, |palette| palette.redraw.pointer_press.is_some()));
+    // Move the selection while the button stays held, then release over the
+    // original row.
+    cx.simulate_keystrokes("down");
+    assert_eq!(world.view(cx, |palette| palette.state.selected_index), 1);
+    assert!(world.view(cx, |palette| palette.redraw.pointer_press.is_some()));
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.on_row_release(0, window, cx);
+        });
+    });
+    world.settle(cx);
+    assert!(
+        world.shell.opened_urls.lock().unwrap().is_empty(),
+        "release must not activate the newly selected web row"
+    );
+    assert!(
+        world.view(cx, |palette| palette.state.root_scope.is_none()),
+        "selection changed, so the press must be cancelled"
+    );
+    barrier.release();
+}
+
+#[gpui::test]
+fn pointer_release_is_cancelled_when_action_panel_opens(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, vec![script("Report Script", "C:/synthetic/report.ps1")]);
+    world.show(cx);
+    world.wait_until(cx, |palette| !palette.vm.rows.is_empty());
+    world.draw(cx);
+    let rect = cx.debug_bounds("result-row-0").expect("row 0");
+    let target = rect.center();
+    cx.simulate_mouse_down(target, gpui::MouseButton::Left, gpui::Modifiers::default());
+    assert!(world.view(cx, |palette| palette.redraw.pointer_press.is_some()));
+    cx.simulate_keystrokes("ctrl-k");
+    assert!(world.view(cx, |palette| palette.state.action_panel.open));
+    assert!(world.view(cx, |palette| palette.redraw.pointer_press.is_some()));
+    cx.update(|window, cx| {
+        world.palette.update(cx, |palette, cx| {
+            palette.on_row_release(0, window, cx);
+        });
+    });
+    world.settle(cx);
+    assert!(world.scripts.runs.lock().unwrap().is_empty());
+    assert!(world.shell.revealed.lock().unwrap().is_empty());
+    assert!(
+        world.view(cx, |palette| palette.state.action_panel.open),
+        "the held press must not dispatch Enter into the action panel"
+    );
+}
+
+#[gpui::test]
+fn mouse_up_outside_rows_clears_outstanding_press(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (world, cx) = open_world(cx, Vec::new());
+    world.show(cx);
+    world.draw(cx);
+    let barrier = world.files.hold_inline();
+    world.files.set_inline_paths(&["C:/Docs/qwerty.pdf"], false);
+    cx.simulate_input("qwerty");
+    assert!(barrier.wait_entered(Duration::from_secs(2)));
+    world.draw(cx);
+    let row = cx.debug_bounds("result-row-0").expect("row 0").center();
+    let search = cx
+        .debug_bounds("palette-search-bar")
+        .expect("search bar")
+        .center();
+    cx.simulate_mouse_down(row, gpui::MouseButton::Left, gpui::Modifiers::default());
+    cx.simulate_mouse_up(search, gpui::MouseButton::Left, gpui::Modifiers::default());
+    // A stray release over the original row must not activate anything after
+    // the mouse already came up outside the rows.
+    cx.simulate_mouse_up(row, gpui::MouseButton::Left, gpui::Modifiers::default());
+    world.settle(cx);
+    assert!(
+        world.view(cx, |palette| palette.state.root_scope.is_none()),
+        "outside mouse-up must clear the press"
+    );
     assert!(world.shell.opened_urls.lock().unwrap().is_empty());
     barrier.release();
 }

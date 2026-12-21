@@ -813,7 +813,12 @@ fn looks_like_url(query: &str) -> bool {
     };
     let token_lower = token.to_ascii_lowercase();
     if token_lower.starts_with("http://") || token_lower.starts_with("https://") {
-        return token_lower.len() > if token_lower.starts_with("https://") { 8 } else { 7 };
+        return token_lower.len()
+            > if token_lower.starts_with("https://") {
+                8
+            } else {
+                7
+            };
     }
     if token.is_empty() || token.contains(['/', '\\', '@', ':']) {
         return false;
@@ -833,9 +838,7 @@ fn looks_like_url(query: &str) -> bool {
         !label.is_empty()
             && !label.starts_with('-')
             && !label.ends_with('-')
-            && label
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     })
 }
 
@@ -1601,6 +1604,10 @@ pub struct PaletteState {
     /// Monotonic query revision, independent of `view_generation`, used to tag
     /// inline file work and pointer activations.
     pub query_revision: u64,
+    /// Bumped whenever the row-targeting surface changes: query, selection,
+    /// action panel, step, root scope or session. Pointer presses capture this
+    /// so a release cannot activate a row the press was not bound to.
+    pub interaction_revision: u64,
     /// Root find/folder scope entered without a prefix.
     pub root_scope: Option<RootScopeState>,
     /// Completed inline indexed file results for the current root query.
@@ -1643,6 +1650,7 @@ pub fn initial_state() -> PaletteState {
         detached_operations: Vec::new(),
         view_generation: 0,
         query_revision: 0,
+        interaction_revision: 0,
         root_scope: None,
         inline_files: None,
         inline_revision: 0,
@@ -1782,6 +1790,10 @@ impl PaletteState {
         self.view_generation = self.view_generation.wrapping_add(1);
     }
 
+    fn bump_interaction(&mut self) {
+        self.interaction_revision = self.interaction_revision.wrapping_add(1);
+    }
+
     fn recompute_loading(&mut self) {
         self.loading = self.requests.step_load.is_some()
             || self.requests.folder_load.is_some()
@@ -1789,6 +1801,9 @@ impl PaletteState {
     }
 
     fn close_action_panel(&mut self) {
+        if self.action_panel.open {
+            self.bump_interaction();
+        }
         self.action_panel = ActionPanelState::default();
     }
 
@@ -1873,6 +1888,7 @@ impl PaletteState {
         self.selection_anchor = None;
         self.query_revision = self.query_revision.wrapping_add(1);
         self.session_id = SessionId::new(self.session_id.get() + 1);
+        self.bump_interaction();
         self.bump_view_generation();
     }
 
@@ -1927,6 +1943,7 @@ impl PaletteState {
                     self.inline_revision = self.inline_revision.wrapping_add(1);
                 }
                 self.query_revision = self.query_revision.wrapping_add(1);
+                self.bump_interaction();
                 self.bump_view_generation();
             }
             PaletteAction::SetItems {
@@ -1937,6 +1954,9 @@ impl PaletteState {
                 self.item_cache.insert(target, items);
                 self.loading = false;
                 if !preserve_selection {
+                    if self.selected_index != 0 {
+                        self.bump_interaction();
+                    }
                     self.selected_index = 0;
                 }
                 self.bump_view_generation();
@@ -1952,6 +1972,7 @@ impl PaletteState {
                 self.selection_stack.push(selection);
                 self.loading = false;
                 self.error = None;
+                self.bump_interaction();
                 self.bump_view_generation();
             }
             PaletteAction::PopStep => {
@@ -1965,6 +1986,7 @@ impl PaletteState {
                 self.selected_index = restored.map(|s| s.selected_index).unwrap_or(0);
                 self.loading = false;
                 self.error = None;
+                self.bump_interaction();
                 self.bump_view_generation();
             }
             PaletteAction::ReplaceStep {
@@ -1982,6 +2004,7 @@ impl PaletteState {
                 }
                 self.loading = false;
                 self.error = None;
+                self.bump_interaction();
                 self.bump_view_generation();
             }
             PaletteAction::SetSelection { index } => {
@@ -1991,6 +2014,7 @@ impl PaletteState {
                     self.selected_index = next;
                     self.bump_view_generation();
                 }
+                self.bump_interaction();
             }
             PaletteAction::SetLoading { loading } => {
                 self.loading = loading;
@@ -2011,6 +2035,7 @@ impl PaletteState {
                 let clamped = self.clamped_selection(visible_len);
                 if clamped != self.selected_index {
                     self.selected_index = clamped;
+                    self.bump_interaction();
                     self.bump_view_generation();
                 }
             }
@@ -2058,6 +2083,9 @@ impl PaletteState {
                 }
                 self.item_cache.insert(CacheKey::Folder, Vec::new());
                 self.folder_loaded = false;
+                if self.selected_index != 0 {
+                    self.bump_interaction();
+                }
                 self.selected_index = 0;
                 self.error = None;
                 self.recompute_loading();
@@ -2122,6 +2150,7 @@ impl PaletteState {
                 self.error = None;
                 self.user_interacted = false;
                 self.selection_anchor = None;
+                self.bump_interaction();
                 self.bump_view_generation();
             }
             PaletteAction::ExitRootScope => {
@@ -2139,6 +2168,7 @@ impl PaletteState {
                 }
                 self.user_interacted = true;
                 self.error = None;
+                self.bump_interaction();
                 self.bump_view_generation();
             }
             PaletteAction::CompleteInlineFiles {
@@ -2206,8 +2236,9 @@ impl PaletteState {
                 match result {
                     Ok(items) => {
                         self.item_cache.insert(CacheKey::Folder, items);
-                        if !self.user_interacted {
+                        if !self.user_interacted && self.selected_index != 0 {
                             self.selected_index = 0;
+                            self.bump_interaction();
                         }
                         self.folder_loaded = true;
                         self.recompute_loading();
@@ -2230,8 +2261,9 @@ impl PaletteState {
                 match result {
                     Ok(items) => {
                         self.item_cache.insert(CacheKey::Global, items);
-                        if !self.user_interacted {
+                        if !self.user_interacted && self.selected_index != 0 {
                             self.selected_index = 0;
+                            self.bump_interaction();
                         }
                         self.recompute_loading();
                         self.bump_view_generation();
@@ -2475,6 +2507,7 @@ impl PaletteState {
                     menu_stack: Vec::new(),
                     target_item: None,
                 };
+                self.bump_interaction();
             }
             PaletteAction::CloseActionPanel => {
                 self.close_action_panel();
@@ -3075,6 +3108,33 @@ impl PaletteState {
             return true;
         }
         true
+    }
+
+    /// Activate a row explicitly bound to a pressed pointer target. Verifies
+    /// the pressed identity is still at `index` in the shown view and returns
+    /// `None` when a confirmation, action panel or non-list step owns input.
+    pub fn activate_row(
+        &mut self,
+        item_id: &ItemId,
+        index: usize,
+        view: &PaletteView<'_>,
+    ) -> Option<Vec<Effect>> {
+        if self.confirmation.pending.is_some() || self.action_panel.open {
+            return None;
+        }
+        if self
+            .current_step()
+            .is_some_and(|step| step.kind.suppresses_list_results())
+        {
+            return None;
+        }
+        let item = view.visible_item(index)?.clone();
+        if &item.id != item_id {
+            return None;
+        }
+        let mut effects = Vec::new();
+        let _ = self.start_activation(item, index, view, &mut effects);
+        Some(effects)
     }
 
     /// Pure keyboard dispatch mirroring Palette.tsx's hierarchy with Onix and

@@ -15,7 +15,9 @@
 use std::{rc::Rc, sync::Arc};
 
 use commandeer_core::{
-    palette::{Effect, Key, KeyEvent, PaletteAction, StepKind},
+    palette::{
+        Effect, Key, KeyEvent, PaletteAction, RootScopeKind, SessionId, StepInstanceId, StepKind,
+    },
     perf::{self, Mark},
 };
 use commandeer_engine::ViewModel;
@@ -49,6 +51,21 @@ fn with_provider_snapshots(
 
 fn with_painted_snapshots(vm: Rc<ViewModel>, painted: &ViewModel) -> Rc<ViewModel> {
     with_provider_snapshots(vm, &painted.provider_commands, &painted.provider_results)
+}
+
+type SurfaceKey = (
+    SessionId,
+    u64,
+    Option<StepInstanceId>,
+    Option<RootScopeKind>,
+);
+
+fn painted_with_selection(vm: &ViewModel, index: usize) -> ViewModel {
+    let mut selected = vm.clone();
+    selected.selected_index = index;
+    selected.selected_item = vm.rows.get(index).map(|row| row.item.clone());
+    selected.selection_needs_reconcile = false;
+    selected
 }
 
 impl Palette {
@@ -251,6 +268,19 @@ impl Palette {
         }
     }
 
+    fn surface_key(&self) -> SurfaceKey {
+        (
+            self.state.session_id,
+            self.state.query_revision,
+            self.state.current_step_instance(),
+            self.state.root_scope.as_ref().map(|scope| scope.kind),
+        )
+    }
+
+    pub(crate) fn cancel_row_press(&mut self) {
+        self.redraw.pointer_press = None;
+    }
+
     fn dispatch_key_event(
         &mut self,
         mut key_event: KeyEvent,
@@ -261,7 +291,30 @@ impl Palette {
         let consumes_selection = self.key_consumes_selection(&key_event);
         let panel_was_open = self.state.action_panel.open;
         let saved_selection = (self.state.selected_index, self.state.view_generation);
-        let mut shown = if consumes_selection {
+        let keyboard_navigation = matches!(
+            key_event.key,
+            Key::ArrowUp
+                | Key::ArrowDown
+                | Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::PageUp
+                | Key::PageDown
+                | Key::Home
+                | Key::End
+        );
+        let list_surface = self
+            .state
+            .current_step()
+            .is_none_or(|step| !step.kind.suppresses_list_results());
+        let painted_vm = Rc::clone(&self.shown_vm);
+        let stale_navigation = keyboard_navigation
+            && consumes_selection
+            && !panel_was_open
+            && list_surface
+            && !Rc::ptr_eq(&self.shown_vm, &self.vm);
+        let mut shown = if stale_navigation {
+            Rc::clone(&self.shown_vm)
+        } else if consumes_selection {
             self.keyboard_view_model()
         } else {
             Rc::clone(&self.shown_vm)
@@ -274,18 +327,48 @@ impl Palette {
             key_event.page_size = page_size;
             key_event.grid_columns = grid_columns;
         }
-        let keyboard_navigation = matches!(
-            key_event.key,
-            Key::ArrowUp
-                | Key::ArrowDown
-                | Key::ArrowLeft
-                | Key::ArrowRight
-                | Key::PageUp
-                | Key::PageDown
-                | Key::Home
-                | Key::End
-        );
         let previous_selection = shown.selected_index;
+        let before_surface = self.surface_key();
+        let saved_interacted = self.state.user_interacted;
+        if stale_navigation {
+            // Navigate the painted row list, then map the destination row
+            // identity into the live rows so unseen async rows cannot become
+            // the destination or Enter target before repaint.
+            self.state.selected_index = shown.selected_index;
+            let outcome = self
+                .engine
+                .resolve_navigation_key(&mut self.state, key_event, &shown);
+            if !outcome.handled {
+                self.state.selected_index = saved_selection.0;
+                self.state.view_generation = saved_selection.1;
+                self.state.user_interacted = saved_interacted;
+                return false;
+            }
+            if !outcome.effects.is_empty() {
+                let next_vm = self.engine.dispatch(outcome.effects, &self.state);
+                self.commit_dispatch(
+                    next_vm,
+                    &shown,
+                    &painted_vm,
+                    before_surface,
+                    panel_was_open,
+                    false,
+                    keyboard_navigation,
+                    previous_selection,
+                    window,
+                    cx,
+                );
+                return true;
+            }
+            return self.commit_stale_navigation(
+                &shown,
+                saved_selection,
+                saved_interacted,
+                previous_selection,
+                window,
+                cx,
+            );
+        }
         let result = self.engine.handle_key(&mut self.state, key_event, &shown);
         if !result.handled {
             if consumes_selection {
@@ -297,6 +380,8 @@ impl Palette {
         self.commit_dispatch(
             result.view_model,
             &shown,
+            &painted_vm,
+            before_surface,
             panel_was_open,
             consumes_selection,
             keyboard_navigation,
@@ -304,6 +389,48 @@ impl Palette {
             window,
             cx,
         );
+        true
+    }
+
+    fn commit_stale_navigation(
+        &mut self,
+        painted: &ViewModel,
+        saved_selection: (usize, u64),
+        saved_interacted: bool,
+        previous_selection: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let painted_dest = self.state.clamped_selection(painted.rows.len());
+        let Some(dest_row) = painted.rows.get(painted_dest) else {
+            self.state.selected_index = saved_selection.0;
+            self.state.view_generation = saved_selection.1;
+            self.state.user_interacted = saved_interacted;
+            return true;
+        };
+        let dest_id = dest_row.item.id.clone();
+        let Some(live_index) = self.vm.rows.iter().position(|row| row.item.id == dest_id) else {
+            // The painted destination disappeared before repaint: cancel.
+            self.state.selected_index = saved_selection.0;
+            self.state.view_generation = saved_selection.1;
+            self.state.user_interacted = saved_interacted;
+            return true;
+        };
+        self.state.selected_index = live_index;
+        self.state.view_generation = if live_index != saved_selection.0 {
+            saved_selection.1.wrapping_add(1)
+        } else {
+            saved_selection.1
+        };
+        let live_vm = Rc::new(self.engine.view_model(&self.state));
+        let selected_painted = Rc::new(painted_with_selection(painted, painted_dest));
+        self.vm = live_vm;
+        self.shown_vm = selected_painted;
+        if painted_dest != previous_selection {
+            self.note_keyboard_selection();
+        }
+        self.sync_ui(window, cx);
+        self.request_paint(window, cx);
         true
     }
 
@@ -315,6 +442,8 @@ impl Palette {
         &mut self,
         next_vm: ViewModel,
         shown: &ViewModel,
+        painted: &ViewModel,
+        before_surface: SurfaceKey,
         panel_was_open: bool,
         sync_selection: bool,
         keyboard_navigation: bool,
@@ -322,7 +451,13 @@ impl Palette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if sync_selection && self.state.selected_index != next_vm.selected_index {
+        // A key action that leaves the row surface on the same query, step,
+        // scope and session must not promote unrelated async rows into the
+        // shown snapshot before the next paint.
+        let unpainted_rows =
+            self.surface_key() == before_surface && !Arc::ptr_eq(&next_vm.rows, &painted.rows);
+        if sync_selection && !unpainted_rows && self.state.selected_index != next_vm.selected_index
+        {
             self.state.selected_index = next_vm.selected_index;
             self.state.view_generation = self.state.view_generation.wrapping_add(1);
         }
@@ -337,7 +472,9 @@ impl Palette {
             self.action_panel_snapshot = None;
         }
         if self.already_shows(&next_vm, cx) {
-            self.shown_vm = Rc::clone(&self.vm);
+            if !unpainted_rows {
+                self.shown_vm = Rc::clone(&self.vm);
+            }
             return;
         }
         if keyboard_navigation && next_vm.selected_index != previous_selection {
@@ -345,7 +482,9 @@ impl Palette {
         }
         let vm = Rc::new(next_vm);
         self.vm = Rc::clone(&vm);
-        self.shown_vm = vm;
+        if !unpainted_rows {
+            self.shown_vm = vm;
+        }
         self.sync_ui(window, cx);
         self.request_paint(window, cx);
     }
@@ -388,12 +527,7 @@ impl Palette {
             self.redraw.pointer_press = None;
             return;
         };
-        self.redraw.pointer_press = Some(crate::palette::sync::PointerPress {
-            session: self.state.session_id,
-            query_revision: self.state.query_revision,
-            item_id: row.item.id.clone(),
-            index,
-        });
+        let item_id = row.item.id.clone();
         // Pointer contact counts as user interaction: late results must keep
         // the row the user pressed on stable.
         let _ = self.engine.apply_action(
@@ -402,6 +536,13 @@ impl Palette {
                 index: index as i64,
             },
         );
+        self.redraw.pointer_press = Some(crate::palette::sync::PointerPress {
+            session: self.state.session_id,
+            query_revision: self.state.query_revision,
+            interaction_revision: self.state.interaction_revision,
+            item_id,
+            index,
+        });
     }
 
     pub(crate) fn on_row_release(
@@ -416,12 +557,14 @@ impl Palette {
         if !self.visible
             || self.input.read(cx).composing()
             || self.state.confirmation.pending.is_some()
+            || self.state.action_panel.open
         {
             return;
         }
         if press.index != index
             || press.session != self.state.session_id
             || press.query_revision != self.state.query_revision
+            || press.interaction_revision != self.state.interaction_revision
         {
             return;
         }
@@ -440,13 +583,20 @@ impl Palette {
         if !painted_ok || !live_ok {
             return;
         }
+        let painted = Rc::clone(&self.rendered_vm);
         let shown = Rc::clone(&self.rendered_vm);
-        let result = self
-            .engine
-            .handle_key(&mut self.state, KeyEvent::new(Key::Enter), &shown);
+        let before_surface = self.surface_key();
+        let Some(next_vm) =
+            self.engine
+                .activate_item(&mut self.state, &press.item_id, index, &shown)
+        else {
+            return;
+        };
         self.commit_dispatch(
-            result.view_model,
+            next_vm,
             &shown,
+            &painted,
+            before_surface,
             false,
             false,
             false,
@@ -527,7 +677,9 @@ impl Palette {
             .as_ref()
             .map(|item| item.id.clone());
         let panel_was_open = self.state.action_panel.open;
+        let painted = Rc::clone(&self.rendered_vm);
         let shown = self.with_panel_provider_snapshots(Rc::clone(&self.rendered_vm));
+        let before_surface = self.surface_key();
         let next_vm = self.engine.handle_action(
             &mut self.state,
             PaletteAction::ActivateAction {
@@ -536,7 +688,18 @@ impl Palette {
             },
             &shown,
         );
-        self.commit_dispatch(next_vm, &shown, panel_was_open, false, false, 0, window, cx);
+        self.commit_dispatch(
+            next_vm,
+            &shown,
+            &painted,
+            before_surface,
+            panel_was_open,
+            false,
+            false,
+            0,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn on_action_hover(
