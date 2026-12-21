@@ -295,6 +295,7 @@ struct BaseRowsCache {
 struct RootDisplayCache {
     session: SessionId,
     query: String,
+    query_revision: u64,
     async_result_revision: u64,
     rows: Arc<Vec<ViewModelRow>>,
 }
@@ -872,7 +873,11 @@ fn stabilize_root_items(
     let Some(old_rows) = cache
         .root_display
         .as_ref()
-        .filter(|display| display.session == session && display.query == state.query)
+        .filter(|display| {
+            display.session == session
+                && display.query == state.query
+                && display.query_revision == state.query_revision
+        })
         .map(|display| &display.rows)
     else {
         return fresh_items;
@@ -913,10 +918,13 @@ fn stabilize_root_items(
         }
         if let Some(updated) = fresh_by_id.get(old.id.as_str()) {
             merged.push((*updated).clone());
-        } else if old_index <= selected_index || &old.id == selected_id {
-            // Keep rows above the selection in place (and the selected row
-            // itself) even when a late result replaced the fallback set, so
-            // the selected row keeps both identity and on-screen position.
+        } else if old.id.as_str().starts_with("fallback:")
+            && (old_index <= selected_index || &old.id == selected_id)
+        {
+            // Keep fallback rows above/including the selection in place even
+            // when a late result replaced the fallback set, so the selected
+            // row keeps both identity and on-screen position. Non-fallback
+            // rows that disappear are gone, not resurrected.
             merged.push(old.clone());
         }
     }
@@ -1359,11 +1367,13 @@ fn compute_impl(
         cache.root_display = Some(RootDisplayCache {
             session,
             query: state.query.clone(),
+            query_revision: state.query_revision,
             async_result_revision: state.async_result_revision,
             rows: Arc::clone(&base_rows),
         });
         base_rows
     } else {
+        cache.root_display = None;
         let browse_revision = ensure_root_browse(
             cache,
             input.catalog,
@@ -1618,8 +1628,8 @@ pub fn file_item_record(item: &PaletteItem) -> SearchRecord {
 mod tests {
     use super::*;
     use commandeer_core::palette::{
-        CommandSource, InlineFileResults, PaletteAction, PaletteState, Step, StepKind,
-        initial_state,
+        CommandSource, InlineFileResults, ItemId, PaletteAction, PaletteState, RootScopeKind, Step,
+        StepKind, initial_state,
     };
     use commandeer_core::ranking::FrecencyStore;
     use commandeer_providers::{CommandAction, ProviderCommand};
@@ -2991,6 +3001,134 @@ mod tests {
             vm.rows
                 .iter()
                 .any(|row| row.item.id.as_str() == "fallback:search-folder")
+        );
+    }
+
+    #[test]
+    fn query_revision_invalidates_stale_inline_rows_but_scope_restore_keeps_them() {
+        let catalog = Catalog::build(Vec::new(), 1);
+        let overrides = HashMap::new();
+        let frecency = FrecencyStore::new();
+        let inline = HashMap::new();
+        let mut palette_state = state();
+        let mut cache = ViewModelCache::default();
+        palette_state.apply(PaletteAction::SetQuery {
+            query: "alpha".into(),
+        });
+        let pending = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        assert_eq!(pending.rows[0].item.id.as_str(), "fallback:files");
+        complete_inline(
+            &mut palette_state,
+            InlineFileResults {
+                query: "alpha".into(),
+                items: vec![inline_file("C:/docs/alpha.pdf")],
+                has_more: false,
+            },
+        );
+        let found = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        assert_eq!(found.rows[0].item.id.as_str(), "file:C:/docs/alpha.pdf");
+
+        // Entering a scope and escaping restores the same query revision and
+        // keeps the already displayed inline rows actionable.
+        palette_state.apply(PaletteAction::EnterRootScope {
+            kind: RootScopeKind::Files,
+            query: "alpha".into(),
+            return_selected_id: Some(ItemId::from("file:C:/docs/alpha.pdf")),
+        });
+        let scoped = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        assert!(
+            scoped
+                .rows
+                .iter()
+                .all(|row| !row.item.id.as_str().starts_with("file:"))
+        );
+        palette_state.apply(PaletteAction::ExitRootScope);
+        let restored = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        assert!(
+            restored
+                .rows
+                .iter()
+                .any(|row| row.item.id.as_str() == "file:C:/docs/alpha.pdf"),
+            "scope escape must keep displayed inline rows"
+        );
+
+        // Search A, receive file, clear to browsing, paste A again. The new
+        // query revision must not resurrect the previous A rows while pending.
+        palette_state.apply(PaletteAction::SetQuery {
+            query: "alpha".into(),
+        });
+        complete_inline(
+            &mut palette_state,
+            InlineFileResults {
+                query: "alpha".into(),
+                items: vec![inline_file("C:/docs/alpha.pdf")],
+                has_more: false,
+            },
+        );
+        let _ = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        palette_state.apply(PaletteAction::SetQuery {
+            query: String::new(),
+        });
+        let _ = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        palette_state.apply(PaletteAction::SetQuery {
+            query: "alpha".into(),
+        });
+        // Provider search completes for the new revision (even with no rows).
+        palette_state.async_result_revision =
+            palette_state.async_result_revision.wrapping_add(1);
+        let repasted = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        let ids: Vec<&str> = repasted
+            .rows
+            .iter()
+            .map(|row| row.item.id.as_str())
+            .collect();
+        assert_eq!(ids[0], "fallback:files", "stale rows resurrected: {ids:?}");
+        assert!(
+            !ids.iter().any(|id| id.starts_with("file:")),
+            "stale file actionable while new lookup is pending: {ids:?}"
+        );
+        complete_inline(
+            &mut palette_state,
+            InlineFileResults {
+                query: "alpha".into(),
+                items: Vec::new(),
+                has_more: false,
+            },
+        );
+        let settled = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        let ids: Vec<&str> = settled
+            .rows
+            .iter()
+            .map(|row| row.item.id.as_str())
+            .collect();
+        assert_eq!(ids[0], "fallback:web", "settled rows: {ids:?}");
+        assert!(
+            !ids.iter().any(|id| id.starts_with("file:")),
+            "stale file retained after empty completion: {ids:?}"
         );
     }
 
