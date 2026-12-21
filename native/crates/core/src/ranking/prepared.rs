@@ -2,22 +2,52 @@
 //!
 //! The public `fuzzy_*`, `rank_step_items` and `build_query_results` functions
 //! remain the reference implementations. These types precompute the per-record
-//! normalization, case folding and character-class bonuses once so repeated
-//! queries only run the matcher and score accumulation.
+//! normalization, case folding, word boundaries and character-class bonuses
+//! once so repeated queries only run the matcher and score accumulation.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use super::fzf::{self, FzfScratch, PreparedFzfText};
 use super::js;
+use super::normalized;
 use super::{
-    AliasRank, CommandOverride, FrecencyStore, ROOT_RANK_FIELDS, RankedMatch, SearchField,
-    SearchRecord, SearchSource, compare_score_desc, frecency_bonus, index_of_utf16,
+    CommandOverride, FrecencyStore, MatchClass, RankedMatch, SearchRecord, SearchSource,
+    compare_score_desc, frecency_bonus, index_of_utf16, js_trim,
 };
+
+/// Match scores are compared within one [`MatchClass`]; these weights keep
+/// the sub-ordering inside a class deterministic and explainable.
+const ALIAS_FIELD_WEIGHT: f64 = 0.9;
+const ALIAS_SECONDARY_WEIGHT: f64 = 0.35;
+const SUBLABEL_WEIGHT: f64 = 0.5;
+const SEARCH_TEXT_WEIGHT: f64 = 0.35;
+const STRONG_BASE_SCORE: f64 = 100.0;
+const STRONG_TOKEN_SCALE: f64 = 24.0;
+const STRONG_ORDER_BONUS: f64 = 4.0;
+const STRONG_ADJACENCY_BONUS: f64 = 8.0;
+/// Extra unmatched label characters make a match slightly less specific.
+/// A short unchanged suffix (such as "Alpha"/"Beta") keeps ties stable.
+const FREE_EXTRA_LABEL_CHARS: usize = 6;
+const EXTRA_CHAR_PENALTY: f64 = 0.35;
+const MAX_EXTRA_CHAR_PENALTY: f64 = 28.0;
+const SECONDARY_SCORE_SCALE: f64 = 100.0;
+const TYPO_BASE_SCORE: f64 = 32.0;
+const TOOL_ANSWER_SCORE: f64 = 10_000.0;
+const PIN_BONUS: f64 = 10.0;
+/// Bound the second-pass typo scan so a complete miss stays predictable.
+const MAX_TYPO_SCAN: usize = 8_192;
+/// Long note/body fields are ignored for keyword-only matches so an incidental
+/// mention cannot crowd out visible titles.
+const MAX_SECONDARY_TEXT_CHARS: usize = 1_024;
+/// Single-character label score at or above this value can never be beaten by
+/// a weighted secondary field (sublabel weight 0.5 * maximum 160).
+const SINGLE_CHAR_LABEL_DOMINATES: f64 = 80.0;
 
 #[derive(Default)]
 pub struct RankingScratch {
     fzf: FzfScratch,
+    token_matches: Vec<Option<TokenMatch>>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +90,285 @@ impl PreparedText {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PreparedWord {
+    start: usize,
+    end: usize,
+}
+
+/// Lower-cased, diacritic-folded text plus its word boundaries and initials.
+/// Built once per record so queries never rescan raw labels for boundaries.
+#[derive(Clone, Debug, Default)]
+struct WordData {
+    fold: String,
+    initials: Vec<char>,
+    words: Vec<PreparedWord>,
+    char_count: usize,
+    first_word_chars: usize,
+    empty: bool,
+}
+
+fn is_separator(c: char) -> bool {
+    js::is_js_whitespace(c) || matches!(c, '-' | '_' | '.' | '/' | '\\')
+}
+
+fn fold_char(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    let lower = c.to_lowercase().next().unwrap_or(c);
+    let rune = normalized::normalize_rune(lower as u32);
+    char::from_u32(rune).unwrap_or(lower)
+}
+
+fn fold_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        out.push(fold_char(c));
+    }
+    out
+}
+
+impl WordData {
+    fn new(text: &str, collect_words: bool) -> Self {
+        if text.is_empty() {
+            return Self {
+                fold: String::new(),
+                initials: Vec::new(),
+                words: Vec::new(),
+                char_count: 0,
+                first_word_chars: 0,
+                empty: true,
+            };
+        }
+        let normalized = js::nfc(text);
+        let chars: Vec<char> = normalized.chars().collect();
+        let mut fold = String::with_capacity(text.len());
+        let mut initials = Vec::new();
+        let mut words = Vec::new();
+        let mut word_start: Option<usize> = None;
+        let mut char_count = 0usize;
+        for (index, &c) in chars.iter().enumerate() {
+            if is_separator(c) {
+                if let Some(start) = word_start.take()
+                    && collect_words
+                {
+                    words.push(PreparedWord {
+                        start,
+                        end: fold.len(),
+                    });
+                }
+                let folded = fold_char(c);
+                fold.push(folded);
+                char_count += 1;
+                continue;
+            }
+            let prev = index.checked_sub(1).map(|i| chars[i]);
+            let next = chars.get(index + 1).copied();
+            let boundary = match prev {
+                None => true,
+                Some(p) if is_separator(p) => true,
+                Some(p) if (p.is_lowercase() || p.is_numeric()) && c.is_uppercase() => true,
+                Some(p)
+                    if p.is_uppercase()
+                        && c.is_uppercase()
+                        && next.is_some_and(|n| n.is_lowercase()) =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if boundary {
+                if let Some(start) = word_start.take()
+                    && collect_words
+                {
+                    words.push(PreparedWord {
+                        start,
+                        end: fold.len(),
+                    });
+                }
+                word_start = Some(fold.len());
+            }
+            let folded = fold_char(c);
+            if word_start == Some(fold.len()) {
+                initials.push(folded);
+            }
+            fold.push(folded);
+            char_count += 1;
+        }
+        if let Some(start) = word_start.take()
+            && collect_words
+        {
+            words.push(PreparedWord {
+                start,
+                end: fold.len(),
+            });
+        }
+        let first_word_chars = words
+            .first()
+            .map(|word| fold[word.start..word.end].chars().count())
+            .unwrap_or(0);
+        Self {
+            fold,
+            initials,
+            words,
+            char_count,
+            first_word_chars,
+            empty: false,
+        }
+    }
+}
+
+/// Prepared root-search record. Matching data is normalized and folded once
+/// per catalog/override revision; query scoring only reads these arrays.
+#[derive(Clone, Debug)]
+pub struct PreparedRootRecord {
+    id: String,
+    label: PreparedText,
+    sublabel: PreparedText,
+    search_text: PreparedText,
+    label_lower: String,
+    label_data: WordData,
+    sublabel_data: WordData,
+    search_text_data: WordData,
+    alias_lower: Option<String>,
+    alias_len: usize,
+    alias_text: Option<PreparedText>,
+    alias_data: Option<WordData>,
+    calculator: bool,
+    pinned: bool,
+    script_tier: u8,
+}
+
+impl PreparedRootRecord {
+    pub fn new(record: &SearchRecord, alias: Option<&str>, pinned: bool) -> Self {
+        Self::build(
+            &record.id,
+            &record.label,
+            record.sublabel.as_deref(),
+            record.search_text.as_deref(),
+            record.source,
+            matches!(record.source, Some(SearchSource::Script)),
+            alias,
+            pinned,
+        )
+    }
+
+    pub fn from_record(record: &SearchRecord) -> Self {
+        Self::new(record, None, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        id: &str,
+        label: &str,
+        sublabel: Option<&str>,
+        search_text: Option<&str>,
+        is_script: bool,
+        alias: Option<&str>,
+        pinned: bool,
+    ) -> Self {
+        Self::build(
+            id,
+            label,
+            sublabel,
+            search_text,
+            None,
+            is_script,
+            alias,
+            pinned,
+        )
+    }
+
+    /// Source-aware constructor for callers that only have the parts. Needed
+    /// so calculator/time-conversion rows (`SearchSource::Calculator`) are
+    /// recognized as confident tool answers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts_with_source(
+        id: &str,
+        label: &str,
+        sublabel: Option<&str>,
+        search_text: Option<&str>,
+        source: Option<SearchSource>,
+        is_script: bool,
+        alias: Option<&str>,
+        pinned: bool,
+    ) -> Self {
+        Self::build(
+            id,
+            label,
+            sublabel,
+            search_text,
+            source,
+            is_script,
+            alias,
+            pinned,
+        )
+    }
+
+    /// Attach the record source after construction; currently only
+    /// `SearchSource::Calculator` changes ranking behavior.
+    pub fn with_source(mut self, source: Option<SearchSource>) -> Self {
+        self.calculator = matches!(source, Some(SearchSource::Calculator));
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        id: &str,
+        label: &str,
+        sublabel: Option<&str>,
+        search_text: Option<&str>,
+        source: Option<SearchSource>,
+        is_script: bool,
+        alias: Option<&str>,
+        pinned: bool,
+    ) -> Self {
+        let alias = alias.filter(|alias| !alias.is_empty());
+        let alias_lower = alias.map(js::js_to_lowercase);
+        let alias_len = alias_lower
+            .as_ref()
+            .map(|alias| js::utf16_len(alias))
+            .unwrap_or(0);
+        let alias_text = alias.map(PreparedText::new);
+        let alias_data = alias.map(|alias| WordData::new(alias, false));
+        Self {
+            id: id.to_owned(),
+            label: PreparedText::new(label),
+            sublabel: sublabel
+                .map(PreparedText::new)
+                .unwrap_or_else(PreparedText::empty),
+            search_text: search_text
+                .map(PreparedText::new)
+                .unwrap_or_else(PreparedText::empty),
+            label_lower: js::js_to_lowercase(label),
+            label_data: WordData::new(label, true),
+            sublabel_data: WordData::new(sublabel.unwrap_or(""), false),
+            search_text_data: WordData::new(search_text.unwrap_or(""), false),
+            alias_lower,
+            alias_len,
+            alias_text,
+            alias_data,
+            // `from_parts` predates source-aware construction; recognize the
+            // known inline tool result ids so existing callers keep working.
+            calculator: match source {
+                Some(source) => matches!(source, SearchSource::Calculator),
+                None => id == "calculator:result" || id == "time:result",
+            },
+            pinned,
+            script_tier: if is_script { 0 } else { 1 },
+        }
+    }
+
+    pub fn from_record_with_override(record: &SearchRecord, ov: Option<&CommandOverride>) -> Self {
+        Self::new(
+            record,
+            ov.and_then(|ov| ov.alias.as_deref()),
+            ov.is_some_and(|ov| ov.pinned),
+        )
+    }
+}
+
 struct MatchQuery {
     single: bool,
     single_units: Vec<u32>,
@@ -89,20 +398,127 @@ impl MatchQuery {
     }
 }
 
+#[derive(Clone, Debug)]
+struct QueryToken {
+    folded: String,
+    chars: Vec<char>,
+    ascii: bool,
+    char_count: usize,
+    typo_eligible: bool,
+}
+
 struct RootQuery {
-    empty: bool,
-    match_query: MatchQuery,
+    trimmed_empty: bool,
     trimmed_lower: String,
+    trimmed_fold: String,
+    trimmed_char_count: usize,
+    tokens: Vec<QueryToken>,
+    typo_pass_eligible: bool,
+    tool_expression_like: bool,
+    single_char: bool,
+    single_units: Vec<u32>,
+    pattern: Vec<u32>,
+    pattern_ascii: bool,
+    label_anchor_score: f64,
 }
 
 impl RootQuery {
     fn new(query: &str) -> Self {
+        let trimmed = js::js_trim(query);
+        let trimmed_lower = js::js_to_lowercase(trimmed);
+        if trimmed_lower.is_empty() {
+            return Self {
+                trimmed_empty: true,
+                trimmed_lower,
+                trimmed_fold: String::new(),
+                trimmed_char_count: 0,
+                tokens: Vec::new(),
+                typo_pass_eligible: false,
+                tool_expression_like: false,
+                single_char: false,
+                single_units: Vec::new(),
+                pattern: Vec::new(),
+                pattern_ascii: false,
+                label_anchor_score: 0.0,
+            };
+        }
+        let trimmed_fold = fold_text(&trimmed_lower);
+        let trimmed_char_count = trimmed_fold.chars().count();
+        let tokens: Vec<QueryToken> = trimmed_lower
+            .split(is_query_separator)
+            .filter(|token| !token.is_empty())
+            .map(|lower| {
+                let folded = fold_text(lower);
+                let chars: Vec<char> = folded.chars().collect();
+                let char_count = chars.len();
+                let ascii = folded.is_ascii();
+                let typo_eligible =
+                    (4..=64).contains(&char_count) && lower.chars().all(|c| c.is_alphabetic());
+                QueryToken {
+                    folded,
+                    chars,
+                    ascii,
+                    char_count,
+                    typo_eligible,
+                }
+            })
+            .collect();
+        // Typo tolerance applies only to word-like alphabetic queries; any
+        // digit, path separator, punctuation or identifier disables it.
+        let typo_pass_eligible = trimmed_lower
+            .chars()
+            .all(|c| c.is_alphabetic() || is_js_space_char(c))
+            && tokens.iter().any(|token| token.typo_eligible);
+        let tool_expression_like = trimmed_lower.chars().any(|c| !c.is_alphabetic());
+        let single_char = js::utf16_len(&trimmed_lower) == 1;
+        let single_units = if single_char {
+            js::utf16_units(&trimmed_lower)
+        } else {
+            Vec::new()
+        };
+        let (pattern, pattern_ascii) = if single_char {
+            (Vec::new(), false)
+        } else {
+            let pattern = fzf::build_match_pattern(trimmed);
+            let ascii = pattern.iter().all(|&rune| rune < 128);
+            (pattern, ascii)
+        };
+        let label_anchor_score = if single_char {
+            0.0
+        } else {
+            // A label that starts with the query matches the entire query
+            // contiguously at the first boundary; every such label shares the
+            // same base fzf score, which only needs to be computed once.
+            let anchor = PreparedText::new(&trimmed_lower);
+            let mut scratch = FzfScratch::default();
+            fzf::score_prepared_text(&anchor.fzf, &pattern, pattern_ascii, &mut scratch)
+                .unwrap_or(0.0)
+        };
         Self {
-            empty: query.is_empty(),
-            match_query: MatchQuery::new(query),
-            trimmed_lower: js::js_to_lowercase(js::js_trim(query)),
+            trimmed_empty: false,
+            trimmed_lower,
+            trimmed_fold,
+            trimmed_char_count,
+            tokens,
+            typo_pass_eligible,
+            tool_expression_like,
+            single_char,
+            single_units,
+            pattern,
+            pattern_ascii,
+            label_anchor_score,
         }
     }
+}
+
+fn is_js_space_char(c: char) -> bool {
+    js::is_js_whitespace(c)
+}
+
+fn is_query_separator(c: char) -> bool {
+    // Query separators split words just like prepared label words, while
+    // meaningful punctuation (`.`, `+`, digits) stays attached to its token.
+    is_js_space_char(c) || matches!(c, '-' | '_' | '/' | '\\')
 }
 
 fn score_single_char_prepared(text: &PreparedText, q_units: &[u32]) -> f64 {
@@ -137,86 +553,1061 @@ fn score_single_char_prepared(text: &PreparedText, q_units: &[u32]) -> f64 {
     90.0 - (first.min(20) as f64)
 }
 
-/// Prepared root-search record. Matching data is normalized and folded once
-/// per catalog/override revision; query scoring only reads these arrays.
-#[derive(Clone, Debug)]
-pub struct PreparedRootRecord {
-    id: String,
-    label: PreparedText,
-    sublabel: PreparedText,
-    search_text: PreparedText,
-    label_lower: String,
-    alias_lower: Option<String>,
-    alias_len: usize,
-    pinned: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenMatchKind {
+    WordExact,
+    WordPrefix,
+    Initials,
+    Substring,
+    Composite,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TokenMatch {
+    kind: TokenMatchKind,
+    quality: f64,
+    start: usize,
+    end: usize,
+}
+
+fn pick_better(current: Option<TokenMatch>, candidate: TokenMatch) -> Option<TokenMatch> {
+    match current {
+        None => Some(candidate),
+        Some(existing) => {
+            if candidate.quality > existing.quality
+                || (candidate.quality == existing.quality && candidate.start < existing.start)
+            {
+                Some(candidate)
+            } else {
+                Some(existing)
+            }
+        }
+    }
+}
+
+fn match_initials(
+    token: &str,
+    token_char_count: usize,
+    initials: &[char],
+    words: Option<&[PreparedWord]>,
+) -> Option<TokenMatch> {
+    if token_char_count < 2 || token_char_count > initials.len() {
+        return None;
+    }
+    let starts = initials.len() - token_char_count + 1;
+    for start in 0..starts {
+        let mut matched = true;
+        for (offset, ch) in token.chars().enumerate() {
+            if initials[start + offset] != ch {
+                matched = false;
+                break;
+            }
+        }
+        if !matched {
+            continue;
+        }
+        let (span_start, span_end) = match words {
+            Some(words) if !words.is_empty() && words.len() == initials.len() => {
+                (words[start].start, words[start + token_char_count - 1].end)
+            }
+            _ => (start, start + token_char_count),
+        };
+        let quality = if start == 0 && token_char_count == initials.len() {
+            1.0
+        } else if start == 0 {
+            0.92
+        } else {
+            0.85
+        };
+        return Some(TokenMatch {
+            kind: TokenMatchKind::Initials,
+            quality,
+            start: span_start,
+            end: span_end,
+        });
+    }
+    None
+}
+
+fn match_composite_in_label(token: &QueryToken, data: &WordData) -> Option<TokenMatch> {
+    if token.char_count < 4 || data.words.is_empty() {
+        return None;
+    }
+    // Concatenated full words: "vscode" against "VS Code".
+    for start_word in 0..data.words.len() {
+        let mut consumed = 0usize;
+        for word_index in start_word..data.words.len() {
+            let text = &data.fold[data.words[word_index].start..data.words[word_index].end];
+            if !token.folded[consumed..].starts_with(text) {
+                break;
+            }
+            consumed += text.len();
+            if consumed == token.folded.len() && word_index > start_word {
+                return Some(TokenMatch {
+                    kind: TokenMatchKind::Composite,
+                    quality: 0.9,
+                    start: data.words[start_word].start,
+                    end: data.words[word_index].end,
+                });
+            }
+            if consumed >= token.folded.len() {
+                break;
+            }
+        }
+    }
+    // Consecutive initials followed by the next word: "vscode" against
+    // "Visual Studio Code" (vs + code).
+    if data.initials.len() >= 2 && data.initials.len() == data.words.len() {
+        for start_word in 0..data.words.len() {
+            let max_initials = (data.initials.len() - start_word).min(token.char_count - 1);
+            for initial_count in 2..=max_initials {
+                if token.chars[..initial_count]
+                    != data.initials[start_word..start_word + initial_count]
+                {
+                    continue;
+                }
+                let Some((suffix_offset, _)) = token.folded.char_indices().nth(initial_count)
+                else {
+                    continue;
+                };
+                let suffix = &token.folded[suffix_offset..];
+                let word_index = start_word + initial_count;
+                if word_index >= data.words.len() || suffix.is_empty() {
+                    continue;
+                }
+                let text = &data.fold[data.words[word_index].start..data.words[word_index].end];
+                if text == suffix {
+                    return Some(TokenMatch {
+                        kind: TokenMatchKind::Composite,
+                        quality: 1.0,
+                        start: data.words[start_word].start,
+                        end: data.words[word_index].end,
+                    });
+                }
+                if text.starts_with(suffix) {
+                    return Some(TokenMatch {
+                        kind: TokenMatchKind::Composite,
+                        quality: 0.86,
+                        start: data.words[start_word].start,
+                        end: data.words[word_index].end,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn match_token_in_label(token: &QueryToken, data: &WordData) -> Option<TokenMatch> {
+    if token.folded.is_empty() || data.empty {
+        return None;
+    }
+    let token_text = token.folded.as_str();
+    let substring = data.fold.find(token_text);
+    let mut best: Option<TokenMatch> = None;
+    if let Some(position) = substring {
+        let mut prefix: Option<TokenMatch> = None;
+        for word in &data.words {
+            let text = &data.fold[word.start..word.end];
+            if text == token_text {
+                return Some(TokenMatch {
+                    kind: TokenMatchKind::WordExact,
+                    quality: 1.0,
+                    start: word.start,
+                    end: word.end,
+                });
+            }
+            if prefix.is_none() && text.starts_with(token_text) {
+                prefix = Some(TokenMatch {
+                    kind: TokenMatchKind::WordPrefix,
+                    quality: 0.9,
+                    start: word.start,
+                    end: word.end,
+                });
+            }
+        }
+        if let Some(prefix) = prefix {
+            best = Some(prefix);
+        }
+        let matched = TokenMatch {
+            kind: TokenMatchKind::Substring,
+            quality: 0.65,
+            start: position,
+            end: position + token_text.len(),
+        };
+        best = pick_better(best, matched);
+    }
+    if token.char_count >= 2
+        && let Some(matched) = match_initials(
+            token_text,
+            token.char_count,
+            &data.initials,
+            Some(&data.words),
+        )
+    {
+        best = pick_better(best, matched);
+    }
+    if best.is_none()
+        && let Some(matched) = match_composite_in_label(token, data)
+    {
+        best = Some(matched);
+    }
+    best
+}
+
+fn match_token_in_text(
+    token: &str,
+    token_char_count: usize,
+    data: &WordData,
+) -> Option<TokenMatch> {
+    if token.is_empty() || data.empty {
+        return None;
+    }
+    let mut best: Option<TokenMatch> = None;
+    if token_char_count >= 2
+        && let Some(matched) = match_initials(token, token_char_count, &data.initials, None)
+    {
+        let matched = TokenMatch {
+            kind: TokenMatchKind::Initials,
+            quality: matched.quality * 0.9,
+            ..matched
+        };
+        best = pick_better(best, matched);
+    }
+    if let Some(position) = data.fold.find(token) {
+        let at_start = position == 0;
+        let at_boundary = at_start
+            || data.fold[..position]
+                .chars()
+                .next_back()
+                .is_some_and(is_separator);
+        let quality = if at_start {
+            0.85
+        } else if at_boundary {
+            0.8
+        } else {
+            0.55
+        };
+        let matched = TokenMatch {
+            kind: TokenMatchKind::Substring,
+            quality,
+            start: position,
+            end: position + token.len(),
+        };
+        best = pick_better(best, matched);
+    }
+    best
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MatchEval {
+    class: MatchClass,
+    score: f64,
+    alias_exact: bool,
+}
+
+fn merge_eval(current: Option<MatchEval>, candidate: MatchEval) -> Option<MatchEval> {
+    match current {
+        None => Some(candidate),
+        Some(mut existing) => {
+            if candidate.class < existing.class {
+                Some(candidate)
+            } else if candidate.class == existing.class {
+                existing.alias_exact |= candidate.alias_exact;
+                if candidate.score > existing.score {
+                    existing.score = candidate.score;
+                }
+                Some(existing)
+            } else {
+                Some(existing)
+            }
+        }
+    }
+}
+
+fn tool_answer_score(record: &PreparedRootRecord, query: &RootQuery) -> Option<f64> {
+    if !record.calculator || !query.tool_expression_like || query.trimmed_fold.is_empty() {
+        return None;
+    }
+    if record
+        .search_text_data
+        .fold
+        .contains(query.trimmed_fold.as_str())
+    {
+        Some(TOOL_ANSWER_SCORE)
+    } else {
+        None
+    }
+}
+
+fn fzf_score_prepared(
+    text: &PreparedText,
+    query: &RootQuery,
+    scratch: &mut FzfScratch,
+) -> Option<f64> {
+    if text.empty {
+        return None;
+    }
+    fzf::score_prepared_text(&text.fzf, &query.pattern, query.pattern_ascii, scratch)
+}
+
+fn label_length_penalty(record: &PreparedRootRecord, query: &RootQuery) -> f64 {
+    let extra = record
+        .label_data
+        .char_count
+        .saturating_sub(query.trimmed_char_count + FREE_EXTRA_LABEL_CHARS) as f64;
+    (extra * EXTRA_CHAR_PENALTY).min(MAX_EXTRA_CHAR_PENALTY)
+}
+
+/// A prefix match that leaves most of its first word unmatched is weaker
+/// than one that nearly completes a short first word ("ob" -> "OBS Studio").
+fn prefix_word_penalty(record: &PreparedRootRecord, query: &RootQuery) -> f64 {
+    record
+        .label_data
+        .first_word_chars
+        .saturating_sub(query.trimmed_char_count) as f64
+        * 0.5
+}
+
+fn strong_score(
+    record: &PreparedRootRecord,
+    query: &RootQuery,
+    matches: &[Option<TokenMatch>],
+) -> f64 {
+    let token_count = matches.len().max(1) as f64;
+    let mut quality_sum = 0.0;
+    for matched in matches.iter().flatten() {
+        quality_sum += matched.quality;
+    }
+    let mut score = STRONG_BASE_SCORE + STRONG_TOKEN_SCALE * (quality_sum / token_count);
+    for pair in matches.windows(2) {
+        if let (Some(previous), Some(next)) = (pair[0], pair[1])
+            && previous.end <= next.start
+        {
+            score += STRONG_ORDER_BONUS;
+            let gap = &record.label_data.fold[previous.end..next.start];
+            if gap.chars().all(is_separator) {
+                score += STRONG_ADJACENCY_BONUS;
+            }
+        }
+    }
+    let initials_only = matches.len() == 1
+        && matches[0].is_some_and(|matched| {
+            matched.kind == TokenMatchKind::Initials && matched.quality < 1.0
+        });
+    if !initials_only {
+        score -= label_length_penalty(record, query);
+    }
+    score
+}
+
+fn secondary_token_score(
+    record: &PreparedRootRecord,
+    query: &RootQuery,
+    label_matches: &[Option<TokenMatch>],
+) -> Option<f64> {
+    let token_count = query.tokens.len();
+    if token_count == 0 {
+        return None;
+    }
+    let mut total = 0.0;
+    for (token, label_match) in query.tokens.iter().zip(label_matches.iter()) {
+        let mut best = label_match.map(|matched| matched.quality).unwrap_or(0.0);
+        if best < SUBLABEL_WEIGHT
+            && !record.sublabel_data.empty
+            && let Some(matched) =
+                match_token_in_text(&token.folded, token.char_count, &record.sublabel_data)
+        {
+            let weighted = matched.quality * SUBLABEL_WEIGHT;
+            if weighted > best {
+                best = weighted;
+            }
+        }
+        if best < SEARCH_TEXT_WEIGHT
+            && !record.search_text_data.empty
+            && record.search_text_data.char_count <= MAX_SECONDARY_TEXT_CHARS
+            && let Some(matched) =
+                match_token_in_text(&token.folded, token.char_count, &record.search_text_data)
+        {
+            let weighted = matched.quality * SEARCH_TEXT_WEIGHT;
+            if weighted > best {
+                best = weighted;
+            }
+        }
+        if best < ALIAS_SECONDARY_WEIGHT
+            && let Some(alias_data) = record.alias_data.as_ref()
+            && let Some(matched) = match_token_in_text(&token.folded, token.char_count, alias_data)
+        {
+            let weighted = matched.quality * ALIAS_SECONDARY_WEIGHT;
+            if weighted > best {
+                best = weighted;
+            }
+        }
+        if best <= 0.0 {
+            return None;
+        }
+        total += best;
+    }
+    Some((total / token_count as f64) * SECONDARY_SCORE_SCALE)
+}
+
+fn evaluate_single_char(
+    record: &PreparedRootRecord,
+    query: &RootQuery,
+    scratch: &mut RankingScratch,
+) -> Option<MatchEval> {
+    let _ = scratch;
+    if let Some(score) = tool_answer_score(record, query) {
+        return Some(MatchEval {
+            class: MatchClass::Exact,
+            score,
+            alias_exact: false,
+        });
+    }
+    let units = &query.single_units;
+    let q = query.trimmed_lower.as_str();
+    let mut eval: Option<MatchEval> = None;
+    if !record.label.empty {
+        let label_score = score_single_char_prepared(&record.label, units);
+        if label_score > 0.0 {
+            let class = if record.label_lower == q {
+                MatchClass::Exact
+            } else if record.label_lower.starts_with(q) {
+                MatchClass::Prefix
+            } else {
+                MatchClass::Strong
+            };
+            let mut score = label_score;
+            if score < SINGLE_CHAR_LABEL_DOMINATES {
+                if !record.sublabel.empty {
+                    let candidate =
+                        score_single_char_prepared(&record.sublabel, units) * SUBLABEL_WEIGHT;
+                    if candidate > score {
+                        score = candidate;
+                    }
+                }
+                if !record.search_text.empty
+                    && record.search_text_data.char_count <= MAX_SECONDARY_TEXT_CHARS
+                {
+                    let candidate =
+                        score_single_char_prepared(&record.search_text, units) * SEARCH_TEXT_WEIGHT;
+                    if candidate > score {
+                        score = candidate;
+                    }
+                }
+            }
+            score -= label_length_penalty(record, query);
+            if class == MatchClass::Prefix {
+                score -= prefix_word_penalty(record, query);
+            }
+            eval = Some(MatchEval {
+                class,
+                score,
+                alias_exact: false,
+            });
+        }
+    }
+    if eval.is_none() {
+        let mut best_secondary = 0.0f64;
+        if !record.sublabel.empty {
+            let candidate = score_single_char_prepared(&record.sublabel, units) * SUBLABEL_WEIGHT;
+            if candidate > best_secondary {
+                best_secondary = candidate;
+            }
+        }
+        if !record.search_text.empty
+            && record.search_text_data.char_count <= MAX_SECONDARY_TEXT_CHARS
+        {
+            let candidate =
+                score_single_char_prepared(&record.search_text, units) * SEARCH_TEXT_WEIGHT;
+            if candidate > best_secondary {
+                best_secondary = candidate;
+            }
+        }
+        if best_secondary > 0.0 {
+            eval = Some(MatchEval {
+                class: MatchClass::Secondary,
+                score: best_secondary,
+                alias_exact: false,
+            });
+        }
+    }
+    if let (Some(alias_lower), Some(alias_text)) =
+        (record.alias_lower.as_deref(), record.alias_text.as_ref())
+    {
+        let alias_score = score_single_char_prepared(alias_text, units);
+        let candidate = if alias_lower == q {
+            Some(MatchEval {
+                class: MatchClass::Exact,
+                score: alias_score,
+                alias_exact: true,
+            })
+        } else if alias_lower.starts_with(q) {
+            let specificity = if record.alias_len > 0 {
+                1.0 / record.alias_len as f64
+            } else {
+                0.0
+            };
+            Some(MatchEval {
+                class: MatchClass::Prefix,
+                score: alias_score * ALIAS_FIELD_WEIGHT + specificity,
+                alias_exact: false,
+            })
+        } else if alias_lower.contains(q) {
+            Some(MatchEval {
+                class: MatchClass::Secondary,
+                score: alias_score * ALIAS_SECONDARY_WEIGHT,
+                alias_exact: false,
+            })
+        } else {
+            None
+        };
+        if let Some(candidate) = candidate {
+            eval = merge_eval(eval, candidate);
+        }
+    }
+    eval
+}
+
+fn evaluate_multi(
+    record: &PreparedRootRecord,
+    query: &RootQuery,
+    scratch: &mut RankingScratch,
+) -> Option<MatchEval> {
+    if let Some(score) = tool_answer_score(record, query) {
+        return Some(MatchEval {
+            class: MatchClass::Exact,
+            score,
+            alias_exact: false,
+        });
+    }
+    let q = query.trimmed_lower.as_str();
+    let mut eval: Option<MatchEval> = None;
+    if !record.label.empty {
+        let label_lower = record.label_lower.as_str();
+        if label_lower == q {
+            let score = query.label_anchor_score - label_length_penalty(record, query);
+            eval = Some(MatchEval {
+                class: MatchClass::Exact,
+                score,
+                alias_exact: false,
+            });
+        } else if label_lower.starts_with(q) {
+            let score = query.label_anchor_score
+                - label_length_penalty(record, query)
+                - prefix_word_penalty(record, query);
+            eval = Some(MatchEval {
+                class: MatchClass::Prefix,
+                score,
+                alias_exact: false,
+            });
+        }
+    }
+    if eval.is_none() {
+        scratch.token_matches.clear();
+        let mut all_label = !query.tokens.is_empty();
+        for token in &query.tokens {
+            let matched = if record.label.empty {
+                None
+            } else {
+                match_token_in_label(token, &record.label_data)
+            };
+            if matched.is_none() {
+                all_label = false;
+            }
+            scratch.token_matches.push(matched);
+        }
+        if all_label {
+            let score = strong_score(record, query, &scratch.token_matches);
+            eval = Some(MatchEval {
+                class: MatchClass::Strong,
+                score,
+                alias_exact: false,
+            });
+        } else {
+            if !record.label.empty
+                && let Some(score) = fzf_score_prepared(&record.label, query, &mut scratch.fzf)
+            {
+                eval = Some(MatchEval {
+                    class: MatchClass::Fuzzy,
+                    score: score - label_length_penalty(record, query),
+                    alias_exact: false,
+                });
+            }
+            if eval.is_none()
+                && let Some(score) = secondary_token_score(record, query, &scratch.token_matches)
+            {
+                eval = Some(MatchEval {
+                    class: MatchClass::Secondary,
+                    score,
+                    alias_exact: false,
+                });
+            }
+        }
+    }
+    if let Some(alias_lower) = record.alias_lower.as_deref()
+        && let Some(alias_text) = record.alias_text.as_ref()
+    {
+        if alias_lower == q {
+            let score = fzf_score_prepared(alias_text, query, &mut scratch.fzf).unwrap_or(0.0);
+            eval = merge_eval(
+                eval,
+                MatchEval {
+                    class: MatchClass::Exact,
+                    score,
+                    alias_exact: true,
+                },
+            );
+        } else if alias_lower.starts_with(q) {
+            let base = fzf_score_prepared(alias_text, query, &mut scratch.fzf).unwrap_or(0.0);
+            let specificity = if record.alias_len > 0 {
+                1.0 / record.alias_len as f64
+            } else {
+                0.0
+            };
+            eval = merge_eval(
+                eval,
+                MatchEval {
+                    class: MatchClass::Prefix,
+                    score: base * ALIAS_FIELD_WEIGHT + specificity,
+                    alias_exact: false,
+                },
+            );
+        }
+    }
+    eval
+}
+
+fn is_one_edit_typo<T: PartialEq>(token: &[T], word: &[T]) -> bool {
+    if token == word {
+        return false;
+    }
+    if token.len() == word.len() {
+        let mut mismatches = 0usize;
+        let mut first = None;
+        let mut second = None;
+        for index in 0..token.len() {
+            if token[index] != word[index] {
+                mismatches += 1;
+                match mismatches {
+                    1 => first = Some(index),
+                    2 => second = Some(index),
+                    _ => return false,
+                }
+            }
+        }
+        if mismatches == 1 {
+            return true;
+        }
+        if mismatches == 2 {
+            let first = first.unwrap();
+            let second = second.unwrap();
+            return second == first + 1
+                && token[first] == word[second]
+                && token[second] == word[first];
+        }
+        return false;
+    }
+    if token.len().abs_diff(word.len()) != 1 {
+        return false;
+    }
+    let (shorter, longer) = if token.len() < word.len() {
+        (token, word)
+    } else {
+        (word, token)
+    };
+    let mut short_index = 0usize;
+    let mut long_index = 0usize;
+    let mut skipped = false;
+    while short_index < shorter.len() && long_index < longer.len() {
+        if shorter[short_index] == longer[long_index] {
+            short_index += 1;
+            long_index += 1;
+        } else if skipped {
+            return false;
+        } else {
+            skipped = true;
+            long_index += 1;
+        }
+    }
+    true
+}
+
+fn typo_matches_word(token: &QueryToken, word: &str) -> bool {
+    if token.ascii && word.is_ascii() {
+        return is_one_edit_typo(token.folded.as_bytes(), word.as_bytes());
+    }
+    let word_chars: Vec<char> = word.chars().collect();
+    is_one_edit_typo(&token.chars, &word_chars)
+}
+
+fn word_length_within_one(token: &QueryToken, word: &str) -> bool {
+    let word_len = if token.ascii && word.is_ascii() {
+        word.len()
+    } else {
+        word.chars().count()
+    };
+    token.char_count.abs_diff(word_len) <= 1
+}
+
+fn typo_match(record: &PreparedRootRecord, query: &RootQuery) -> Option<f64> {
+    if !query.typo_pass_eligible || record.label_data.words.is_empty() {
+        return None;
+    }
+    let single_token = query.tokens.len() == 1;
+    let mut used_typo = false;
+    for token in &query.tokens {
+        if token.typo_eligible {
+            // In the single-token case the caller only enters the typo pass
+            // when no record matched the label normally, so skip that rescan.
+            if !single_token && match_token_in_label(token, &record.label_data).is_some() {
+                continue;
+            }
+            let mut found = false;
+            for word in &record.label_data.words {
+                let word_text = &record.label_data.fold[word.start..word.end];
+                if word_length_within_one(token, word_text) && typo_matches_word(token, word_text) {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return None;
+            }
+            used_typo = true;
+        } else if match_token_in_label(token, &record.label_data).is_none() {
+            return None;
+        }
+    }
+    if used_typo {
+        Some(TYPO_BASE_SCORE - label_length_penalty(record, query))
+    } else {
+        None
+    }
+}
+
+struct RootRanked {
+    index: usize,
+    score: f64,
+    class: MatchClass,
+    alias_exact: bool,
     script_tier: u8,
 }
 
-impl PreparedRootRecord {
-    pub fn new(record: &SearchRecord, alias: Option<&str>, pinned: bool) -> Self {
-        Self::from_parts(
-            &record.id,
-            &record.label,
-            record.sublabel.as_deref(),
-            record.search_text.as_deref(),
-            matches!(record.source, Some(SearchSource::Script)),
-            alias,
-            pinned,
+fn record_for_index<'a>(
+    static_records: &'a [PreparedRootRecord],
+    dynamic_records: &'a [PreparedRootRecord],
+    index: usize,
+) -> Option<&'a PreparedRootRecord> {
+    if index < static_records.len() {
+        static_records.get(index)
+    } else {
+        dynamic_records.get(index - static_records.len())
+    }
+}
+
+fn root_entry(
+    index: usize,
+    record: &PreparedRootRecord,
+    query: &RootQuery,
+    frecency_bonuses: Option<&HashMap<&str, f64>>,
+    scratch: &mut RankingScratch,
+) -> Option<RootRanked> {
+    let eval = if query.trimmed_empty {
+        MatchEval {
+            class: MatchClass::Prefix,
+            score: 0.0,
+            alias_exact: false,
+        }
+    } else if query.single_char {
+        evaluate_single_char(record, query, scratch)?
+    } else {
+        evaluate_multi(record, query, scratch)?
+    };
+    let mut score = eval.score;
+    if let Some(bonuses) = frecency_bonuses
+        && let Some(bonus) = bonuses.get(record.id.as_str())
+    {
+        score += *bonus;
+    }
+    if record.pinned {
+        score += PIN_BONUS;
+    }
+    Some(RootRanked {
+        index,
+        score,
+        class: eval.class,
+        alias_exact: eval.alias_exact,
+        script_tier: record.script_tier,
+    })
+}
+
+fn rank_root_prepared(
+    static_records: &[PreparedRootRecord],
+    dynamic_records: &[PreparedRootRecord],
+    query: &str,
+    frecency: &FrecencyStore,
+    now_ms: f64,
+    scratch: &mut RankingScratch,
+    candidates: Option<&[usize]>,
+) -> Vec<RankedMatch> {
+    let total = static_records.len() + dynamic_records.len();
+    let query = RootQuery::new(query);
+
+    let frecency_bonuses: Option<HashMap<&str, f64>> = if frecency.entries().is_empty() {
+        None
+    } else {
+        Some(
+            frecency
+                .entries()
+                .iter()
+                .map(|(id, entry)| (id.as_str(), frecency_bonus(entry, now_ms)))
+                .collect(),
         )
-    }
+    };
 
-    pub fn from_record(record: &SearchRecord) -> Self {
-        Self::new(record, None, false)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_parts(
-        id: &str,
-        label: &str,
-        sublabel: Option<&str>,
-        search_text: Option<&str>,
-        is_script: bool,
-        alias: Option<&str>,
-        pinned: bool,
-    ) -> Self {
-        let alias = alias.filter(|alias| !alias.is_empty());
-        let alias_lower = alias.map(js::js_to_lowercase);
-        let alias_len = alias_lower
-            .as_ref()
-            .map(|alias| js::utf16_len(alias))
-            .unwrap_or(0);
-        Self {
-            id: id.to_owned(),
-            label: PreparedText::new(label),
-            sublabel: sublabel
-                .map(PreparedText::new)
-                .unwrap_or_else(PreparedText::empty),
-            search_text: search_text
-                .map(PreparedText::new)
-                .unwrap_or_else(PreparedText::empty),
-            label_lower: js::js_to_lowercase(label),
-            alias_lower,
-            alias_len,
-            pinned,
-            script_tier: if is_script { 0 } else { 1 },
+    let mut ranked: Vec<RootRanked> = Vec::new();
+    let mut has_label_quality = false;
+    if query.trimmed_empty {
+        for index in 0..total {
+            if let Some(record) = record_for_index(static_records, dynamic_records, index)
+                && let Some(entry) =
+                    root_entry(index, record, &query, frecency_bonuses.as_ref(), scratch)
+            {
+                ranked.push(entry);
+            }
+        }
+    } else {
+        match candidates {
+            Some(candidates) => {
+                for &index in candidates {
+                    if let Some(record) = record_for_index(static_records, dynamic_records, index)
+                        && let Some(entry) =
+                            root_entry(index, record, &query, frecency_bonuses.as_ref(), scratch)
+                    {
+                        if entry.class <= MatchClass::Fuzzy {
+                            has_label_quality = true;
+                        }
+                        ranked.push(entry);
+                    }
+                }
+            }
+            None => {
+                for index in 0..total {
+                    if let Some(record) = record_for_index(static_records, dynamic_records, index)
+                        && let Some(entry) =
+                            root_entry(index, record, &query, frecency_bonuses.as_ref(), scratch)
+                    {
+                        if entry.class <= MatchClass::Fuzzy {
+                            has_label_quality = true;
+                        }
+                        ranked.push(entry);
+                    }
+                }
+            }
         }
     }
 
-    pub fn from_record_with_override(record: &SearchRecord, ov: Option<&CommandOverride>) -> Self {
-        Self::new(
-            record,
-            ov.and_then(|ov| ov.alias.as_deref()),
-            ov.is_some_and(|ov| ov.pinned),
-        )
+    if !query.trimmed_empty && !has_label_quality && query.typo_pass_eligible {
+        let mut typo_entries: Vec<RootRanked> = Vec::new();
+        {
+            let mut consider_typo = |index: usize| {
+                if index >= total {
+                    return;
+                }
+                if ranked
+                    .binary_search_by_key(&index, |entry: &RootRanked| entry.index)
+                    .is_ok()
+                {
+                    return;
+                }
+                let Some(record) = record_for_index(static_records, dynamic_records, index) else {
+                    return;
+                };
+                let Some(mut score) = typo_match(record, &query) else {
+                    return;
+                };
+                if let Some(bonuses) = frecency_bonuses.as_ref()
+                    && let Some(bonus) = bonuses.get(record.id.as_str())
+                {
+                    score += *bonus;
+                }
+                if record.pinned {
+                    score += PIN_BONUS;
+                }
+                typo_entries.push(RootRanked {
+                    index,
+                    score,
+                    class: MatchClass::Typo,
+                    alias_exact: false,
+                    script_tier: record.script_tier,
+                });
+            };
+            match candidates {
+                Some(candidates) => {
+                    for &index in candidates.iter().take(MAX_TYPO_SCAN) {
+                        consider_typo(index);
+                    }
+                }
+                None => {
+                    for index in 0..total.min(MAX_TYPO_SCAN) {
+                        consider_typo(index);
+                    }
+                }
+            }
+        }
+        ranked.extend(typo_entries);
     }
 
-    fn field(&self, field: SearchField) -> &PreparedText {
-        match field {
-            SearchField::Label => &self.label,
-            SearchField::Sublabel => &self.sublabel,
-            SearchField::SearchText => &self.search_text,
+    // Exact deliberate aliases bind first; quality class next. Score (match
+    // quality plus bounded frecency/pin) resolves the class before the script
+    // preference, which remains a within-class tie-break.
+    ranked.sort_by(|a, b| {
+        if a.alias_exact != b.alias_exact {
+            return if a.alias_exact {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
         }
+        if a.class != b.class {
+            return a.class.cmp(&b.class);
+        }
+        let score_order = compare_score_desc(a.score, b.score);
+        if score_order != Ordering::Equal {
+            return score_order;
+        }
+        if a.script_tier != b.script_tier {
+            return a.script_tier.cmp(&b.script_tier);
+        }
+        a.index.cmp(&b.index)
+    });
+
+    ranked
+        .into_iter()
+        .map(|entry| RankedMatch {
+            index: entry.index,
+            score: entry.score,
+            class: entry.class,
+        })
+        .collect()
+}
+
+/// Prepared counterpart of [`super::build_query_results`]. `static_records`
+/// and `dynamic_records` are ranked as one concatenated input; result indexes
+/// below `static_records.len()` point into the static slice, the rest into the
+/// dynamic slice offset by `static_records.len()`.
+pub fn build_query_results_prepared(
+    static_records: &[PreparedRootRecord],
+    dynamic_records: &[PreparedRootRecord],
+    query: &str,
+    frecency: &FrecencyStore,
+    now_ms: f64,
+    scratch: &mut RankingScratch,
+) -> Vec<RankedMatch> {
+    rank_root_prepared(
+        static_records,
+        dynamic_records,
+        query,
+        frecency,
+        now_ms,
+        scratch,
+        None,
+    )
+}
+
+/// Incremental variant of [`build_query_results_prepared`]. `candidates` must
+/// be strictly ascending combined input indexes that contain every record
+/// which can match `query` (for example the previous matches when
+/// [`can_narrow_ranked_query`] is true).
+pub fn build_query_results_prepared_subset(
+    static_records: &[PreparedRootRecord],
+    dynamic_records: &[PreparedRootRecord],
+    candidates: &[usize],
+    query: &str,
+    frecency: &FrecencyStore,
+    now_ms: f64,
+    scratch: &mut RankingScratch,
+) -> Vec<RankedMatch> {
+    rank_root_prepared(
+        static_records,
+        dynamic_records,
+        query,
+        frecency,
+        now_ms,
+        scratch,
+        Some(candidates),
+    )
+}
+
+/// True when ranking `next` over the previous result subset of `prev` is
+/// guaranteed to equal a fresh full ranking.
+///
+/// Appending ASCII to a trimmed, single-token query preserves subsequence and
+/// token matches, so previous results contain every next result. Multi-token
+/// queries can add or reorder token matches, and any query with a typo-eligible
+/// token can trigger the bounded typo pass over records outside the previous
+/// subset, so both conservatively disable narrowing.
+pub fn can_narrow_ranked_query(prev: &str, next: &str) -> bool {
+    if prev.is_empty() || !next.starts_with(prev) || next.len() <= prev.len() {
+        return false;
     }
+    if !prev.is_ascii() || !next.is_ascii() {
+        return false;
+    }
+    if js_trim(prev) != prev || js_trim(next) != next {
+        return false;
+    }
+    if js::utf16_len(prev) < 2 || js::utf16_len(next) < 2 {
+        return false;
+    }
+    if prev.bytes().any(|b| b.is_ascii_whitespace())
+        || next.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let lowered = js::js_to_lowercase(next);
+    let typo_eligible = lowered.split(is_js_space_char).any(|token| {
+        let count = token.chars().count();
+        (4..=64).contains(&count) && token.chars().all(|c| c.is_alphabetic())
+    });
+    !typo_eligible
+}
+
+/// Classify a file candidate (basename + full path) using the same match
+/// classes and scoring scale as root ranking.
+pub fn classify_file(query: &str, name: &str, path: &str) -> Option<(MatchClass, f64)> {
+    if js_trim(query).is_empty() {
+        return None;
+    }
+    let record = PreparedRootRecord::from_parts(
+        "",
+        name,
+        None,
+        if path.is_empty() { None } else { Some(path) },
+        false,
+        None,
+        false,
+    );
+    let query = RootQuery::new(query);
+    if query.trimmed_empty {
+        return None;
+    }
+    let mut scratch = RankingScratch::default();
+    let eval = if query.single_char {
+        evaluate_single_char(&record, &query, &mut scratch)
+    } else {
+        evaluate_multi(&record, &query, &mut scratch)
+    };
+    if let Some(eval) = eval {
+        return Some((eval.class, eval.score));
+    }
+    if query.typo_pass_eligible
+        && let Some(score) = typo_match(&record, &query)
+    {
+        return Some((MatchClass::Typo, score));
+    }
+    None
 }
 
 /// Prepared highlight query shared by every visible row in one row build.
@@ -311,6 +1702,7 @@ pub fn get_highlight_positions_prepared(
 #[derive(Clone, Debug)]
 pub struct PreparedStepRecord {
     text: PreparedText,
+    lower: String,
 }
 
 impl PreparedStepRecord {
@@ -323,328 +1715,23 @@ impl PreparedStepRecord {
     }
 
     pub fn from_parts(label: &str, sublabel: Option<&str>, search_text: Option<&str>) -> Self {
-        match search_text {
-            Some(text) => Self {
-                text: PreparedText::new(text),
-            },
+        let text = match search_text {
+            Some(text) => text.to_owned(),
             None => {
                 let sublabel = sublabel.unwrap_or("");
                 let mut text = String::with_capacity(label.len() + 1 + sublabel.len());
                 text.push_str(label);
                 text.push(' ');
                 text.push_str(sublabel);
-                Self {
-                    text: PreparedText::new(&text),
-                }
+                text
             }
-        }
-    }
-}
-
-fn root_base_score(
-    record: &PreparedRootRecord,
-    query: &RootQuery,
-    scratch: &mut FzfScratch,
-) -> Option<f64> {
-    if query.match_query.single {
-        let mut max_score = 0.0f64;
-        for field in &ROOT_RANK_FIELDS {
-            let text = record.field(field.field);
-            if text.empty {
-                continue;
-            }
-            if field.weight > 0.0 && max_score > 0.0 && field.weight * 160.0 <= max_score {
-                continue;
-            }
-            let weighted =
-                field.weight * score_single_char_prepared(text, &query.match_query.single_units);
-            max_score = js::js_max(max_score, weighted);
-        }
-        if max_score > 0.0 {
-            Some(max_score)
-        } else {
-            None
-        }
-    } else {
-        // A matched pattern rune adds at most SCORE_MATCH (16) plus the
-        // largest bonus (8); the first rune's bonus is doubled. This upper
-        // bound is exact for both fzf v2 and the v1 slab fallback.
-        let max_raw = 8.0 + 24.0 * query.match_query.pattern.len() as f64;
-        let mut best: Option<f64> = None;
-        for field in &ROOT_RANK_FIELDS {
-            let text = record.field(field.field);
-            if text.empty {
-                continue;
-            }
-            if field.weight > 0.0
-                && let Some(existing) = best
-                && field.weight * max_raw <= existing
-            {
-                continue;
-            }
-            let Some(score) = fzf::score_prepared_text(
-                &text.fzf,
-                &query.match_query.pattern,
-                query.match_query.pattern_ascii,
-                scratch,
-            ) else {
-                continue;
-            };
-            let weighted = score * field.weight;
-            if best.is_none() || weighted > best.unwrap() {
-                best = Some(weighted);
-            }
-        }
-        best
-    }
-}
-
-struct RootRanked {
-    index: usize,
-    score: f64,
-    alias_rank: Option<AliasRank>,
-    script_tier: u8,
-}
-
-fn root_entry(
-    index: usize,
-    record: &PreparedRootRecord,
-    query: &RootQuery,
-    frecency_bonuses: Option<&HashMap<&str, f64>>,
-    scratch: &mut FzfScratch,
-) -> Option<RootRanked> {
-    let base_score = root_base_score(record, query, scratch)?;
-    let mut score = base_score;
-    let q = query.trimmed_lower.as_str();
-    let label = record.label_lower.as_str();
-    if label == q {
-        score += 300.0;
-    } else if label.starts_with(q) {
-        score += 120.0;
-    } else if label.contains(q) {
-        score += 40.0;
-    }
-    if let Some(alias) = record.alias_lower.as_deref() {
-        if alias == q {
-            score += 200.0;
-        } else if alias.starts_with(q) {
-            score += 80.0;
-        } else if alias.contains(q) {
-            score += 25.0;
-        }
-    }
-    if let Some(bonuses) = frecency_bonuses
-        && let Some(bonus) = bonuses.get(record.id.as_str())
-    {
-        score += *bonus;
-    }
-    if record.pinned {
-        score += 10.0;
-    }
-    let alias_rank = match record.alias_lower.as_deref() {
-        Some(alias) if alias == q => Some(AliasRank {
-            tier: 0,
-            len: record.alias_len,
-        }),
-        Some(alias) if alias.starts_with(q) => Some(AliasRank {
-            tier: 1,
-            len: record.alias_len,
-        }),
-        _ => None,
-    };
-    Some(RootRanked {
-        index,
-        score,
-        alias_rank,
-        script_tier: record.script_tier,
-    })
-}
-
-fn rank_root_prepared(
-    static_records: &[PreparedRootRecord],
-    dynamic_records: &[PreparedRootRecord],
-    query: &str,
-    frecency: &FrecencyStore,
-    now_ms: f64,
-    scratch: &mut RankingScratch,
-    candidates: Option<&[usize]>,
-) -> Vec<RankedMatch> {
-    let total = static_records.len() + dynamic_records.len();
-    let query = RootQuery::new(query);
-    let empty_query = query.empty;
-
-    let frecency_bonuses: Option<HashMap<&str, f64>> = if frecency.entries().is_empty() {
-        None
-    } else {
-        Some(
-            frecency
-                .entries()
-                .iter()
-                .map(|(id, entry)| (id.as_str(), frecency_bonus(entry, now_ms)))
-                .collect(),
-        )
-    };
-
-    let mut ranked: Vec<RootRanked> = Vec::new();
-    let mut consider = |index: usize| {
-        if index >= total {
-            return;
-        }
-        let record = if index < static_records.len() {
-            &static_records[index]
-        } else {
-            &dynamic_records[index - static_records.len()]
         };
-        let entry = if empty_query {
-            // Matches `fuzzy_score_fields_batch` for an empty query: every
-            // record scores zero and still receives label/alias/frecency/pin.
-            let mut score = 0.0f64;
-            let q = query.trimmed_lower.as_str();
-            let label = record.label_lower.as_str();
-            if label == q {
-                score += 300.0;
-            } else if label.starts_with(q) {
-                score += 120.0;
-            } else if label.contains(q) {
-                score += 40.0;
-            }
-            if let Some(alias) = record.alias_lower.as_deref() {
-                if alias == q {
-                    score += 200.0;
-                } else if alias.starts_with(q) {
-                    score += 80.0;
-                } else if alias.contains(q) {
-                    score += 25.0;
-                }
-            }
-            if let Some(bonuses) = frecency_bonuses.as_ref()
-                && let Some(bonus) = bonuses.get(record.id.as_str())
-            {
-                score += *bonus;
-            }
-            if record.pinned {
-                score += 10.0;
-            }
-            let alias_rank = match record.alias_lower.as_deref() {
-                Some(alias) if alias == q => Some(AliasRank {
-                    tier: 0,
-                    len: record.alias_len,
-                }),
-                Some(alias) if alias.starts_with(q) => Some(AliasRank {
-                    tier: 1,
-                    len: record.alias_len,
-                }),
-                _ => None,
-            };
-            Some(RootRanked {
-                index,
-                score,
-                alias_rank,
-                script_tier: record.script_tier,
-            })
-        } else {
-            root_entry(
-                index,
-                record,
-                &query,
-                frecency_bonuses.as_ref(),
-                &mut scratch.fzf,
-            )
-        };
-        if let Some(entry) = entry {
-            ranked.push(entry);
-        }
-    };
-
-    if empty_query {
-        for index in 0..total {
-            consider(index);
-        }
-    } else {
-        match candidates {
-            Some(candidates) => {
-                for &index in candidates {
-                    consider(index);
-                }
-            }
-            None => {
-                for index in 0..total {
-                    consider(index);
-                }
-            }
+        let lower = js::js_to_lowercase(&text);
+        Self {
+            text: PreparedText::new(&text),
+            lower,
         }
     }
-
-    ranked.sort_by(|a, b| match (&a.alias_rank, &b.alias_rank) {
-        (Some(alias_a), Some(alias_b)) => alias_a
-            .tier
-            .cmp(&alias_b.tier)
-            .then_with(|| alias_a.len.cmp(&alias_b.len)),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => {
-            if a.script_tier != b.script_tier {
-                a.script_tier.cmp(&b.script_tier)
-            } else {
-                compare_score_desc(a.score, b.score)
-            }
-        }
-    });
-
-    ranked
-        .into_iter()
-        .map(|entry| RankedMatch {
-            index: entry.index,
-            score: entry.score,
-        })
-        .collect()
-}
-
-/// Prepared counterpart of [`super::build_query_results`]. `static_records`
-/// and `dynamic_records` are ranked as one concatenated input; result indexes
-/// below `static_records.len()` point into the static slice, the rest into the
-/// dynamic slice offset by `static_records.len()`.
-pub fn build_query_results_prepared(
-    static_records: &[PreparedRootRecord],
-    dynamic_records: &[PreparedRootRecord],
-    query: &str,
-    frecency: &FrecencyStore,
-    now_ms: f64,
-    scratch: &mut RankingScratch,
-) -> Vec<RankedMatch> {
-    rank_root_prepared(
-        static_records,
-        dynamic_records,
-        query,
-        frecency,
-        now_ms,
-        scratch,
-        None,
-    )
-}
-
-/// Incremental variant of [`build_query_results_prepared`]. `candidates` must
-/// be strictly ascending combined input indexes that contain every record
-/// which can match `query` (for example the previous matches when `query`
-/// only appends normalized ASCII to the previous query).
-pub fn build_query_results_prepared_subset(
-    static_records: &[PreparedRootRecord],
-    dynamic_records: &[PreparedRootRecord],
-    candidates: &[usize],
-    query: &str,
-    frecency: &FrecencyStore,
-    now_ms: f64,
-    scratch: &mut RankingScratch,
-) -> Vec<RankedMatch> {
-    rank_root_prepared(
-        static_records,
-        dynamic_records,
-        query,
-        frecency,
-        now_ms,
-        scratch,
-        Some(candidates),
-    )
 }
 
 fn step_scores(
@@ -656,10 +1743,28 @@ fn step_scores(
     let mut out = Vec::new();
     if query.is_empty() {
         return (0..records.len())
-            .map(|index| RankedMatch { index, score: 0.0 })
+            .map(|index| RankedMatch {
+                index,
+                score: 0.0,
+                class: MatchClass::Exact,
+            })
             .collect();
     }
     let match_query = MatchQuery::new(query);
+    let query_lower = js::js_to_lowercase(js_trim(query));
+    let classify = |text_lower: &str| -> MatchClass {
+        if query_lower.is_empty() {
+            MatchClass::Prefix
+        } else if text_lower == query_lower {
+            MatchClass::Exact
+        } else if text_lower.starts_with(&query_lower) {
+            MatchClass::Prefix
+        } else if text_lower.contains(&query_lower) {
+            MatchClass::Strong
+        } else {
+            MatchClass::Fuzzy
+        }
+    };
     let mut consider = |index: usize| {
         let Some(record) = records.get(index) else {
             return;
@@ -674,6 +1779,7 @@ fn step_scores(
                 out.push(RankedMatch {
                     index,
                     score: weighted,
+                    class: classify(&record.lower),
                 });
             }
         } else if let Some(score) = fzf::score_prepared_text(
@@ -682,7 +1788,11 @@ fn step_scores(
             match_query.pattern_ascii,
             scratch,
         ) {
-            out.push(RankedMatch { index, score });
+            out.push(RankedMatch {
+                index,
+                score,
+                class: classify(&record.lower),
+            });
         }
     };
     match candidates {
