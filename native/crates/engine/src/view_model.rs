@@ -7,11 +7,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use commandeer_core::palette::{
-    ActionItem, CacheKey, Command, CommandSource, FALLBACK_SEARCH_FOLDER_ID, ItemId, ItemPayload,
-    LivePreview, MAX_VISIBLE_ITEMS, PaletteItem, PaletteState, PendingConfirmation,
-    SETTINGS_COMMAND_ID, SessionId, StepId, StepInstanceId, StepKind, VOLUME_MIXER_COMMAND_ID,
-    build_root_fallback_items, command_to_item, query_has_file_intent, search_folder_item,
-    show_all_files_item,
+    ActionItem, CacheKey, Command, CommandSource, FALLBACK_SEARCH_FOLDER_ID,
+    FALLBACK_SHOW_ALL_FILES_ID, ItemId, ItemPayload, LivePreview, MAX_VISIBLE_ITEMS, PaletteItem,
+    PaletteState, PendingConfirmation, SETTINGS_COMMAND_ID, SessionId, StepId, StepInstanceId,
+    StepKind, VOLUME_MIXER_COMMAND_ID, build_root_fallback_items, command_to_item,
+    query_has_file_intent, search_folder_item, show_all_files_item,
 };
 use commandeer_core::perf::{self, Mark};
 use commandeer_core::ranking::{
@@ -941,7 +941,19 @@ fn stabilize_root_items(
         .iter()
         .position(|item| !old_ids.contains(item.id.as_str()))
         .unwrap_or(merged.len());
-    let insert_at = desired.max(selected_pos + 1).min(merged.len());
+    let all_new_inline_files = new_items.iter().all(|item| {
+        let id = item.id.as_str();
+        id.starts_with("file:") || id == FALLBACK_SHOW_ALL_FILES_ID
+    });
+    let insert_at = if !state.user_interacted && all_new_inline_files {
+        // Before interaction the fresh class-aware insertion position stands:
+        // an Exact/Prefix/Strong local still precedes the file because
+        // `desired` already accounts for it, while weaker local rows yield.
+        desired
+    } else {
+        desired.max(selected_pos + 1)
+    }
+    .min(merged.len());
     merged.splice(insert_at..insert_at, new_items);
     merged
 }
@@ -3001,6 +3013,141 @@ mod tests {
             vm.rows
                 .iter()
                 .any(|row| row.item.id.as_str() == "fallback:search-folder")
+        );
+    }
+
+    #[test]
+    fn untouched_weak_local_yields_to_arriving_exact_file_but_strong_local_stays_first() {
+        let overrides = HashMap::new();
+        let frecency = FrecencyStore::new();
+        let inline = HashMap::new();
+
+        // Untouched weak (fuzzy) local row at 0: the arriving exact file may
+        // move above it through the class-aware insertion position.
+        let catalog = Catalog::build(
+            vec![command(
+                "script:report-gen",
+                "Report Generator",
+                CommandSource::Script,
+            )],
+            1,
+        );
+        let mut palette_state = state();
+        let mut cache = ViewModelCache::default();
+        palette_state.apply(PaletteAction::SetQuery {
+            query: "rprt".into(),
+        });
+        let pending = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        assert_eq!(pending.rows[0].item.id.as_str(), "script:report-gen");
+        complete_inline(
+            &mut palette_state,
+            InlineFileResults {
+                query: "rprt".into(),
+                items: vec![inline_file("C:/Docs/rprt")],
+                has_more: false,
+            },
+        );
+        let arrived = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        let ids: Vec<&str> = arrived
+            .rows
+            .iter()
+            .map(|row| row.item.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["file:C:/Docs/rprt", "script:report-gen"],
+            "exact late file must be allowed above an untouched fuzzy local"
+        );
+
+        // A strong local row is never displaced, even before interaction.
+        let catalog = Catalog::build(
+            vec![command(
+                "script:report-gen",
+                "Report Generator",
+                CommandSource::Script,
+            )],
+            1,
+        );
+        let mut palette_state = state();
+        let mut cache = ViewModelCache::default();
+        palette_state.apply(PaletteAction::SetQuery {
+            query: "report".into(),
+        });
+        let pending = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        assert_eq!(pending.rows[0].item.id.as_str(), "script:report-gen");
+        complete_inline(
+            &mut palette_state,
+            InlineFileResults {
+                query: "report".into(),
+                items: vec![inline_file("C:/Docs/report")],
+                has_more: false,
+            },
+        );
+        let arrived = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        let ids: Vec<&str> = arrived
+            .rows
+            .iter()
+            .map(|row| row.item.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["script:report-gen", "file:C:/Docs/report"],
+            "late file must not displace a strong local"
+        );
+
+        // After interaction the late exact file always goes below the
+        // selected row, even when that row is only fuzzy.
+        let catalog = Catalog::build(
+            vec![command(
+                "script:report-gen",
+                "Report Generator",
+                CommandSource::Script,
+            )],
+            1,
+        );
+        let mut palette_state = state();
+        let mut cache = ViewModelCache::default();
+        palette_state.apply(PaletteAction::SetQuery {
+            query: "rprt".into(),
+        });
+        let _ = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        palette_state.apply(PaletteAction::SetSelection { index: 0 });
+        complete_inline(
+            &mut palette_state,
+            InlineFileResults {
+                query: "rprt".into(),
+                items: vec![inline_file("C:/Docs/rprt")],
+                has_more: false,
+            },
+        );
+        let arrived = compute(
+            input(&palette_state, &catalog, &overrides, &frecency, &inline),
+            &mut cache,
+        );
+        let ids: Vec<&str> = arrived
+            .rows
+            .iter()
+            .map(|row| row.item.id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["script:report-gen", "file:C:/Docs/rprt"],
+            "after interaction the file goes below the selected row"
         );
     }
 
