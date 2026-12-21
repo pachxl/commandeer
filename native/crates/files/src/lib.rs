@@ -32,7 +32,8 @@ pub use bookmarks::{Bookmark, BookmarkService};
 pub use explorer::decode_file_url;
 pub use explorer::{ExplorerSession, FileEntry, LocationResolver, list_files_recursive};
 pub use file_index::{
-    FileIndex, IndexEvent, IndexManager, IndexedFile, apply_event, read_search_roots, scan_index,
+    FileIndex, IndexEvent, IndexManager, IndexedBatch, IndexedFile, apply_event, read_search_roots,
+    scan_index,
 };
 pub use icons::{IconService, NativeIconResolver, WindowsIconResolver, is_current_executable};
 pub use locations::SearchLocations;
