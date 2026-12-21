@@ -27,6 +27,7 @@ pub(super) const QUERY_MIX: &[(&str, &str)] = &[
     ("re", "C:/Users/alice/Desktop/report.pdf"),
     ("a", "C:/Users/alice/Desktop/archive-2024.zip"),
     ("xlsx", "C:/Users/alice/Documents/budget.xlsx"),
+    ("pdf", "C:/Users/alice/Desktop/report.pdf"),
 ];
 
 const SPECIAL_PATHS: &[&str] = &[
