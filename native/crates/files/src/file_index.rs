@@ -5,9 +5,15 @@
 //! replaced by explicit database paths, roots and a stoppable [`IndexManager`].
 //!
 //! Architecture:
-//!   - `path_idx` is a contentless FTS5 virtual table using the built-in
-//!     trigram tokenizer for typo-tolerant substring matching.
-//!   - `indexed_file` stores file metadata keyed by the same rowid.
+//!   - `indexed_file` stores file metadata plus Rust-lowercased basename/path,
+//!     stem, extension, word-start text, and lengths keyed by rowid.
+//!   - `indexed_word` is a word-prefix lookup table for basename prefix/word
+//!     start routes (including 1–2 char terms the trigram index cannot serve).
+//!   - `name_idx` and `path_idx` are contentless FTS5 trigram tables for
+//!     basename and path substring matching.
+//!   - Queries run on a small pool of read-only WAL connections, tiered from
+//!     exact basename through prefix/word starts, all-terms basename, and then
+//!     path-only matches; the writer connection is only used for scans/deltas.
 //!   - A background thread seeds the index from explicit roots and then
 //!     applies watcher deltas with a small IO pacer so first-run scans are
 //!     polite.
@@ -15,14 +21,17 @@
 //!     this index first, then Everything, then a plain walkdir fallback.
 
 use notify::Watcher;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::types::Value;
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, HashSet};
 use std::fs;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -30,6 +39,51 @@ use crate::locations::SearchLocations;
 
 const BATCH_SIZE: usize = 256;
 const IO_PACE_MS: u64 = 2;
+/// Bump when the on-disk cache schema changes. The index is a regenerable
+/// cache, so a mismatch drops and recreates it instead of migrating rows.
+const SCHEMA_VERSION: i64 = 4;
+/// Independent read-only connections so inline queries never contend with the
+/// scanner/watcher writer lock.
+const READER_POOL_SIZE: usize = 2;
+/// Per-connection page cache (negative = KiB), keeping the hot table/index
+/// pages resident for warm inline queries.
+const CACHE_SIZE_KIB: i64 = 32 * 1024;
+const CANDIDATE_SELECT: &str =
+    "SELECT i.rowid, i.path, i.modified, i.size, i.name_len, i.path_len ";
+const SCHEMA_DDL: &str = "
+    CREATE TABLE IF NOT EXISTS indexed_file (
+        rowid INTEGER PRIMARY KEY,
+        path TEXT UNIQUE NOT NULL,
+        modified INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        path_lower TEXT NOT NULL,
+        name TEXT NOT NULL,
+        name_lower TEXT NOT NULL,
+        stem_lower TEXT NOT NULL,
+        ext_lower TEXT NOT NULL,
+        words_lower TEXT NOT NULL,
+        name_len INTEGER NOT NULL,
+        path_len INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_name_cover
+        ON indexed_file(name_lower, name_len, path_len, path, modified, size);
+    CREATE INDEX IF NOT EXISTS idx_stem_lower ON indexed_file(stem_lower);
+    CREATE INDEX IF NOT EXISTS idx_ext_order
+        ON indexed_file(ext_lower, name_len, path_len, path, modified, size);
+    CREATE TABLE IF NOT EXISTS indexed_word (
+        word TEXT NOT NULL,
+        rowid INTEGER NOT NULL,
+        at_start INTEGER NOT NULL,
+        PRIMARY KEY (word, rowid)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_word_rowid ON indexed_word(rowid);
+    CREATE VIRTUAL TABLE IF NOT EXISTS path_idx USING fts5(
+        path, content='', contentless_delete=1, tokenize='trigram'
+    );
+    CREATE VIRTUAL TABLE IF NOT EXISTS name_idx USING fts5(
+        name, content='', contentless_delete=1, tokenize='trigram'
+    );
+";
 /// Maximum directory depth below a configured root that is scanned/indexed.
 pub const SCAN_DEPTH: usize = 8;
 /// Default debounce window for watcher events.
@@ -59,60 +113,138 @@ pub struct IndexedFile {
     pub size: i64,
 }
 
+/// Result of [`FileIndex::indexed_candidates`]: the index-only filename
+/// matches (best first) and whether more matches existed than `limit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedBatch {
+    pub items: Vec<IndexedFile>,
+    pub truncated: bool,
+}
+
+impl IndexedBatch {
+    fn empty() -> Self {
+        Self {
+            items: Vec::new(),
+            truncated: false,
+        }
+    }
+}
+
 /// Create (or migrate) the index schema on `conn`. Split out from opening a
 /// database so the DELETE-dependent code paths can be exercised against an
 /// in-memory DB.
 fn init_schema(conn: &Connection) -> Result<(), String> {
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS indexed_file (
-            rowid INTEGER PRIMARY KEY,
-            path TEXT UNIQUE NOT NULL,
-            modified INTEGER NOT NULL,
-            size INTEGER NOT NULL
-        )",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_path ON indexed_file(path)",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
-
-    // The FTS5 index must be created with `contentless_delete=1`. A plain
-    // contentless (`content=''`) table rejects DELETE ("cannot DELETE from
-    // contentless fts5 table"), which would silently break every incremental
-    // update, rename, removal, and re-scan after the first population. If an
-    // older build created the table without it, drop and rebuild — the index is
-    // a regenerable cache, and clearing indexed_file keeps the two tables'
-    // rowids in lockstep when the next scan repopulates them.
-    let existing_ddl: Option<String> = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'path_idx'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|e| e.to_string())?;
-    if let Some(ddl) = existing_ddl
-        && !ddl.contains("contentless_delete")
-    {
-        conn.execute("DROP TABLE path_idx", [])
+    if version != SCHEMA_VERSION {
+        // The index is a regenerable cache. A schema change drops all tables
+        // and clears the rows atomically; the next scan repopulates in
+        // batches. A concurrent reader sees either the old snapshot (whose
+        // missing columns degrade to an empty result) or the new empty tables,
+        // and never blocks on this transaction.
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS path_idx;
+             DROP TABLE IF EXISTS name_idx;
+             DROP TABLE IF EXISTS indexed_word;
+             DROP INDEX IF EXISTS idx_word_rowid;
+             DROP TABLE IF EXISTS indexed_file;
+             DROP INDEX IF EXISTS idx_path;
+             DROP INDEX IF EXISTS idx_name_lower;
+             DROP INDEX IF EXISTS idx_name_cover;
+             DROP INDEX IF EXISTS idx_stem_lower;
+             DROP INDEX IF EXISTS idx_ext_order;",
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute_batch(SCHEMA_DDL).map_err(|e| e.to_string())?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM indexed_file", [])
-            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    } else {
+        conn.execute_batch(SCHEMA_DDL).map_err(|e| e.to_string())
     }
-    conn.execute(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS path_idx USING fts5(path, content='', contentless_delete=1, tokenize='trigram')",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+}
+
+fn configure_connection(conn: &Connection) -> Result<(), String> {
+    conn.busy_timeout(Duration::from_millis(5_000))
+        .map_err(|e| e.to_string())?;
+    // WAL keeps the separate read-only query connections non-blocking while
+    // the scanner/watcher write batches.
+    let _: String = conn
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch(&format!(
+        "PRAGMA synchronous = NORMAL;
+         PRAGMA wal_autocheckpoint = 4096;
+         PRAGMA cache_size = -{CACHE_SIZE_KIB};
+         PRAGMA mmap_size = 268435456;
+         PRAGMA temp_store = MEMORY;"
+    ))
+    .map_err(|e| e.to_string())
+}
+
+fn database_file_path(conn: &Connection) -> Option<PathBuf> {
+    let mut stmt = conn.prepare("PRAGMA database_list").ok()?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })
+        .ok()?;
+    for row in rows.flatten() {
+        if row.0 == "main" && !row.1.is_empty() {
+            return Some(PathBuf::from(row.1));
+        }
+    }
+    None
+}
+
+struct ReaderPool {
+    conns: Vec<Mutex<Connection>>,
+    next: AtomicUsize,
+}
+
+impl ReaderPool {
+    fn open(path: &Path, count: usize) -> Result<Self, String> {
+        let mut conns = Vec::with_capacity(count);
+        for _ in 0..count {
+            let conn = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute_batch(&format!(
+                "PRAGMA query_only = ON;
+                 PRAGMA cache_size = -{CACHE_SIZE_KIB};
+                 PRAGMA mmap_size = 268435456;
+                 PRAGMA temp_store = MEMORY;"
+            ))
+            .map_err(|e| e.to_string())?;
+            conns.push(Mutex::new(conn));
+        }
+        Ok(Self {
+            conns,
+            next: AtomicUsize::new(0),
+        })
+    }
+
+    fn lock_next(&self) -> MutexGuard<'_, Connection> {
+        // Prefer the first idle connection so single-threaded inline queries
+        // reuse one warm page cache; a concurrent query takes the next one.
+        for conn in &self.conns {
+            if let Ok(guard) = conn.try_lock() {
+                return guard;
+            }
+        }
+        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.conns.len();
+        self.conns[index].lock().unwrap()
+    }
 }
 
 #[derive(Clone)]
 pub struct FileIndex {
     conn: Arc<Mutex<Connection>>,
+    readers: Option<Arc<ReaderPool>>,
 }
 
 impl FileIndex {
@@ -120,15 +252,24 @@ impl FileIndex {
     /// parent directory if needed.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, String> {
         let path = db_path.as_ref();
-        if let Some(parent) = path.parent()
+        let is_memory = path == Path::new(":memory:");
+        if !is_memory
+            && let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let conn = Connection::open(path).map_err(|e| e.to_string())?;
+        configure_connection(&conn)?;
         init_schema(&conn)?;
+        let readers = if is_memory {
+            None
+        } else {
+            Some(Arc::new(ReaderPool::open(path, READER_POOL_SIZE)?))
+        };
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers,
         })
     }
 
@@ -145,96 +286,79 @@ impl FileIndex {
         init_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: None,
         })
     }
 
     /// Wrap an existing SQLite connection and ensure the schema exists.
     pub fn from_connection(conn: Connection) -> Result<Self, String> {
+        configure_connection(&conn)?;
         init_schema(&conn)?;
+        let readers = database_file_path(&conn)
+            .filter(|path| path.exists())
+            .and_then(|path| ReaderPool::open(&path, READER_POOL_SIZE).ok())
+            .map(Arc::new);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers,
         })
     }
 
+    fn with_read_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        match &self.readers {
+            Some(readers) => {
+                let conn = readers.lock_next();
+                f(&conn)
+            }
+            None => {
+                let conn = self.conn.lock().unwrap();
+                f(&conn)
+            }
+        }
+    }
+
+    /// Index-only candidate retrieval for inline (as-you-type) and explicit
+    /// file search. Never touches the filesystem, Everything, or walkdir.
+    /// Ordered best-first by filename relevance: exact basename, basename
+    /// prefix / word starts, all terms in basename, then path-only matches.
+    /// Ties break by shorter basename, shorter path, then path. `truncated` is
+    /// true when more matches existed than `limit`.
+    pub fn indexed_candidates(
+        &self,
+        query: &str,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<IndexedBatch, String> {
+        let terms = query_terms(query);
+        if terms.is_empty() || cancel.load(Ordering::Relaxed) {
+            return Ok(IndexedBatch::empty());
+        }
+        self.with_read_conn(|conn| run_indexed_candidates(conn, &terms, limit, cancel))
+    }
+
     /// Search the index for paths matching `query`. Returns up to `limit`
-    /// candidates ordered by FTS5 rank; callers (frontend) apply fuzzy ranking
-    /// and file-relevance multipliers on top.
-    ///
-    /// The query is split on whitespace and each term is matched independently
-    /// (AND), so `downloads pdf` finds `Downloads/report.pdf` rather than only
-    /// paths containing the literal substring "downloads pdf". Terms of 3+ chars
-    /// go through the trigram FTS5 index; shorter terms (which the trigram
-    /// tokenizer cannot represent) fall back to a `LIKE` substring filter so a
-    /// 1–2 char query still returns results instead of silently nothing.
+    /// candidates ordered by filename relevance (see
+    /// [`Self::indexed_candidates`]). Keeps the legacy explicit-search
+    /// behavior of falling back to a literal path substring scan when the
+    /// inline retrieval returns nothing for a 1–2 character term.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<IndexedFile>, String> {
-        let terms: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
-        if terms.is_empty() {
+        let cancel = AtomicBool::new(false);
+        let batch = self.indexed_candidates(query, limit, &cancel)?;
+        if !batch.items.is_empty() {
+            return Ok(batch.items);
+        }
+        let terms = query_terms(query);
+        if terms.is_empty() || !terms.iter().any(|term| term.chars().count() < 3) {
             return Ok(vec![]);
         }
-        let (long, short): (Vec<String>, Vec<String>) =
-            terms.into_iter().partition(|t| t.chars().count() >= 3);
-
-        let conn = self.conn.lock().unwrap();
-
-        if long.is_empty() {
-            // All terms are 1–2 chars: the trigram index can't help, so scan
-            // indexed_file with a LIKE-per-term filter, shortest path first as a
-            // cheap relevance proxy.
-            return like_only_search(&conn, &short, limit);
-        }
-
-        // Use a JOIN to fetch both rowids and file data in one query, ordered by FTS5 rank.
-        // This is more efficient than the previous two-query approach.
-        let match_expr = long
-            .iter()
-            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        let fetch = if short.is_empty() { limit } else { limit * 5 };
-
-        // Single JOIN query to get rowid, path, modified, size ordered by rank
-        let mut stmt = conn
-            .prepare(
-                "SELECT i.rowid, i.path, i.modified, i.size
-                 FROM indexed_file i
-                 JOIN path_idx p ON i.rowid = p.rowid
-                 WHERE p.path MATCH ?
-                 ORDER BY p.rank
-                 LIMIT ?",
-            )
-            .map_err(|e| e.to_string())?;
-
-        let candidates: Vec<(i64, IndexedFile)> = stmt
-            .query_map(params![&match_expr, fetch as i64], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    IndexedFile {
-                        path: row.get(1)?,
-                        modified: row.get(2)?,
-                        size: row.get(3)?,
-                    },
-                ))
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        drop(stmt);
-
-        if candidates.is_empty() {
-            return Ok(vec![]);
-        }
-
-        // Filter by short terms (which trigram can't handle) and truncate to limit
-        let ordered: Vec<IndexedFile> = candidates
-            .into_iter()
-            .map(|(_, file)| file)
-            .filter(|f| {
-                let lower = f.path.to_lowercase();
-                short.iter().all(|t| lower.contains(t.as_str()))
-            })
-            .take(limit)
-            .collect();
-        Ok(ordered)
+        // The fallback is best-effort legacy recall; a transient schema rebuild
+        // or busy snapshot degrades to an empty result like the inline path.
+        Ok(self
+            .with_read_conn(|conn| like_only_search(conn, &terms, limit))
+            .unwrap_or_default())
     }
 
     /// Run a full incremental scan over explicit `roots`: insert new files,
@@ -257,6 +381,10 @@ impl FileIndex {
             .map_err(|e| e.to_string())?;
         if let Some(rowid) = rowid {
             tx.execute("DELETE FROM path_idx WHERE rowid = ?", [rowid])
+                .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM name_idx WHERE rowid = ?", [rowid])
+                .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM indexed_word WHERE rowid = ?", [rowid])
                 .map_err(|e| e.to_string())?;
             tx.execute("DELETE FROM indexed_file WHERE rowid = ?", [rowid])
                 .map_err(|e| e.to_string())?;
@@ -293,6 +421,10 @@ impl FileIndex {
         for rowid in rowids {
             tx.execute("DELETE FROM path_idx WHERE rowid = ?", [rowid])
                 .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM name_idx WHERE rowid = ?", [rowid])
+                .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM indexed_word WHERE rowid = ?", [rowid])
+                .map_err(|e| e.to_string())?;
             tx.execute("DELETE FROM indexed_file WHERE rowid = ?", [rowid])
                 .map_err(|e| e.to_string())?;
         }
@@ -309,9 +441,10 @@ fn descendant_like_pattern(prefix: &str) -> String {
     }
 }
 
-/// Substring search over indexed_file for queries the trigram index can't serve
-/// (all terms under 3 chars). ANDs a `LIKE '%term%'` per term and orders by path
-/// length so the shortest (usually most relevant) paths come first.
+/// Literal substring search over indexed_file, used only as the legacy
+/// explicit-search fallback for very short terms that inline retrieval serves
+/// from the basename-prefix index. Uses stored Rust-lowercased paths so
+/// Unicode casing is consistent with the indexed columns.
 fn like_only_search(
     conn: &Connection,
     terms: &[String],
@@ -322,24 +455,20 @@ fn like_only_search(
     }
     let clause = terms
         .iter()
-        .map(|_| "LOWER(path) LIKE ? ESCAPE '\\'")
+        .map(|_| "instr(path_lower, ?) > 0")
         .collect::<Vec<_>>()
         .join(" AND ");
     let sql = format!(
         "SELECT path, modified, size FROM indexed_file
          WHERE {clause}
-         ORDER BY LENGTH(path) ASC
+         ORDER BY path_len ASC, path ASC
          LIMIT ?"
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let mut args: Vec<Box<dyn rusqlite::ToSql>> = terms
-        .iter()
-        .map(|t| Box::new(format!("%{}%", escape_like(t))) as Box<dyn rusqlite::ToSql>)
-        .collect();
-    args.push(Box::new(limit as i64));
-    let param_refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+    let mut args: Vec<Value> = terms.iter().map(|term| Value::Text(term.clone())).collect();
+    args.push(Value::Integer(limit as i64));
     let rows: Vec<IndexedFile> = stmt
-        .query_map(&param_refs[..], |row| {
+        .query_map(params_from_iter(args.iter()), |row| {
             Ok(IndexedFile {
                 path: row.get(0)?,
                 modified: row.get(1)?,
@@ -350,6 +479,744 @@ fn like_only_search(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     Ok(rows)
+}
+
+fn query_terms(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|term| term.to_lowercase())
+        .filter(|term| !term.is_empty())
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+struct PreparedPath {
+    path_lower: String,
+    name: String,
+    name_lower: String,
+    stem_lower: String,
+    ext_lower: String,
+    words_lower: String,
+    words: Vec<(String, bool)>,
+    name_len: i64,
+    path_len: i64,
+}
+
+impl PreparedPath {
+    fn new(path: &str) -> Self {
+        let path_lower = path.to_lowercase();
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
+        let name_lower = name.to_lowercase();
+        let (stem_lower, ext_lower) = split_stem_ext(&name_lower);
+        let words = extract_word_entries(&name_lower);
+        let joined = words
+            .iter()
+            .map(|(word, _)| word.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let words_lower = format!(" {joined} ");
+        let name_len = name_lower.chars().count() as i64;
+        let path_len = path_lower.chars().count() as i64;
+        Self {
+            path_lower,
+            name,
+            name_lower,
+            stem_lower,
+            ext_lower,
+            words_lower,
+            words,
+            name_len,
+            path_len,
+        }
+    }
+}
+
+fn split_stem_ext(name_lower: &str) -> (String, String) {
+    if let Some(dot) = name_lower.rfind('.')
+        && dot > 0
+        && dot + 1 < name_lower.len()
+    {
+        return (
+            name_lower[..dot].to_string(),
+            name_lower[dot + 1..].to_string(),
+        );
+    }
+    (name_lower.to_string(), String::new())
+}
+
+fn push_word_entry(entries: &mut Vec<(String, bool)>, current: &mut String, at_start: bool) {
+    if current.is_empty() {
+        return;
+    }
+    if let Some(existing) = entries.iter_mut().find(|(word, _)| word == current) {
+        existing.1 |= at_start;
+    } else {
+        entries.push((current.clone(), at_start));
+    }
+    current.clear();
+}
+
+/// Distinct lowercase alphanumeric word tokens of a basename, each paired with
+/// whether one occurrence starts at byte 0 (i.e. is the basename's prefix).
+fn extract_word_entries(name_lower: &str) -> Vec<(String, bool)> {
+    let mut entries: Vec<(String, bool)> = Vec::new();
+    let mut current = String::new();
+    let mut token_start: Option<usize> = None;
+    for (byte_index, ch) in name_lower.char_indices() {
+        if ch.is_alphanumeric() {
+            if token_start.is_none() {
+                token_start = Some(byte_index);
+            }
+            current.push(ch);
+        } else if let Some(start) = token_start.take() {
+            push_word_entry(&mut entries, &mut current, start == 0);
+        }
+    }
+    if let Some(start) = token_start {
+        push_word_entry(&mut entries, &mut current, start == 0);
+    }
+    entries
+}
+
+#[derive(Debug)]
+enum SearchStop {
+    Cancelled,
+    Unavailable,
+    Db(String),
+}
+
+fn classify_sqlite_error(err: rusqlite::Error, cancel: &AtomicBool) -> SearchStop {
+    if cancel.load(Ordering::Relaxed) {
+        return SearchStop::Cancelled;
+    }
+    if let rusqlite::Error::SqliteFailure(ref code, _) = err {
+        match code.code {
+            ErrorCode::OperationInterrupted => return SearchStop::Cancelled,
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::SchemaChanged => {
+                return SearchStop::Unavailable;
+            }
+            _ => {}
+        }
+    }
+    let message = err.to_string();
+    if message.contains("no such table")
+        || message.contains("no such column")
+        || message.contains("no such module")
+        || message.contains("database is locked")
+        || message.contains("database table is locked")
+        || message.contains("schema has changed")
+    {
+        SearchStop::Unavailable
+    } else {
+        SearchStop::Db(message)
+    }
+}
+
+struct CancelPtr(*const AtomicBool);
+// SAFETY: `CancelPtr` is only dereferenced from SQLite's progress callback on
+// the same thread while `ProgressGuard` keeps the borrowed flag alive and the
+// handler installed; the handler is cleared before `ProgressGuard` drops.
+unsafe impl Send for CancelPtr {}
+
+impl CancelPtr {
+    fn is_cancelled(&self) -> bool {
+        unsafe { (*self.0).load(Ordering::Relaxed) }
+    }
+}
+
+struct ProgressGuard<'a> {
+    conn: &'a Connection,
+    _cancel: PhantomData<&'a AtomicBool>,
+}
+
+impl Drop for ProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.conn.progress_handler(0, None::<fn() -> bool>);
+    }
+}
+
+fn install_cancel_handler<'a>(conn: &'a Connection, cancel: &'a AtomicBool) -> ProgressGuard<'a> {
+    let pointer = CancelPtr(cancel as *const AtomicBool);
+    conn.progress_handler(1_000, Some(move || pointer.is_cancelled()));
+    ProgressGuard {
+        conn,
+        _cancel: PhantomData,
+    }
+}
+
+#[derive(Clone)]
+struct RankedFile {
+    rowid: i64,
+    file: IndexedFile,
+    name_len: usize,
+    path_len: usize,
+}
+
+impl RankedFile {
+    fn key_cmp(&self, other: &Self) -> CmpOrdering {
+        (
+            self.name_len,
+            self.path_len,
+            self.file.path.as_str(),
+            self.rowid,
+        )
+            .cmp(&(
+                other.name_len,
+                other.path_len,
+                other.file.path.as_str(),
+                other.rowid,
+            ))
+    }
+}
+
+impl PartialEq for RankedFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_cmp(other) == CmpOrdering::Equal
+    }
+}
+
+impl Eq for RankedFile {}
+
+impl PartialOrd for RankedFile {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for RankedFile {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.key_cmp(other)
+    }
+}
+
+struct TierCollector {
+    remaining: usize,
+    total: usize,
+    seen: HashSet<i64>,
+    heap: BinaryHeap<RankedFile>,
+}
+
+impl TierCollector {
+    fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            total: 0,
+            seen: HashSet::new(),
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    fn offer(&mut self, rowid: i64, file: IndexedFile, name_len: i64, path_len: i64) {
+        if !self.seen.insert(rowid) {
+            return;
+        }
+        self.total += 1;
+        if self.remaining == 0 {
+            return;
+        }
+        let candidate = RankedFile {
+            rowid,
+            file,
+            name_len: name_len.max(0) as usize,
+            path_len: path_len.max(0) as usize,
+        };
+        if self.heap.len() < self.remaining {
+            self.heap.push(candidate);
+        } else if let Some(worst) = self.heap.peek()
+            && candidate < *worst
+        {
+            self.heap.pop();
+            self.heap.push(candidate);
+        }
+    }
+
+    fn finish(self) -> (Vec<RankedFile>, bool) {
+        let overflow = self.total > self.remaining;
+        let mut items = self.heap.into_vec();
+        items.sort_by(|a, b| a.key_cmp(b));
+        (items, overflow)
+    }
+}
+
+struct QuerySpec {
+    sql: String,
+    args: Vec<Value>,
+}
+
+fn scan_candidates(
+    conn: &Connection,
+    sql: &str,
+    args: &[Value],
+    cancel: &AtomicBool,
+    mut visit: impl FnMut(i64, IndexedFile, i64, i64) -> bool,
+) -> Result<(), SearchStop> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(SearchStop::Cancelled);
+    }
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|e| classify_sqlite_error(e, cancel))?;
+    let mut rows = stmt
+        .query(params_from_iter(args.iter()))
+        .map_err(|e| classify_sqlite_error(e, cancel))?;
+    while let Some(row) = rows.next().map_err(|e| classify_sqlite_error(e, cancel))? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(SearchStop::Cancelled);
+        }
+        let rowid: i64 = row.get(0).map_err(|e| classify_sqlite_error(e, cancel))?;
+        let path: String = row.get(1).map_err(|e| classify_sqlite_error(e, cancel))?;
+        let modified: i64 = row.get(2).map_err(|e| classify_sqlite_error(e, cancel))?;
+        let size: i64 = row.get(3).map_err(|e| classify_sqlite_error(e, cancel))?;
+        let name_len: i64 = row.get(4).map_err(|e| classify_sqlite_error(e, cancel))?;
+        let path_len: i64 = row.get(5).map_err(|e| classify_sqlite_error(e, cancel))?;
+        if visit(
+            rowid,
+            IndexedFile {
+                path,
+                modified,
+                size,
+            },
+            name_len,
+            path_len,
+        ) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn query_has_match(
+    conn: &Connection,
+    sql: &str,
+    args: &[Value],
+    cancel: &AtomicBool,
+    excluded: &HashSet<i64>,
+) -> Result<bool, SearchStop> {
+    let mut found = false;
+    scan_candidates(conn, sql, args, cancel, |rowid, _, _, _| {
+        if excluded.contains(&rowid) {
+            return false;
+        }
+        found = true;
+        true
+    })?;
+    Ok(found)
+}
+
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        let mut code = last as u32 + 1;
+        while code <= 0x10_FFFF {
+            if let Some(next) = char::from_u32(code) {
+                chars.push(next);
+                return Some(chars.into_iter().collect());
+            }
+            code += 1;
+        }
+    }
+    None
+}
+
+fn prefix_range_clause(column: &str, prefix: &str, args: &mut Vec<Value>) -> String {
+    args.push(Value::Text(prefix.to_string()));
+    let mut clause = format!("{column} >= ?");
+    if let Some(upper) = prefix_upper_bound(prefix) {
+        args.push(Value::Text(upper));
+        clause.push_str(&format!(" AND {column} < ?"));
+    }
+    clause
+}
+
+fn fts_phrase(term: &str) -> String {
+    format!("\"{}\"", term.replace('"', "\"\""))
+}
+
+fn extension_term(term: &str) -> Option<&str> {
+    let ext = term.strip_prefix('.')?;
+    if !ext.is_empty() && ext.chars().all(|c| c.is_alphanumeric()) {
+        Some(ext)
+    } else {
+        None
+    }
+}
+
+fn word_start_condition(term: &str, args: &mut Vec<Value>) -> String {
+    if let Some(ext) = extension_term(term) {
+        args.push(Value::Text(ext.to_string()));
+        "i.ext_lower = ?".to_string()
+    } else {
+        args.push(Value::Text(format!(" {term}")));
+        "instr(i.words_lower, ?) > 0".to_string()
+    }
+}
+
+fn longest_term<'a>(terms: &'a [String], skip_extensions: bool) -> Option<&'a str> {
+    let mut best: Option<&'a str> = None;
+    for term in terms {
+        if skip_extensions && extension_term(term).is_some() {
+            continue;
+        }
+        if term.chars().count() < 3 {
+            continue;
+        }
+        best = match best {
+            None => Some(term.as_str()),
+            Some(current) => {
+                let term_len = term.chars().count();
+                let current_len = current.chars().count();
+                if term_len > current_len || (term_len == current_len && term.as_str() < current) {
+                    Some(term.as_str())
+                } else {
+                    Some(current)
+                }
+            }
+        };
+    }
+    best
+}
+
+fn query_specs_exact(terms: &[String]) -> Vec<QuerySpec> {
+    let normalized = terms.join(" ");
+    vec![QuerySpec {
+        sql: format!(
+            "{CANDIDATE_SELECT}FROM indexed_file i
+             WHERE i.name_lower = ? OR i.stem_lower = ?"
+        ),
+        args: vec![Value::Text(normalized.clone()), Value::Text(normalized)],
+    }]
+}
+
+const ROUTE_COUNT_CAP: i64 = 20_000;
+
+fn count_word_prefix(
+    conn: &Connection,
+    term: &str,
+    cancel: &AtomicBool,
+) -> Result<i64, SearchStop> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(SearchStop::Cancelled);
+    }
+    let mut args = Vec::new();
+    let range = prefix_range_clause("word", term, &mut args);
+    args.push(Value::Integer(ROUTE_COUNT_CAP));
+    let sql = format!("SELECT COUNT(*) FROM (SELECT 1 FROM indexed_word WHERE {range} LIMIT ?)");
+    conn.query_row(&sql, params_from_iter(args.iter()), |row| row.get(0))
+        .map_err(|e| classify_sqlite_error(e, cancel))
+}
+
+fn count_extension(conn: &Connection, ext: &str, cancel: &AtomicBool) -> Result<i64, SearchStop> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(SearchStop::Cancelled);
+    }
+    conn.query_row(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM indexed_file WHERE ext_lower = ? LIMIT ?)",
+        params![ext, ROUTE_COUNT_CAP],
+        |row| row.get(0),
+    )
+    .map_err(|e| classify_sqlite_error(e, cancel))
+}
+
+enum WordStartRoute {
+    Word(String),
+    Ext(String),
+}
+
+fn choose_word_start_route(
+    conn: &Connection,
+    terms: &[String],
+    cancel: &AtomicBool,
+) -> Result<WordStartRoute, SearchStop> {
+    let mut best: Option<(i64, WordStartRoute)> = None;
+    for term in terms {
+        let (count, route) = match extension_term(term) {
+            Some(ext) => (
+                count_extension(conn, ext, cancel)?,
+                WordStartRoute::Ext(ext.to_string()),
+            ),
+            None => (
+                count_word_prefix(conn, term, cancel)?,
+                WordStartRoute::Word(term.clone()),
+            ),
+        };
+        let is_better = match &best {
+            None => true,
+            Some((best_count, best_route)) => {
+                let best_term = match best_route {
+                    WordStartRoute::Word(term) | WordStartRoute::Ext(term) => term,
+                };
+                count < *best_count
+                    || (count == *best_count
+                        && (term.chars().count() > best_term.chars().count()
+                            || (term.chars().count() == best_term.chars().count()
+                                && term.as_str() < best_term.as_str())))
+            }
+        };
+        if is_better {
+            best = Some((count, route));
+        }
+    }
+    Ok(best.expect("query has at least one term").1)
+}
+
+fn choose_short_word_route(
+    conn: &Connection,
+    terms: &[String],
+    cancel: &AtomicBool,
+) -> Result<Option<String>, SearchStop> {
+    let mut best: Option<(i64, String)> = None;
+    for term in terms {
+        if term.chars().count() >= 3 || extension_term(term).is_some() {
+            continue;
+        }
+        let count = count_word_prefix(conn, term, cancel)?;
+        let is_better = match &best {
+            None => true,
+            Some((best_count, best_term)) => {
+                count < *best_count
+                    || (count == *best_count
+                        && (term.chars().count() > best_term.chars().count()
+                            || (term.chars().count() == best_term.chars().count()
+                                && term.as_str() < best_term.as_str())))
+            }
+        };
+        if is_better {
+            best = Some((count, term.clone()));
+        }
+    }
+    Ok(best.map(|(_, term)| term))
+}
+
+fn query_specs_prefix_word_starts(
+    conn: &Connection,
+    terms: &[String],
+    cancel: &AtomicBool,
+) -> Result<Vec<QuerySpec>, SearchStop> {
+    let mut specs = Vec::new();
+    if terms.len() == 1 {
+        let term = &terms[0];
+        {
+            let mut args = Vec::new();
+            let range = prefix_range_clause("i.name_lower", term, &mut args);
+            specs.push(QuerySpec {
+                sql: format!("{CANDIDATE_SELECT}FROM indexed_file i WHERE {range}"),
+                args,
+            });
+        }
+        if let Some(ext) = extension_term(term) {
+            let mut args = Vec::new();
+            let mut clauses = vec!["i.ext_lower = ?".to_string()];
+            args.push(Value::Text(ext.to_string()));
+            let range = prefix_range_clause("i.name_lower", term, &mut args);
+            clauses.push(format!("NOT ({range})"));
+            specs.push(QuerySpec {
+                sql: format!(
+                    "{CANDIDATE_SELECT}FROM indexed_file i WHERE {}",
+                    clauses.join(" AND ")
+                ),
+                args,
+            });
+        } else {
+            let mut args = Vec::new();
+            let mut clauses = Vec::new();
+            let range = prefix_range_clause("w.word", term, &mut args);
+            clauses.push(range);
+            // Rows whose first token is the basename prefix were already
+            // collected by the name range scan above; skip them here so the
+            // prefix and word-start routes stay disjoint.
+            clauses.push("w.at_start = 0".to_string());
+            specs.push(QuerySpec {
+                sql: format!(
+                    "{CANDIDATE_SELECT}FROM indexed_word w
+                     JOIN indexed_file i ON i.rowid = w.rowid
+                     WHERE {}",
+                    clauses.join(" AND ")
+                ),
+                args,
+            });
+        }
+        return Ok(specs);
+    }
+
+    let route = choose_word_start_route(conn, terms, cancel)?;
+    let mut clauses = Vec::new();
+    let mut args = Vec::new();
+    let from;
+    let skip_term: Option<&str> = match &route {
+        WordStartRoute::Word(route_term) => {
+            from = "indexed_word w JOIN indexed_file i ON i.rowid = w.rowid";
+            let range = prefix_range_clause("w.word", route_term, &mut args);
+            clauses.push(range);
+            Some(route_term.as_str())
+        }
+        WordStartRoute::Ext(ext) => {
+            from = "indexed_file i";
+            clauses.push("i.ext_lower = ?".to_string());
+            args.push(Value::Text(ext.clone()));
+            None
+        }
+    };
+    for term in terms {
+        if let Some(skip) = skip_term
+            && term == skip
+        {
+            continue;
+        }
+        clauses.push(word_start_condition(term, &mut args));
+    }
+    specs.push(QuerySpec {
+        sql: format!(
+            "{CANDIDATE_SELECT}FROM {from} WHERE {}",
+            clauses.join(" AND ")
+        ),
+        args,
+    });
+    Ok(specs)
+}
+
+fn query_specs_basename(
+    conn: &Connection,
+    terms: &[String],
+    cancel: &AtomicBool,
+) -> Result<Vec<QuerySpec>, SearchStop> {
+    if terms.len() == 1 && terms[0].chars().count() < 3 {
+        return Ok(Vec::new());
+    }
+    let short_route = choose_short_word_route(conn, terms, cancel)?;
+    let mut clauses = Vec::new();
+    let mut args = Vec::new();
+    let from;
+    if let Some(term) = short_route {
+        from = "indexed_word w JOIN indexed_file i ON i.rowid = w.rowid";
+        let range = prefix_range_clause("w.word", &term, &mut args);
+        clauses.push(range);
+    } else if let Some(term) = longest_term(terms, false) {
+        from = "name_idx n JOIN indexed_file i ON i.rowid = n.rowid";
+        clauses.push("n.name MATCH ?".to_string());
+        args.push(Value::Text(fts_phrase(term)));
+    } else {
+        from = "indexed_file i";
+    }
+    for term in terms {
+        clauses.push("instr(i.name_lower, ?) > 0".to_string());
+        args.push(Value::Text(term.clone()));
+    }
+    Ok(vec![QuerySpec {
+        sql: format!(
+            "{CANDIDATE_SELECT}FROM {from} WHERE {}",
+            clauses.join(" AND ")
+        ),
+        args,
+    }])
+}
+
+fn query_specs_path(terms: &[String]) -> Vec<QuerySpec> {
+    if terms.len() == 1 && terms[0].chars().count() < 3 {
+        return Vec::new();
+    }
+    let mut clauses = Vec::new();
+    let mut args = Vec::new();
+    let from;
+    if let Some(term) = longest_term(terms, false) {
+        from = "path_idx p JOIN indexed_file i ON i.rowid = p.rowid";
+        clauses.push("p.path MATCH ?".to_string());
+        args.push(Value::Text(fts_phrase(term)));
+    } else {
+        from = "indexed_file i";
+    }
+    for term in terms {
+        clauses.push("instr(i.path_lower, ?) > 0".to_string());
+        args.push(Value::Text(term.clone()));
+    }
+    vec![QuerySpec {
+        sql: format!(
+            "{CANDIDATE_SELECT}FROM {from} WHERE {}",
+            clauses.join(" AND ")
+        ),
+        args,
+    }]
+}
+
+fn execute_indexed_search(
+    conn: &Connection,
+    terms: &[String],
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Result<IndexedBatch, SearchStop> {
+    let mut items: Vec<IndexedFile> = Vec::new();
+    let mut selected: HashSet<i64> = HashSet::new();
+    let mut truncated = false;
+
+    for tier_index in 0..4 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(SearchStop::Cancelled);
+        }
+        let specs = match tier_index {
+            0 => query_specs_exact(terms),
+            1 => query_specs_prefix_word_starts(conn, terms, cancel)?,
+            2 => query_specs_basename(conn, terms, cancel)?,
+            _ => query_specs_path(terms),
+        };
+        if items.len() >= limit {
+            let mut found = false;
+            for spec in &specs {
+                if query_has_match(conn, &spec.sql, &spec.args, cancel, &selected)? {
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                truncated = true;
+                break;
+            }
+            continue;
+        }
+
+        let remaining = limit - items.len();
+        let mut collector = TierCollector::new(remaining);
+        for spec in &specs {
+            scan_candidates(
+                conn,
+                &spec.sql,
+                &spec.args,
+                cancel,
+                |rowid, file, name_len, path_len| {
+                    if selected.contains(&rowid) {
+                        return false;
+                    }
+                    collector.offer(rowid, file, name_len, path_len);
+                    false
+                },
+            )?;
+        }
+        let (ranked, overflow) = collector.finish();
+        for item in ranked {
+            selected.insert(item.rowid);
+            items.push(item.file);
+        }
+        if overflow {
+            truncated = true;
+            break;
+        }
+    }
+
+    Ok(IndexedBatch { items, truncated })
+}
+
+fn run_indexed_candidates(
+    conn: &Connection,
+    terms: &[String],
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Result<IndexedBatch, String> {
+    let guard = install_cancel_handler(conn, cancel);
+    let result = execute_indexed_search(conn, terms, limit, cancel);
+    drop(guard);
+    match result {
+        Ok(batch) => Ok(batch),
+        Err(SearchStop::Cancelled) | Err(SearchStop::Unavailable) => Ok(IndexedBatch::empty()),
+        Err(SearchStop::Db(message)) => Err(message),
+    }
 }
 
 /// Escape the LIKE metacharacters `%`, `_`, and the escape char itself so a term
@@ -504,35 +1371,86 @@ pub fn scan_index(index: &FileIndex, roots: &[PathBuf]) -> Result<usize, String>
 fn flush_batch(index: &FileIndex, batch: &[(String, i64, i64)]) -> Result<(), String> {
     let mut conn = index.conn.lock().unwrap();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    for (path, modified, size) in batch {
-        let existing: Option<(i64, i64, i64)> = tx
-            .query_row(
-                "SELECT rowid, modified, size FROM indexed_file WHERE path = ?",
-                [path],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
+    {
+        let mut select_existing = tx
+            .prepare("SELECT rowid, modified, size FROM indexed_file WHERE path = ?")
             .map_err(|e| e.to_string())?;
-        match existing {
-            // Unchanged since last scan: skip. Avoids needless delete+insert
-            // churn, which would also accumulate FTS5 tombstones over time.
-            Some((_, m, s)) if m == *modified && s == *size => continue,
-            Some((rowid, _, _)) => {
-                tx.execute("DELETE FROM path_idx WHERE rowid = ?", [rowid])
-                    .map_err(|e| e.to_string())?;
-                tx.execute("DELETE FROM indexed_file WHERE rowid = ?", [rowid])
+        let mut delete_path = tx
+            .prepare("DELETE FROM path_idx WHERE rowid = ?")
+            .map_err(|e| e.to_string())?;
+        let mut delete_name = tx
+            .prepare("DELETE FROM name_idx WHERE rowid = ?")
+            .map_err(|e| e.to_string())?;
+        let mut delete_words = tx
+            .prepare("DELETE FROM indexed_word WHERE rowid = ?")
+            .map_err(|e| e.to_string())?;
+        let mut delete_file = tx
+            .prepare("DELETE FROM indexed_file WHERE rowid = ?")
+            .map_err(|e| e.to_string())?;
+        let mut insert_file = tx
+            .prepare(
+                "INSERT INTO indexed_file(
+                    path, modified, size, path_lower, name, name_lower, stem_lower,
+                    ext_lower, words_lower, name_len, path_len
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut insert_path = tx
+            .prepare("INSERT INTO path_idx(rowid, path) VALUES (?, ?)")
+            .map_err(|e| e.to_string())?;
+        let mut insert_name = tx
+            .prepare("INSERT INTO name_idx(rowid, name) VALUES (?, ?)")
+            .map_err(|e| e.to_string())?;
+        let mut insert_word = tx
+            .prepare("INSERT INTO indexed_word(word, rowid, at_start) VALUES (?, ?, ?)")
+            .map_err(|e| e.to_string())?;
+
+        for (path, modified, size) in batch {
+            let existing: Option<(i64, i64, i64)> = select_existing
+                .query_row([path], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            match existing {
+                // Unchanged since last scan: skip. Avoids needless delete+insert
+                // churn, which would also accumulate FTS5 tombstones over time.
+                Some((_, m, s)) if m == *modified && s == *size => continue,
+                Some((rowid, _, _)) => {
+                    delete_path.execute([rowid]).map_err(|e| e.to_string())?;
+                    delete_name.execute([rowid]).map_err(|e| e.to_string())?;
+                    delete_words.execute([rowid]).map_err(|e| e.to_string())?;
+                    delete_file.execute([rowid]).map_err(|e| e.to_string())?;
+                }
+                None => {}
+            }
+            let prepared = PreparedPath::new(path);
+            insert_file
+                .execute(params![
+                    path,
+                    modified,
+                    size,
+                    prepared.path_lower,
+                    prepared.name,
+                    prepared.name_lower,
+                    prepared.stem_lower,
+                    prepared.ext_lower,
+                    prepared.words_lower,
+                    prepared.name_len,
+                    prepared.path_len
+                ])
+                .map_err(|e| e.to_string())?;
+            let rowid = tx.last_insert_rowid();
+            insert_path
+                .execute(params![rowid, prepared.path_lower])
+                .map_err(|e| e.to_string())?;
+            insert_name
+                .execute(params![rowid, prepared.name_lower])
+                .map_err(|e| e.to_string())?;
+            for (word, at_start) in &prepared.words {
+                insert_word
+                    .execute(params![word, rowid, *at_start as i64])
                     .map_err(|e| e.to_string())?;
             }
-            None => {}
         }
-        tx.execute("INSERT INTO path_idx(path) VALUES (?)", [path])
-            .map_err(|e| e.to_string())?;
-        let rowid = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO indexed_file(rowid, path, modified, size) VALUES (?, ?, ?, ?)",
-            params![rowid, path, modified, size],
-        )
-        .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())
 }
@@ -896,6 +1814,10 @@ pub fn apply_event(
 }
 
 #[cfg(test)]
+#[path = "index_bench.rs"]
+mod benchmarks;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use notify::EventKind;
@@ -938,6 +1860,7 @@ mod tests {
         init_schema(&conn).unwrap();
         FileIndex {
             conn: Arc::new(Mutex::new(conn)),
+            readers: None,
         }
     }
 
@@ -1268,6 +2191,7 @@ mod tests {
         // The rebuilt FTS5 table now supports DELETE.
         let index = FileIndex {
             conn: Arc::new(Mutex::new(conn)),
+            readers: None,
         };
         flush_batch(&index, &[("new/file.txt".to_string(), 5, 5)]).unwrap();
         flush_batch(&index, &[("new/file.txt".to_string(), 6, 6)]).unwrap();
@@ -1382,6 +2306,35 @@ mod tests {
     }
 
     #[test]
+    fn recall_short_term_with_many_long_term_decoys() {
+        let index = mem_index();
+        let mut batch: Vec<(String, i64, i64)> = (0..600)
+            .map(|i| (format!("C:/Users/x/Budget/budget-doc-{i:04}.txt"), 1, 1))
+            .collect();
+        batch.push(("C:/Users/x/Desktop/Q4 Budget.xlsx".to_string(), 1, 1));
+        flush_batch(&index, &batch).unwrap();
+
+        let results = index.search("q4 budget", 5).unwrap();
+        assert!(
+            paths(&results).contains(&"C:/Users/x/Desktop/Q4 Budget.xlsx".to_string()),
+            "intended Q4 budget file missing from {results:?}"
+        );
+    }
+
+    #[test]
+    fn exact_basename_beats_directory_matches() {
+        let index = mem_index();
+        let mut batch: Vec<(String, i64, i64)> = (0..300)
+            .map(|i| (format!("C:/Users/x/report/report-archive-{i:04}.txt"), 1, 1))
+            .collect();
+        batch.push(("C:/Users/x/Desktop/report.pdf".to_string(), 1, 1));
+        flush_batch(&index, &batch).unwrap();
+
+        let results = index.search("report", 1).unwrap();
+        assert_eq!(paths(&results), vec!["C:/Users/x/Desktop/report.pdf"]);
+    }
+
+    #[test]
     fn index_manager_applies_live_watcher_events_and_stops() {
         let root = TestDir::new();
         let index = mem_index();
@@ -1418,5 +2371,330 @@ mod tests {
         let started = Instant::now();
         manager.stop();
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    fn candidates(index: &FileIndex, query: &str, limit: usize) -> IndexedBatch {
+        index
+            .indexed_candidates(query, limit, &AtomicBool::new(false))
+            .unwrap()
+    }
+
+    #[test]
+    fn indexed_candidates_orders_tiers_and_tie_breaks_deterministically() {
+        let index = mem_index();
+        flush_batch(
+            &index,
+            &[
+                ("C:/z/report".to_string(), 1, 1),
+                ("C:/z/report.txt".to_string(), 1, 1),
+                ("C:/a/report.pdf".to_string(), 1, 1),
+                ("C:/x/report-2024.pdf".to_string(), 1, 1),
+                ("C:/x/annual report.pdf".to_string(), 1, 1),
+                ("C:/x/prereport.pdf".to_string(), 1, 1),
+                ("C:/report/notes.txt".to_string(), 1, 1),
+            ],
+        )
+        .unwrap();
+
+        let batch = candidates(&index, "report", 10);
+        assert_eq!(
+            paths(&batch.items),
+            vec![
+                "C:/z/report",
+                "C:/a/report.pdf",
+                "C:/z/report.txt",
+                "C:/x/report-2024.pdf",
+                "C:/x/annual report.pdf",
+                "C:/x/prereport.pdf",
+                "C:/report/notes.txt",
+            ]
+        );
+        assert!(!batch.truncated);
+
+        let truncated = candidates(&index, "report", 3);
+        assert_eq!(
+            paths(&truncated.items),
+            vec!["C:/z/report", "C:/a/report.pdf", "C:/z/report.txt"]
+        );
+        assert!(truncated.truncated);
+    }
+
+    #[test]
+    fn indexed_candidates_truncated_flag_accounts_for_later_tiers() {
+        let index = mem_index();
+        flush_batch(
+            &index,
+            &[
+                ("C:/x/alpha-1.txt".to_string(), 1, 1),
+                ("C:/x/alpha-2.txt".to_string(), 1, 1),
+                ("C:/alpha/other.txt".to_string(), 1, 1),
+            ],
+        )
+        .unwrap();
+
+        let exact_budget = candidates(&index, "alpha", 2);
+        assert_eq!(
+            paths(&exact_budget.items),
+            vec!["C:/x/alpha-1.txt", "C:/x/alpha-2.txt"]
+        );
+        assert!(
+            exact_budget.truncated,
+            "a path-only match beyond the limit must set truncated"
+        );
+
+        let all = candidates(&index, "alpha", 3);
+        assert_eq!(all.items.len(), 3);
+        assert!(!all.truncated);
+    }
+
+    #[test]
+    fn indexed_candidates_handles_reordered_extension_and_numeric_intent() {
+        let index = mem_index();
+        flush_batch(
+            &index,
+            &[
+                ("C:/x/Q4 Budget.xlsx".to_string(), 1, 1),
+                ("C:/x/budget.csv".to_string(), 1, 1),
+                ("C:/x/April Invoice.pdf".to_string(), 1, 1),
+                ("C:/x/Downloads/invoice-2024.pdf".to_string(), 1, 1),
+                ("C:/x/Invoice 0472.pdf".to_string(), 1, 1),
+                ("C:/x/Invoice 0473.pdf".to_string(), 1, 1),
+                ("C:/x/report.pdf".to_string(), 1, 1),
+                ("C:/x/pdf-notes.txt".to_string(), 1, 1),
+            ],
+        )
+        .unwrap();
+
+        let reordered = candidates(&index, "invoice april", 10);
+        assert_eq!(reordered.items[0].path, "C:/x/April Invoice.pdf");
+
+        let extension = candidates(&index, "budget xlsx", 10);
+        assert_eq!(extension.items[0].path, "C:/x/Q4 Budget.xlsx");
+
+        let dot_extension = candidates(&index, ".pdf", 10);
+        assert_eq!(
+            paths(&dot_extension.items),
+            vec![
+                "C:/x/report.pdf",
+                "C:/x/Invoice 0472.pdf",
+                "C:/x/Invoice 0473.pdf",
+                "C:/x/Downloads/invoice-2024.pdf",
+                "C:/x/April Invoice.pdf",
+            ]
+        );
+
+        let numeric = candidates(&index, "invoice 0472", 10);
+        assert_eq!(numeric.items[0].path, "C:/x/Invoice 0472.pdf");
+        assert!(
+            !numeric
+                .items
+                .iter()
+                .any(|item| item.path == "C:/x/Invoice 0473.pdf")
+        );
+    }
+
+    #[test]
+    fn indexed_candidates_recalls_short_terms_and_q4_heavy_target() {
+        let index = mem_index();
+        let mut batch: Vec<(String, i64, i64)> = (0..150)
+            .map(|i| (format!("C:/q4/budget/cache-{i:04}.tmp"), 1, 1))
+            .chain((0..150).map(|i| (format!("C:/q4/{i:04}.txt"), 1, 1)))
+            .collect();
+        const TARGET: &str = "C:/Users/demo/Finance/Budget Q4.xlsx";
+        batch.push((TARGET.to_string(), 1, 1));
+        batch.push((
+            "C:/Users/demo/Budget/budget-report-0001.xlsx".to_string(),
+            1,
+            1,
+        ));
+        flush_batch(&index, &batch).unwrap();
+
+        for query in ["q4", "budget q4", "q4 budget", "BUDGET Q4"] {
+            let found = candidates(&index, query, 100);
+            assert_eq!(
+                found.items.first().map(|item| item.path.as_str()),
+                Some(TARGET),
+                "query {query:?} should rank the intended file first, got {:?}",
+                found.items.iter().map(|i| &i.path).collect::<Vec<_>>()
+            );
+            let search = index.search(query, 100).unwrap();
+            assert!(
+                search.iter().any(|item| item.path == TARGET),
+                "search({query:?}) missed {TARGET}"
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_candidates_short_query_uses_prefix_and_word_start_routes() {
+        let index = mem_index();
+        flush_batch(
+            &index,
+            &[
+                ("C:/x/report.pdf".to_string(), 1, 1),
+                ("C:/x/readme.md".to_string(), 1, 1),
+                ("C:/x/budget q4.xlsx".to_string(), 1, 1),
+                ("C:/x/other-report.pdf".to_string(), 1, 1),
+                ("C:/x/xq4y.txt".to_string(), 1, 1),
+            ],
+        )
+        .unwrap();
+
+        let re = candidates(&index, "re", 10);
+        assert!(paths(&re.items).contains(&"C:/x/report.pdf".to_string()));
+        assert!(paths(&re.items).contains(&"C:/x/readme.md".to_string()));
+        assert!(paths(&re.items).contains(&"C:/x/other-report.pdf".to_string()));
+
+        let q4 = candidates(&index, "q4", 10);
+        assert_eq!(paths(&q4.items), vec!["C:/x/budget q4.xlsx"]);
+    }
+
+    #[test]
+    fn indexed_candidates_matches_unicode_case_and_literal_metachars() {
+        let index = mem_index();
+        flush_batch(
+            &index,
+            &[
+                ("C:/Docs/Résumé Ünïcode.docx".to_string(), 1, 1),
+                ("C:/Docs/ÄRGER.TXT".to_string(), 1, 1),
+                ("C:/Docs/report_v2.txt".to_string(), 1, 1),
+                ("C:/Docs/reportXv2.txt".to_string(), 1, 1),
+                ("C:/Docs/a%b.txt".to_string(), 1, 1),
+                ("C:/Docs/axb.txt".to_string(), 1, 1),
+            ],
+        )
+        .unwrap();
+
+        for query in ["résumé", "RÉSUMÉ"] {
+            let found = candidates(&index, query, 10);
+            assert_eq!(found.items[0].path, "C:/Docs/Résumé Ünïcode.docx");
+        }
+        for query in ["ärger", "ÄRGER"] {
+            let found = candidates(&index, query, 10);
+            assert_eq!(found.items[0].path, "C:/Docs/ÄRGER.TXT");
+        }
+        let underscore = candidates(&index, "report_v2", 10);
+        assert_eq!(paths(&underscore.items), vec!["C:/Docs/report_v2.txt"]);
+        let percent = candidates(&index, "a%b", 10);
+        assert_eq!(paths(&percent.items), vec!["C:/Docs/a%b.txt"]);
+    }
+
+    #[test]
+    fn indexed_candidates_honors_cancellation_and_progress_interrupt() {
+        let index = mem_index();
+        flush_batch(&index, &[("C:/x/report.pdf".to_string(), 1, 1)]).unwrap();
+        let cancelled = AtomicBool::new(true);
+        let start = Instant::now();
+        let batch = index.indexed_candidates("report", 10, &cancelled).unwrap();
+        assert!(batch.items.is_empty());
+        assert!(!batch.truncated);
+        assert!(start.elapsed() < Duration::from_secs(1));
+
+        let conn = Connection::open_in_memory().unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let thread_flag = Arc::clone(&flag);
+        let start = Instant::now();
+        let join = std::thread::spawn(move || {
+            let guard = install_cancel_handler(&conn, &thread_flag);
+            let result = conn.query_row(
+                "WITH RECURSIVE cnt(x) AS (
+                     SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000000
+                 ) SELECT SUM(x) FROM cnt",
+                [],
+                |row| row.get::<_, i64>(0),
+            );
+            drop(guard);
+            result
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        flag.store(true, Ordering::Relaxed);
+        let result = join.join().unwrap();
+        assert!(result.is_err(), "progress handler must interrupt the query");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn indexed_candidates_does_not_block_on_writer_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("file_index.db");
+        let index = FileIndex::open(&db).unwrap();
+        flush_batch(&index, &[("C:/x/report.pdf".to_string(), 1, 1)]).unwrap();
+
+        let index_writer = index.clone();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut conn = index_writer.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute("UPDATE indexed_file SET modified = modified + 1", [])
+                .unwrap();
+            ready_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+            tx.rollback().unwrap();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let start = Instant::now();
+        let batch = candidates(&index, "report", 10);
+        let elapsed = start.elapsed();
+        writer.join().unwrap();
+
+        assert_eq!(paths(&batch.items), vec!["C:/x/report.pdf"]);
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "query blocked on the writer transaction for {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn schema_migration_rebuilds_once_and_queries_degrade_gracefully() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE indexed_file (
+                    rowid INTEGER PRIMARY KEY,
+                    path TEXT UNIQUE NOT NULL,
+                    modified INTEGER NOT NULL,
+                    size INTEGER NOT NULL
+                 );
+                 CREATE VIRTUAL TABLE path_idx USING fts5(
+                    path, content='', tokenize='trigram'
+                 );
+                 INSERT INTO path_idx(path) VALUES ('stale/file.txt');
+                 INSERT INTO indexed_file(rowid, path, modified, size)
+                    VALUES (1, 'stale/file.txt', 1, 1);",
+            )
+            .unwrap();
+        }
+
+        let index = FileIndex::open(&db).unwrap();
+        assert!(index.search("stale", 10).unwrap().is_empty());
+        index.upsert_path("C:/new/report.pdf", 2, 3).unwrap();
+        drop(index);
+
+        let reopened = FileIndex::open(&db).unwrap();
+        assert_eq!(
+            candidates(&reopened, "report.pdf", 10).items,
+            vec![IndexedFile {
+                path: "C:/new/report.pdf".to_string(),
+                modified: 2,
+                size: 3,
+            }]
+        );
+
+        {
+            let conn = reopened.conn.lock().unwrap();
+            conn.execute_batch(
+                "DROP TABLE path_idx;
+                 DROP TABLE name_idx;
+                 DROP TABLE indexed_word;
+                 DROP TABLE indexed_file;",
+            )
+            .unwrap();
+        }
+        let degraded = candidates(&reopened, "report.pdf", 10);
+        assert!(degraded.items.is_empty());
+        assert!(!degraded.truncated);
     }
 }

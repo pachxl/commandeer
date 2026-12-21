@@ -50,12 +50,7 @@ fn assert_recalled(results: &[String], expected: &str, query: &str) {
 
 /// A single `Budget Q4.xlsx` must survive 600+ better-ranked `budget`
 /// distractors for every casing and word order of the `Q4 budget` query.
-///
-/// The long term (`budget`) goes through FTS5 with `LIMIT limit * 5` while the
-/// short term (`q4`) is filtered in Rust afterwards, so if more than 500
-/// distractors outrank the target it is cut before the filter runs.
 #[test]
-#[ignore = "known recall bug: bm25 ranks Budget Q4.xlsx last of 665 budget paths and the LIMIT 500 fetch cuts it before the Rust-side q4 filter, so all four queries return 0 results"]
 fn q4_budget_recalls_single_target_among_600_plus_distractors() {
     let mut paths: Vec<String> = Vec::new();
     // Dated workbooks: "budget" appears in both directory and file name, so
