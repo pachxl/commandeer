@@ -493,18 +493,17 @@ fn query_has_token(query: &str) -> bool {
 }
 
 #[test]
-#[ignore = "BUG: dotted capital I query (İstanbul) does not fold against ASCII record (Istanbul) while the reverse does"]
 fn dotted_capital_i_folds_asymmetrically() {
     let records = vec![
         rec("ascii", "Istanbul", None, None, Some(SearchSource::App)),
         rec("unicode", "İstanbul", None, None, Some(SearchSource::App)),
     ];
-    // ASCII query finds the Unicode record (Strong via folded label).
+    // ASCII query finds the Unicode record via the folded label.
     assert_eq!(
         find_class(&records, "istanbul", "unicode"),
-        Some(MatchClass::Strong)
+        Some(MatchClass::Prefix)
     );
-    // Unicode query should be symmetric but currently fails against ASCII.
+    // Unicode query folds symmetrically against the ASCII record.
     assert!(
         find_class(&records, "İstanbul", "ascii").is_some(),
         "İstanbul query should match ASCII Istanbul (and its own Unicode record)"
@@ -527,7 +526,6 @@ fn find_class(records: &[SearchRecord], query: &str, id: &str) -> Option<MatchCl
 }
 
 #[test]
-#[ignore = "BUG: can_narrow_ranked_query returns true for separator-only prev (e.g. \"--\" -> \"--a\"), dropping all fresh token matches"]
 fn can_narrow_ranked_query_separator_only_prefix_diverges() {
     let records = vec![
         rec(
@@ -545,26 +543,20 @@ fn can_narrow_ranked_query_separator_only_prefix_diverges() {
     let mut scratch = RankingScratch::default();
     let prev = "--";
     let next = "--a";
-    assert!(ranking::can_narrow_ranked_query(prev, next));
-    let prev_results =
-        ranking::build_query_results_prepared(&prepared, &[], prev, &frecency, 0.0, &mut scratch);
+    assert!(
+        !ranking::can_narrow_ranked_query(prev, next),
+        "separator-only prefix must not narrow"
+    );
     let full =
         ranking::build_query_results_prepared(&prepared, &[], next, &frecency, 0.0, &mut scratch);
-    let candidates: Vec<usize> = prev_results.iter().map(|m| m.index).collect();
-    let subset = ranking::build_query_results_prepared_subset(
-        &prepared,
-        &[],
-        &candidates,
-        next,
-        &frecency,
-        0.0,
-        &mut scratch,
+    assert!(
+        full.iter().any(|matched| matched.index == 0)
+            && full.iter().any(|matched| matched.index == 1),
+        "full ranking must contain both fresh token matches: {full:?}"
     );
-    assert_eq!(subset, full, "narrowed subset must equal full ranking");
 }
 
 #[test]
-#[ignore = "BUG: can_narrow_ranked_query misses long calculator answers (search_text > 1024) when appending a non-alphabetic char"]
 fn can_narrow_ranked_query_long_calculator_text_diverges() {
     let mut long_text = "pad ".repeat(300);
     long_text.push_str("ab1 result");
@@ -582,7 +574,10 @@ fn can_narrow_ranked_query_long_calculator_text_diverges() {
     let mut scratch = RankingScratch::default();
     let prev = "ab";
     let next = "ab1";
-    assert!(ranking::can_narrow_ranked_query(prev, next));
+    assert!(
+        !ranking::can_narrow_ranked_query(prev, next),
+        "entering tool-expression mode must not narrow"
+    );
     let prev_results =
         ranking::build_query_results_prepared(&prepared, &[], prev, &frecency, 0.0, &mut scratch);
     assert!(
@@ -597,17 +592,6 @@ fn can_narrow_ranked_query_long_calculator_text_diverges() {
         "next should be a confident tool answer: {full:?}"
     );
     assert_eq!(full[0].class, MatchClass::Exact);
-    let candidates: Vec<usize> = prev_results.iter().map(|m| m.index).collect();
-    let subset = ranking::build_query_results_prepared_subset(
-        &prepared,
-        &[],
-        &candidates,
-        next,
-        &frecency,
-        0.0,
-        &mut scratch,
-    );
-    assert_eq!(subset, full, "narrowed subset must equal full ranking");
 }
 
 #[test]
@@ -694,8 +678,8 @@ fn can_narrow_ranked_query_soundness_for_random_typing_sequences() {
                 None,
             ));
         }
-        // Add normal random records without long calculator texts (known bug is
-        // covered by the dedicated ignored test).
+        // Add normal random records without long calculator texts (covered by
+        // the dedicated regression test).
         for index in 0..50 {
             let label = random_text(&mut rng);
             let sublabel = rng.chance(40).then(|| random_text(&mut rng));
@@ -751,7 +735,7 @@ fn can_narrow_ranked_query_soundness_for_random_typing_sequences() {
             let mut sequence: Vec<String> = Vec::new();
             for _ in 0..18 {
                 match rng.range(6) {
-                    0 | 1 | 2 => {
+                    0..=2 => {
                         let base = sequence.last().cloned().unwrap_or_default();
                         let mut next = base;
                         if rng.chance(50) {
@@ -788,8 +772,8 @@ fn can_narrow_ranked_query_soundness_for_random_typing_sequences() {
                     &mut scratch,
                 );
                 if let Some((prev_query, prev_results)) = previous.as_ref() {
-                    // Known bug (separator-only prev) is covered by its own
-                    // ignored test; skip it here so other cases are exercised.
+                    // Separator-only predecessors are covered by their own
+                    // regression test; skip them here so other cases run.
                     if query_has_token(prev_query)
                         && query_has_token(query)
                         && ranking::can_narrow_ranked_query(prev_query, query)

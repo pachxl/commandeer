@@ -1311,6 +1311,9 @@ fn can_narrow_ranked_query_property_subset_matches_full() {
             Some("Calculator calc math"),
             Some(SearchSource::Calculator),
         ),
+        rec("xabc", "X A Bcd", None, None, Some(SearchSource::Note)),
+        rec("alpha", "Alpha", None, None, Some(SearchSource::Note)),
+        rec("foo", "Foo-VS Code", None, None, Some(SearchSource::App)),
     ];
     for index in 0..20 {
         records.push(rec(
@@ -1332,6 +1335,9 @@ fn can_narrow_ranked_query_property_subset_matches_full() {
         &["a", "ap", "apr", "apri", "april"],
         &["c", "ca", "cal", "calc", "calcul"],
         &["123", "1234", "12345"],
+        &["x-ab", "x-abc", "x-abcd"],
+        &["/", "//", "//a"],
+        &["foo", "foo v", "foo vsc", "foo vscode"],
     ];
     let mut checked = 0usize;
     let mut true_pairs = 0usize;
@@ -1380,6 +1386,11 @@ fn can_narrow_ranked_query_property_subset_matches_full() {
         "expected at least one narrowable prefix pair"
     );
     assert_eq!(checked, true_pairs);
+    assert!(!can_narrow_ranked_query("x-abc", "x-abcd"));
+    assert!(!can_narrow_ranked_query("//", "//a"));
+    assert!(!can_narrow_ranked_query("foo vsc", "foo vscode"));
+    assert!(!can_narrow_ranked_query("pr0", "pr0j"));
+    assert!(can_narrow_ranked_query("sc", "scr"));
 }
 
 #[test]
