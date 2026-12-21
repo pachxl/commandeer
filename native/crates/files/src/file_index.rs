@@ -27,7 +27,6 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashSet};
 use std::fs;
-use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
@@ -330,7 +329,7 @@ impl FileIndex {
         &self,
         query: &str,
         limit: usize,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
     ) -> Result<IndexedBatch, String> {
         let terms = query_terms(query);
         if terms.is_empty() || cancel.load(Ordering::Relaxed) {
@@ -345,7 +344,7 @@ impl FileIndex {
     /// behavior of falling back to a literal path substring scan when the
     /// inline retrieval returns nothing for a 1–2 character term.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<IndexedFile>, String> {
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let batch = self.indexed_candidates(query, limit, &cancel)?;
         if !batch.items.is_empty() {
             return Ok(batch.items);
@@ -585,7 +584,7 @@ enum SearchStop {
     Db(String),
 }
 
-fn classify_sqlite_error(err: rusqlite::Error, cancel: &AtomicBool) -> SearchStop {
+fn classify_sqlite_error(err: rusqlite::Error, cancel: &Arc<AtomicBool>) -> SearchStop {
     if cancel.load(Ordering::Relaxed) {
         return SearchStop::Cancelled;
     }
@@ -612,21 +611,8 @@ fn classify_sqlite_error(err: rusqlite::Error, cancel: &AtomicBool) -> SearchSto
     }
 }
 
-struct CancelPtr(*const AtomicBool);
-// SAFETY: `CancelPtr` is only dereferenced from SQLite's progress callback on
-// the same thread while `ProgressGuard` keeps the borrowed flag alive and the
-// handler installed; the handler is cleared before `ProgressGuard` drops.
-unsafe impl Send for CancelPtr {}
-
-impl CancelPtr {
-    fn is_cancelled(&self) -> bool {
-        unsafe { (*self.0).load(Ordering::Relaxed) }
-    }
-}
-
 struct ProgressGuard<'a> {
     conn: &'a Connection,
-    _cancel: PhantomData<&'a AtomicBool>,
 }
 
 impl Drop for ProgressGuard<'_> {
@@ -635,13 +621,10 @@ impl Drop for ProgressGuard<'_> {
     }
 }
 
-fn install_cancel_handler<'a>(conn: &'a Connection, cancel: &'a AtomicBool) -> ProgressGuard<'a> {
-    let pointer = CancelPtr(cancel as *const AtomicBool);
-    conn.progress_handler(1_000, Some(move || pointer.is_cancelled()));
-    ProgressGuard {
-        conn,
-        _cancel: PhantomData,
-    }
+fn install_cancel_handler<'a>(conn: &'a Connection, cancel: &Arc<AtomicBool>) -> ProgressGuard<'a> {
+    let flag = Arc::clone(cancel);
+    conn.progress_handler(1_000, Some(move || flag.load(Ordering::Relaxed)));
+    ProgressGuard { conn }
 }
 
 #[derive(Clone)]
@@ -747,7 +730,7 @@ fn scan_candidates(
     conn: &Connection,
     sql: &str,
     args: &[Value],
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     mut visit: impl FnMut(i64, IndexedFile, i64, i64) -> bool,
 ) -> Result<(), SearchStop> {
     if cancel.load(Ordering::Relaxed) {
@@ -789,7 +772,7 @@ fn query_has_match(
     conn: &Connection,
     sql: &str,
     args: &[Value],
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
     excluded: &HashSet<i64>,
 ) -> Result<bool, SearchStop> {
     let mut found = false;
@@ -892,7 +875,7 @@ const ROUTE_COUNT_CAP: i64 = 20_000;
 fn count_word_prefix(
     conn: &Connection,
     term: &str,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<i64, SearchStop> {
     if cancel.load(Ordering::Relaxed) {
         return Err(SearchStop::Cancelled);
@@ -905,7 +888,11 @@ fn count_word_prefix(
         .map_err(|e| classify_sqlite_error(e, cancel))
 }
 
-fn count_extension(conn: &Connection, ext: &str, cancel: &AtomicBool) -> Result<i64, SearchStop> {
+fn count_extension(
+    conn: &Connection,
+    ext: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<i64, SearchStop> {
     if cancel.load(Ordering::Relaxed) {
         return Err(SearchStop::Cancelled);
     }
@@ -925,7 +912,7 @@ enum WordStartRoute {
 fn choose_word_start_route(
     conn: &Connection,
     terms: &[String],
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<WordStartRoute, SearchStop> {
     let mut best: Option<(i64, WordStartRoute)> = None;
     for term in terms {
@@ -962,7 +949,7 @@ fn choose_word_start_route(
 fn choose_short_word_route(
     conn: &Connection,
     terms: &[String],
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<Option<String>, SearchStop> {
     let mut best: Option<(i64, String)> = None;
     for term in terms {
@@ -990,7 +977,7 @@ fn choose_short_word_route(
 fn query_specs_prefix_word_starts(
     conn: &Connection,
     terms: &[String],
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<Vec<QuerySpec>, SearchStop> {
     let mut specs = Vec::new();
     if terms.len() == 1 {
@@ -1077,7 +1064,7 @@ fn query_specs_prefix_word_starts(
 fn query_specs_basename(
     conn: &Connection,
     terms: &[String],
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<Vec<QuerySpec>, SearchStop> {
     if terms.len() == 1 && terms[0].chars().count() < 3 {
         return Ok(Vec::new());
@@ -1141,7 +1128,7 @@ fn execute_indexed_search(
     conn: &Connection,
     terms: &[String],
     limit: usize,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<IndexedBatch, SearchStop> {
     let mut items: Vec<IndexedFile> = Vec::new();
     let mut selected: HashSet<i64> = HashSet::new();
@@ -1207,7 +1194,7 @@ fn run_indexed_candidates(
     conn: &Connection,
     terms: &[String],
     limit: usize,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
 ) -> Result<IndexedBatch, String> {
     let guard = install_cancel_handler(conn, cancel);
     let result = execute_indexed_search(conn, terms, limit, cancel);
@@ -2375,7 +2362,7 @@ mod tests {
 
     fn candidates(index: &FileIndex, query: &str, limit: usize) -> IndexedBatch {
         index
-            .indexed_candidates(query, limit, &AtomicBool::new(false))
+            .indexed_candidates(query, limit, &Arc::new(AtomicBool::new(false)))
             .unwrap()
     }
 
@@ -2583,7 +2570,7 @@ mod tests {
     fn indexed_candidates_honors_cancellation_and_progress_interrupt() {
         let index = mem_index();
         flush_batch(&index, &[("C:/x/report.pdf".to_string(), 1, 1)]).unwrap();
-        let cancelled = AtomicBool::new(true);
+        let cancelled = Arc::new(AtomicBool::new(true));
         let start = Instant::now();
         let batch = index.indexed_candidates("report", 10, &cancelled).unwrap();
         assert!(batch.items.is_empty());
@@ -2611,6 +2598,27 @@ mod tests {
         let result = join.join().unwrap();
         assert!(result.is_err(), "progress handler must interrupt the query");
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn indexed_candidates_clears_progress_handler_after_cancelled_query() {
+        // In-memory indexes share a single connection across calls, so a
+        // stale progress handler from a cancelled query would interrupt the
+        // next query on that same connection if the guard failed to clear it.
+        let index = mem_index();
+        flush_batch(&index, &[("C:/x/report.pdf".to_string(), 1, 1)]).unwrap();
+
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let batch = index.indexed_candidates("report", 10, &cancelled).unwrap();
+        assert!(batch.items.is_empty(), "cancelled query must return empty");
+
+        let fresh = Arc::new(AtomicBool::new(false));
+        let batch = index.indexed_candidates("report", 10, &fresh).unwrap();
+        assert_eq!(
+            paths(&batch.items),
+            vec!["C:/x/report.pdf"],
+            "query after a cancelled one on the same connection must not be interrupted"
+        );
     }
 
     #[test]
