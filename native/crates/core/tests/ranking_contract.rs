@@ -489,6 +489,106 @@ fn file_extension_and_identifier_ranking_prefers_exact_word() {
 }
 
 #[test]
+fn charset_prefilter_never_rejects_valid_token_initials_typo_or_unicode_matches() {
+    let records = vec![
+        rec("steam", "Steam", None, None, Some(SearchSource::App)),
+        rec(
+            "power-toys",
+            "PowerToys",
+            None,
+            None,
+            Some(SearchSource::App),
+        ),
+        rec("cpp", "C++", None, None, Some(SearchSource::App)),
+        rec("env", "Project .env", None, None, Some(SearchSource::Note)),
+        rec(
+            "version",
+            "Project v1.2",
+            None,
+            None,
+            Some(SearchSource::Note),
+        ),
+        rec(
+            "vsc",
+            "Visual Studio Code",
+            None,
+            None,
+            Some(SearchSource::App),
+        ),
+        rec("gh", "GitHub Desktop", None, None, Some(SearchSource::App)),
+        rec(
+            "april",
+            "April Invoice",
+            None,
+            None,
+            Some(SearchSource::Note),
+        ),
+        rec("cafe", "Café", None, None, Some(SearchSource::App)),
+        rec(
+            "keyword",
+            "Command Center",
+            None,
+            Some("Command Center keyword alpha"),
+            Some(SearchSource::Builtin),
+        ),
+        rec("emoji", "😀 Test", None, None, Some(SearchSource::Builtin)),
+    ];
+    let prepared: Vec<PreparedRootRecord> = records
+        .iter()
+        .map(PreparedRootRecord::from_record)
+        .collect();
+    let frecency = FrecencyStore::new();
+    let now = 1_700_000_000_000.0;
+    let mut scratch = RankingScratch::default();
+    let cases: &[(&str, &str, MatchClass)] = &[
+        // Substitution typo: the query letter 'n' is absent from "Steam".
+        ("stean", "steam", MatchClass::Typo),
+        ("spotfiy", "steam", MatchClass::Typo),
+        ("power-toys", "power-toys", MatchClass::Strong),
+        ("power toys", "power-toys", MatchClass::Strong),
+        ("power_toys", "power-toys", MatchClass::Strong),
+        ("C++", "cpp", MatchClass::Exact),
+        (".env", "env", MatchClass::Strong),
+        ("v1.2", "version", MatchClass::Strong),
+        ("vsc", "vsc", MatchClass::Strong),
+        ("gh", "gh", MatchClass::Strong),
+        ("invoice april", "april", MatchClass::Strong),
+        ("café", "cafe", MatchClass::Exact),
+        ("cafe", "cafe", MatchClass::Strong),
+        ("alpha", "keyword", MatchClass::Secondary),
+        ("😀", "emoji", MatchClass::Prefix),
+    ];
+    for &(query, expected_id, expected_class) in cases {
+        if query == "spotfiy" {
+            // "Spotify" is not in this fixture; just ensure no false positive.
+            let actual = ranking::build_query_results_prepared(
+                &prepared,
+                &[],
+                query,
+                &frecency,
+                now,
+                &mut scratch,
+            );
+            assert!(actual.is_empty(), "query {query:?}: {actual:?}");
+            continue;
+        }
+        let actual = ranking::build_query_results_prepared(
+            &prepared,
+            &[],
+            query,
+            &frecency,
+            now,
+            &mut scratch,
+        );
+        let found = actual
+            .iter()
+            .find(|matched| records[matched.index].id == expected_id)
+            .unwrap_or_else(|| panic!("query {query:?} missing {expected_id}: {actual:?}"));
+        assert_eq!(found.class, expected_class, "query {query:?}");
+    }
+}
+
+#[test]
 fn can_narrow_ranked_query_property_matches_prepared_subset() {
     let mut records = vec![
         rec(

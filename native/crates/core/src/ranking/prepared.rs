@@ -105,6 +105,9 @@ struct WordData {
     words: Vec<PreparedWord>,
     char_count: usize,
     first_word_chars: usize,
+    /// Membership mask of folded ASCII characters; `u64::MAX` when the field
+    /// contains non-ASCII text so filtering can never reject a valid match.
+    mask: u64,
     empty: bool,
 }
 
@@ -129,6 +132,39 @@ fn fold_text(text: &str) -> String {
     out
 }
 
+fn mask_bit(c: char) -> Option<u64> {
+    if !c.is_ascii() {
+        return None;
+    }
+    let code = c as u8;
+    if code.is_ascii_lowercase() {
+        Some(1u64 << (code - b'a'))
+    } else if code.is_ascii_uppercase() {
+        Some(1u64 << (code - b'A'))
+    } else if code.is_ascii_digit() {
+        Some(1u64 << (26 + code - b'0'))
+    } else {
+        // Hash ASCII punctuation/whitespace into the remaining 28 bits.
+        // Collisions only keep more records, never fewer.
+        let hash = ((code as u32).wrapping_mul(0x9E37_79B1) >> 27) as u8 & 27;
+        Some(1u64 << (36 + hash))
+    }
+}
+
+fn add_mask(mask: &mut u64, mask_all: &mut bool, c: char) {
+    if *mask_all {
+        return;
+    }
+    match mask_bit(c) {
+        Some(bit) => *mask |= bit,
+        None => *mask_all = true,
+    }
+}
+
+fn mask_allows(field_mask: u64, required: Option<u64>) -> bool {
+    required.is_none_or(|required| (required & !field_mask) == 0)
+}
+
 impl WordData {
     fn new(text: &str, collect_words: bool) -> Self {
         if text.is_empty() {
@@ -138,6 +174,7 @@ impl WordData {
                 words: Vec::new(),
                 char_count: 0,
                 first_word_chars: 0,
+                mask: 0,
                 empty: true,
             };
         }
@@ -148,6 +185,8 @@ impl WordData {
         let mut words = Vec::new();
         let mut word_start: Option<usize> = None;
         let mut char_count = 0usize;
+        let mut mask = 0u64;
+        let mut mask_all = false;
         for (index, &c) in chars.iter().enumerate() {
             if is_separator(c) {
                 if let Some(start) = word_start.take()
@@ -159,6 +198,7 @@ impl WordData {
                     });
                 }
                 let folded = fold_char(c);
+                add_mask(&mut mask, &mut mask_all, folded);
                 fold.push(folded);
                 char_count += 1;
                 continue;
@@ -190,6 +230,7 @@ impl WordData {
                 word_start = Some(fold.len());
             }
             let folded = fold_char(c);
+            add_mask(&mut mask, &mut mask_all, folded);
             if word_start == Some(fold.len()) {
                 initials.push(folded);
             }
@@ -214,6 +255,7 @@ impl WordData {
             words,
             char_count,
             first_word_chars,
+            mask: if mask_all { u64::MAX } else { mask },
             empty: false,
         }
     }
@@ -235,6 +277,9 @@ pub struct PreparedRootRecord {
     alias_len: usize,
     alias_text: Option<PreparedText>,
     alias_data: Option<WordData>,
+    /// Union of field character masks used to reject impossible records
+    /// before any token/fzf scanning. Typo matching bypasses this on purpose.
+    search_mask: u64,
     calculator: bool,
     pinned: bool,
     script_tier: u8,
@@ -332,6 +377,13 @@ impl PreparedRootRecord {
             .unwrap_or(0);
         let alias_text = alias.map(PreparedText::new);
         let alias_data = alias.map(|alias| WordData::new(alias, false));
+        let label_data = WordData::new(label, true);
+        let sublabel_data = WordData::new(sublabel.unwrap_or(""), false);
+        let search_text_data = WordData::new(search_text.unwrap_or(""), false);
+        let search_mask = label_data.mask
+            | sublabel_data.mask
+            | search_text_data.mask
+            | alias_data.as_ref().map(|data| data.mask).unwrap_or(0);
         Self {
             id: id.to_owned(),
             label: PreparedText::new(label),
@@ -342,13 +394,14 @@ impl PreparedRootRecord {
                 .map(PreparedText::new)
                 .unwrap_or_else(PreparedText::empty),
             label_lower: js::js_to_lowercase(label),
-            label_data: WordData::new(label, true),
-            sublabel_data: WordData::new(sublabel.unwrap_or(""), false),
-            search_text_data: WordData::new(search_text.unwrap_or(""), false),
+            label_data,
+            sublabel_data,
+            search_text_data,
             alias_lower,
             alias_len,
             alias_text,
             alias_data,
+            search_mask,
             // `from_parts` predates source-aware construction; recognize the
             // known inline tool result ids so existing callers keep working.
             calculator: match source {
@@ -405,6 +458,9 @@ struct QueryToken {
     ascii: bool,
     char_count: usize,
     typo_eligible: bool,
+    /// Required character mask for this token, or `None` when a folded
+    /// character has no ASCII mask bit.
+    mask: Option<u64>,
 }
 
 struct RootQuery {
@@ -413,6 +469,7 @@ struct RootQuery {
     trimmed_fold: String,
     trimmed_char_count: usize,
     tokens: Vec<QueryToken>,
+    required_mask: Option<u64>,
     typo_pass_eligible: bool,
     tool_expression_like: bool,
     single_char: bool,
@@ -433,6 +490,7 @@ impl RootQuery {
                 trimmed_fold: String::new(),
                 trimmed_char_count: 0,
                 tokens: Vec::new(),
+                required_mask: None,
                 typo_pass_eligible: false,
                 tool_expression_like: false,
                 single_char: false,
@@ -452,6 +510,20 @@ impl RootQuery {
                 let chars: Vec<char> = folded.chars().collect();
                 let char_count = chars.len();
                 let ascii = folded.is_ascii();
+                let mask = {
+                    let mut mask = 0u64;
+                    let mut all = true;
+                    for &ch in &chars {
+                        match mask_bit(ch) {
+                            Some(bit) => mask |= bit,
+                            None => {
+                                all = false;
+                                break;
+                            }
+                        }
+                    }
+                    all.then_some(mask)
+                };
                 let typo_eligible =
                     (4..=64).contains(&char_count) && lower.chars().all(|c| c.is_alphabetic());
                 QueryToken {
@@ -460,9 +532,26 @@ impl RootQuery {
                     ascii,
                     char_count,
                     typo_eligible,
+                    mask,
                 }
             })
             .collect();
+        let required_mask = if tokens.is_empty() {
+            None
+        } else {
+            let mut mask = 0u64;
+            let mut all = true;
+            for token in &tokens {
+                match token.mask {
+                    Some(token_mask) => mask |= token_mask,
+                    None => {
+                        all = false;
+                        break;
+                    }
+                }
+            }
+            all.then_some(mask)
+        };
         // Typo tolerance applies only to word-like alphabetic queries; any
         // digit, path separator, punctuation or identifier disables it.
         let typo_pass_eligible = trimmed_lower
@@ -500,6 +589,7 @@ impl RootQuery {
             trimmed_fold,
             trimmed_char_count,
             tokens,
+            required_mask,
             typo_pass_eligible,
             tool_expression_like,
             single_char,
@@ -861,6 +951,14 @@ fn label_length_penalty(record: &PreparedRootRecord, query: &RootQuery) -> f64 {
     (extra * EXTRA_CHAR_PENALTY).min(MAX_EXTRA_CHAR_PENALTY)
 }
 
+fn typo_length_penalty(record: &PreparedRootRecord, query: &RootQuery) -> f64 {
+    let extra = record
+        .label_data
+        .char_count
+        .saturating_sub(query.trimmed_char_count) as f64;
+    (extra * EXTRA_CHAR_PENALTY).min(MAX_EXTRA_CHAR_PENALTY)
+}
+
 /// A prefix match that leaves most of its first word unmatched is weaker
 /// than one that nearly completes a short first word ("ob" -> "OBS Studio").
 fn prefix_word_penalty(record: &PreparedRootRecord, query: &RootQuery) -> f64 {
@@ -917,6 +1015,7 @@ fn secondary_token_score(
         let mut best = label_match.map(|matched| matched.quality).unwrap_or(0.0);
         if best < SUBLABEL_WEIGHT
             && !record.sublabel_data.empty
+            && mask_allows(record.sublabel_data.mask, token.mask)
             && let Some(matched) =
                 match_token_in_text(&token.folded, token.char_count, &record.sublabel_data)
         {
@@ -928,6 +1027,7 @@ fn secondary_token_score(
         if best < SEARCH_TEXT_WEIGHT
             && !record.search_text_data.empty
             && record.search_text_data.char_count <= MAX_SECONDARY_TEXT_CHARS
+            && mask_allows(record.search_text_data.mask, token.mask)
             && let Some(matched) =
                 match_token_in_text(&token.folded, token.char_count, &record.search_text_data)
         {
@@ -938,6 +1038,7 @@ fn secondary_token_score(
         }
         if best < ALIAS_SECONDARY_WEIGHT
             && let Some(alias_data) = record.alias_data.as_ref()
+            && mask_allows(alias_data.mask, token.mask)
             && let Some(matched) = match_token_in_text(&token.folded, token.char_count, alias_data)
         {
             let weighted = matched.quality * ALIAS_SECONDARY_WEIGHT;
@@ -969,8 +1070,9 @@ fn evaluate_single_char(
     }
     let units = &query.single_units;
     let q = query.trimmed_lower.as_str();
+    let label_may = mask_allows(record.label_data.mask, query.required_mask);
     let mut eval: Option<MatchEval> = None;
-    if !record.label.empty {
+    if !record.label.empty && label_may {
         let label_score = score_single_char_prepared(&record.label, units);
         if label_score > 0.0 {
             let class = if record.label_lower == q {
@@ -982,7 +1084,9 @@ fn evaluate_single_char(
             };
             let mut score = label_score;
             if score < SINGLE_CHAR_LABEL_DOMINATES {
-                if !record.sublabel.empty {
+                if !record.sublabel.empty
+                    && mask_allows(record.sublabel_data.mask, query.required_mask)
+                {
                     let candidate =
                         score_single_char_prepared(&record.sublabel, units) * SUBLABEL_WEIGHT;
                     if candidate > score {
@@ -991,6 +1095,7 @@ fn evaluate_single_char(
                 }
                 if !record.search_text.empty
                     && record.search_text_data.char_count <= MAX_SECONDARY_TEXT_CHARS
+                    && mask_allows(record.search_text_data.mask, query.required_mask)
                 {
                     let candidate =
                         score_single_char_prepared(&record.search_text, units) * SEARCH_TEXT_WEIGHT;
@@ -1013,7 +1118,7 @@ fn evaluate_single_char(
     }
     if eval.is_none() {
         let mut best_secondary = 0.0f64;
-        if !record.sublabel.empty {
+        if !record.sublabel.empty && mask_allows(record.sublabel_data.mask, query.required_mask) {
             let candidate = score_single_char_prepared(&record.sublabel, units) * SUBLABEL_WEIGHT;
             if candidate > best_secondary {
                 best_secondary = candidate;
@@ -1021,6 +1126,7 @@ fn evaluate_single_char(
         }
         if !record.search_text.empty
             && record.search_text_data.char_count <= MAX_SECONDARY_TEXT_CHARS
+            && mask_allows(record.search_text_data.mask, query.required_mask)
         {
             let candidate =
                 score_single_char_prepared(&record.search_text, units) * SEARCH_TEXT_WEIGHT;
@@ -1039,6 +1145,10 @@ fn evaluate_single_char(
     }
     if let (Some(alias_lower), Some(alias_text)) =
         (record.alias_lower.as_deref(), record.alias_text.as_ref())
+        && record
+            .alias_data
+            .as_ref()
+            .is_none_or(|data| mask_allows(data.mask, query.required_mask))
     {
         let alias_score = score_single_char_prepared(alias_text, units);
         let candidate = if alias_lower == q {
@@ -1091,8 +1201,9 @@ fn evaluate_multi(
         });
     }
     let q = query.trimmed_lower.as_str();
+    let label_may = mask_allows(record.label_data.mask, query.required_mask);
     let mut eval: Option<MatchEval> = None;
-    if !record.label.empty {
+    if !record.label.empty && label_may {
         let label_lower = record.label_lower.as_str();
         if label_lower == q {
             let score = query.label_anchor_score - label_length_penalty(record, query);
@@ -1116,17 +1227,17 @@ fn evaluate_multi(
     }
     if eval.is_none() {
         scratch.token_matches.clear();
-        let mut all_label = !query.tokens.is_empty();
-        for token in &query.tokens {
-            let matched = if record.label.empty {
-                None
-            } else {
-                match_token_in_label(token, &record.label_data)
-            };
-            if matched.is_none() {
-                all_label = false;
+        let mut all_label = label_may && !record.label.empty && !query.tokens.is_empty();
+        if all_label {
+            for token in &query.tokens {
+                let matched = match_token_in_label(token, &record.label_data);
+                if matched.is_none() {
+                    all_label = false;
+                }
+                scratch.token_matches.push(matched);
             }
-            scratch.token_matches.push(matched);
+        } else {
+            scratch.token_matches.resize(query.tokens.len(), None);
         }
         if all_label {
             let score = strong_score(record, query, &scratch.token_matches);
@@ -1138,6 +1249,7 @@ fn evaluate_multi(
             });
         } else {
             if !record.label.empty
+                && label_may
                 && let Some(score) = fzf_score_prepared(&record.label, query, &mut scratch.fzf)
             {
                 eval = Some(MatchEval {
@@ -1161,6 +1273,10 @@ fn evaluate_multi(
     }
     if let Some(alias_lower) = record.alias_lower.as_deref()
         && let Some(alias_text) = record.alias_text.as_ref()
+        && record
+            .alias_data
+            .as_ref()
+            .is_none_or(|data| mask_allows(data.mask, query.required_mask))
     {
         if alias_lower == q {
             let score = fzf_score_prepared(alias_text, query, &mut scratch.fzf).unwrap_or(0.0);
@@ -1296,7 +1412,7 @@ fn typo_match(record: &PreparedRootRecord, query: &RootQuery) -> Option<f64> {
         }
     }
     if used_typo {
-        Some(TYPO_BASE_SCORE - label_length_penalty(record, query))
+        Some(TYPO_BASE_SCORE - typo_length_penalty(record, query))
     } else {
         None
     }
@@ -1330,6 +1446,13 @@ fn root_entry(
     frecency_bonuses: Option<&HashMap<&str, f64>>,
     scratch: &mut RankingScratch,
 ) -> Option<RootRanked> {
+    // Exact normal-pass prefilter. The typo pass scans independently and does
+    // not use this membership test because an edit can add a missing letter.
+    if let Some(required) = query.required_mask
+        && (required & !record.search_mask) != 0
+    {
+        return None;
+    }
     let eval = if query.trimmed_empty {
         MatchEval {
             class: MatchClass::Prefix,

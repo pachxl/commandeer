@@ -1383,6 +1383,70 @@ fn can_narrow_ranked_query_property_subset_matches_full() {
 }
 
 #[test]
+fn prepared_fzf_scores_and_positions_match_reference() {
+    let texts = [
+        String::new(),
+        "Visual Studio Code".to_owned(),
+        "Script Command 42".to_owned(),
+        "Café e\u{301} 😀 文件管理".to_owned(),
+        "a".repeat(400),
+        "ab".repeat(200),
+    ];
+    let long_a = "a".repeat(300);
+    let long_ab = "ab".repeat(80);
+    let queries = [
+        "",
+        "a",
+        "c",
+        "code",
+        "vsc",
+        "script 42",
+        "cmd 499",
+        "cafe",
+        "café",
+        "e\u{301}",
+        "😀",
+        "文件",
+        "xyz",
+        "ab",
+        "ba",
+        long_a.as_str(),
+        long_ab.as_str(),
+    ];
+    let mut scratch = super::fzf::FzfScratch::default();
+    for text in &texts {
+        let prepared = fzf::PreparedFzfText::new(text);
+        for query in &queries {
+            let pattern = fzf::build_match_pattern(query);
+            let pattern_ascii = pattern.iter().all(|&rune| rune < 128);
+            let expected = fzf::match_text_with_pattern(text, &pattern);
+            let actual_score =
+                fzf::score_prepared_text(&prepared, &pattern, pattern_ascii, &mut scratch);
+            match expected {
+                None => assert_eq!(actual_score, None, "score {query:?} in {text:?}"),
+                Some(expected) => {
+                    let actual_score = actual_score
+                        .unwrap_or_else(|| panic!("missing score {query:?} in {text:?}"));
+                    assert_eq!(
+                        actual_score.to_bits(),
+                        expected.score.to_bits(),
+                        "score {query:?} in {text:?}"
+                    );
+                }
+            }
+            let expected_positions =
+                fzf::match_text_with_pattern(text, &pattern).map(|matched| matched.positions);
+            let actual_positions =
+                fzf::positions_prepared_text(&prepared, &pattern, pattern_ascii, &mut scratch);
+            assert_eq!(
+                actual_positions, expected_positions,
+                "positions {query:?} in {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn highlight_positions_and_segments_match_reference() {
     assert_eq!(
         get_highlight_positions(" cat ", "Cat coat CAT"),
