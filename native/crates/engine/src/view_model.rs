@@ -941,20 +941,42 @@ fn stabilize_root_items(
         .iter()
         .position(|item| !old_ids.contains(item.id.as_str()))
         .unwrap_or(merged.len());
-    let all_new_inline_files = new_items.iter().all(|item| {
+    let is_inline_file = |item: &PaletteItem| {
         let id = item.id.as_str();
         id.starts_with("file:") || id == FALLBACK_SHOW_ALL_FILES_ID
-    });
-    let insert_at = if !state.user_interacted && all_new_inline_files {
-        // Before interaction the fresh class-aware insertion position stands:
-        // an Exact/Prefix/Strong local still precedes the file because
-        // `desired` already accounts for it, while weaker local rows yield.
-        desired
-    } else {
-        desired.max(selected_pos + 1)
+    };
+    if state.user_interacted || !new_items.iter().any(is_inline_file) {
+        let insert_at = desired.max(selected_pos + 1).min(merged.len());
+        merged.splice(insert_at..insert_at, new_items);
+        return merged;
     }
-    .min(merged.len());
-    merged.splice(insert_at..insert_at, new_items);
+    // Before interaction the fresh class-aware insertion position stands for
+    // late files: an Exact/Prefix/Strong local still precedes the file because
+    // the fresh position already accounts for it, while weaker local rows
+    // yield. Other new rows (e.g. a contextual folder affordance) keep their
+    // usual below-selection placement.
+    let (inline_new, other_new): (Vec<PaletteItem>, Vec<PaletteItem>) =
+        new_items.into_iter().partition(|item| is_inline_file(item));
+    if !inline_new.is_empty() {
+        let inline_desired = fresh_items
+            .iter()
+            .position(is_inline_file)
+            .unwrap_or(desired);
+        let insert_at = inline_desired.min(merged.len());
+        merged.splice(insert_at..insert_at, inline_new);
+    }
+    if !other_new.is_empty() {
+        let selected_pos = merged
+            .iter()
+            .position(|item| &item.id == selected_id)
+            .unwrap_or(selected_pos);
+        let other_desired = fresh_items
+            .iter()
+            .position(|item| !old_ids.contains(item.id.as_str()) && !is_inline_file(item))
+            .unwrap_or(merged.len());
+        let insert_at = other_desired.max(selected_pos + 1).min(merged.len());
+        merged.splice(insert_at..insert_at, other_new);
+    }
     merged
 }
 
@@ -1337,8 +1359,7 @@ fn compute_impl(
                             .take(local_count)
                             .map(|hit| hit.class)
                             .collect();
-                        let best_file_class =
-                            results.best_class.unwrap_or(MatchClass::Strong);
+                        let best_file_class = results.best_class.unwrap_or(MatchClass::Strong);
                         let position = inline_file_insert_position(
                             &local_classes,
                             best_file_class,
@@ -3288,8 +3309,7 @@ mod tests {
             query: "alpha".into(),
         });
         // Provider search completes for the new revision (even with no rows).
-        palette_state.async_result_revision =
-            palette_state.async_result_revision.wrapping_add(1);
+        palette_state.async_result_revision = palette_state.async_result_revision.wrapping_add(1);
         let repasted = compute(
             input(&palette_state, &catalog, &overrides, &frecency, &inline),
             &mut cache,
