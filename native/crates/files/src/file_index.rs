@@ -481,7 +481,10 @@ fn like_only_search(
 }
 
 fn query_terms(query: &str) -> Vec<String> {
-    query
+    // Indexed paths store canonical `/` separators; normalize Windows `\`
+    // in the query so pasted backslash paths match the same rows.
+    let normalized = query.replace('\\', "/");
+    normalized
         .split_whitespace()
         .map(|term| term.to_lowercase())
         .filter(|term| !term.is_empty())
@@ -621,9 +624,44 @@ impl Drop for ProgressGuard<'_> {
     }
 }
 
+/// Test-only hooks for deterministically exercising the progress-handler
+/// interrupt path without sleeps. Thread-local so parallel tests stay
+/// isolated: the progress handler runs synchronously on the querying thread.
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// When true, the progress handler sets the cancel flag on its first
+        /// invocation, so a running query is interrupted mid-scan.
+        static CANCEL_ON_FIRST_PROGRESS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn set_cancel_on_first_progress(value: bool) {
+        CANCEL_ON_FIRST_PROGRESS.with(|c| c.set(value));
+    }
+
+    pub(crate) fn should_cancel_on_first_progress() -> bool {
+        CANCEL_ON_FIRST_PROGRESS.with(|c| c.get())
+    }
+
+    pub(crate) fn reset() {
+        set_cancel_on_first_progress(false);
+    }
+}
+
 fn install_cancel_handler<'a>(conn: &'a Connection, cancel: &Arc<AtomicBool>) -> ProgressGuard<'a> {
     let flag = Arc::clone(cancel);
-    conn.progress_handler(1_000, Some(move || flag.load(Ordering::Relaxed)));
+    #[cfg(test)]
+    let handler = move || {
+        if test_hooks::should_cancel_on_first_progress() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        flag.load(Ordering::Relaxed)
+    };
+    #[cfg(not(test))]
+    let handler = move || flag.load(Ordering::Relaxed);
+    conn.progress_handler(1_000, Some(handler));
     ProgressGuard { conn }
 }
 
@@ -724,6 +762,31 @@ impl TierCollector {
 struct QuerySpec {
     sql: String,
     args: Vec<Value>,
+}
+
+impl QuerySpec {
+    /// Append the tier ranking order and a row cap directly to the spec SQL
+    /// so SQLite can stop early instead of streaming every matching row to
+    /// Rust. This bounds the Rust-side `seen` set and path allocations to
+    /// O(limit) per spec. Word-join specs can emit the same rowid once per
+    /// matching word; `GROUP BY i.rowid` collapses those before the LIMIT.
+    fn bounded(&self, limit: usize) -> QuerySpec {
+        let needs_dedup = self.sql.contains("indexed_word");
+        let sql = if needs_dedup {
+            format!(
+                "{} GROUP BY i.rowid ORDER BY i.name_len ASC, i.path_len ASC, i.path ASC, i.rowid ASC LIMIT ?",
+                self.sql
+            )
+        } else {
+            format!(
+                "{} ORDER BY i.name_len ASC, i.path_len ASC, i.path ASC, i.rowid ASC LIMIT ?",
+                self.sql
+            )
+        };
+        let mut args = self.args.clone();
+        args.push(Value::Integer(limit as i64));
+        QuerySpec { sql, args }
+    }
 }
 
 fn scan_candidates(
@@ -1162,10 +1225,14 @@ fn execute_indexed_search(
         let remaining = limit - items.len();
         let mut collector = TierCollector::new(remaining);
         for spec in &specs {
+            // Cap each spec at `remaining + 1` unique rows (the +1 detects
+            // overflow for the truncated flag). This bounds the `seen` set
+            // and path allocations to O(remaining) per spec.
+            let bounded = spec.bounded(remaining.saturating_add(1));
             scan_candidates(
                 conn,
-                &spec.sql,
-                &spec.args,
+                &bounded.sql,
+                &bounded.args,
                 cancel,
                 |rowid, file, name_len, path_len| {
                     if selected.contains(&rowid) {
@@ -1197,7 +1264,14 @@ fn run_indexed_candidates(
     cancel: &Arc<AtomicBool>,
 ) -> Result<IndexedBatch, String> {
     let guard = install_cancel_handler(conn, cancel);
-    let result = execute_indexed_search(conn, terms, limit, cancel);
+    let result = {
+        // One deferred read transaction across all tiers so a watcher commit
+        // cannot land between tier queries and produce a torn snapshot.
+        // `Transaction` rolls back on drop (RAII), so the transaction always
+        // ends — on success, error, or cancellation.
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        execute_indexed_search(&tx, terms, limit, cancel)
+    };
     drop(guard);
     match result {
         Ok(batch) => Ok(batch),
@@ -2566,6 +2640,37 @@ mod tests {
         assert_eq!(paths(&percent.items), vec!["C:/Docs/a%b.txt"]);
     }
 
+    /// Windows users paste backslash paths; the index stores canonical `/`
+    /// separators, so the query must normalize `\` to `/` before terms are
+    /// generated. All separator styles must find the same indexed row.
+    #[test]
+    fn indexed_candidates_normalizes_backslash_separators() {
+        let index = mem_index();
+        flush_batch(
+            &index,
+            &[
+                ("C:/Docs/report.pdf".to_string(), 1, 1),
+                ("C:/Docs/notes.txt".to_string(), 1, 1),
+            ],
+        )
+        .unwrap();
+
+        for query in [
+            "C:/Docs/report.pdf",
+            "C:\\Docs\\report.pdf",
+            "Docs\\report",
+            "C:\\Docs/report.pdf",
+            "Docs/report",
+        ] {
+            let found = candidates(&index, query, 10);
+            assert!(
+                paths(&found.items).contains(&"C:/Docs/report.pdf".to_string()),
+                "query {query:?} must find C:/Docs/report.pdf, got {:?}",
+                paths(&found.items)
+            );
+        }
+    }
+
     #[test]
     fn indexed_candidates_honors_cancellation_and_progress_interrupt() {
         let index = mem_index();
@@ -2605,20 +2710,86 @@ mod tests {
         // In-memory indexes share a single connection across calls, so a
         // stale progress handler from a cancelled query would interrupt the
         // next query on that same connection if the guard failed to clear it.
+        //
+        // The cancel flag starts false so the query really runs; the test hook
+        // flips it from inside the progress handler mid-scan, which is what
+        // actually interrupts SQLite. No sleeps: the hook fires synchronously
+        // on the first progress callback.
         let index = mem_index();
-        flush_batch(&index, &[("C:/x/report.pdf".to_string(), 1, 1)]).unwrap();
+        // Enough rows that the scan crosses the 1000-VM-instruction progress
+        // interval, so the handler really fires during the query.
+        let batch: Vec<(String, i64, i64)> = (0..2_000)
+            .map(|i| (format!("C:/x/report-{i:04}.pdf"), 1, 1))
+            .collect();
+        flush_batch(&index, &batch).unwrap();
 
-        let cancelled = Arc::new(AtomicBool::new(true));
-        let batch = index.indexed_candidates("report", 10, &cancelled).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        test_hooks::set_cancel_on_first_progress(true);
+
+        let batch = index.indexed_candidates("report", 5_000, &cancel).unwrap();
         assert!(batch.items.is_empty(), "cancelled query must return empty");
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "test hook must have set the cancel flag from inside the progress handler"
+        );
 
+        test_hooks::reset();
+
+        // Reuse the SAME connection for a normal query. A stale progress
+        // handler would still hold the old (now true) cancel flag and
+        // interrupt this query too.
         let fresh = Arc::new(AtomicBool::new(false));
         let batch = index.indexed_candidates("report", 10, &fresh).unwrap();
         assert_eq!(
-            paths(&batch.items),
-            vec!["C:/x/report.pdf"],
+            batch.items.len(),
+            10,
             "query after a cancelled one on the same connection must not be interrupted"
         );
+        assert_eq!(batch.items[0].path, "C:/x/report-0000.pdf");
+    }
+
+    /// Task D: all tiers run inside one deferred read transaction. A
+    /// cancelled call must roll the transaction back (RAII on drop) so the
+    /// connection is left in autocommit mode and fully usable.
+    #[test]
+    fn indexed_candidates_cancelled_call_leaves_connection_out_of_transaction() {
+        let index = mem_index();
+        let batch: Vec<(String, i64, i64)> = (0..2_000)
+            .map(|i| (format!("C:/x/report-{i:04}.pdf"), 1, 1))
+            .collect();
+        flush_batch(&index, &batch).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        test_hooks::set_cancel_on_first_progress(true);
+
+        let batch = index.indexed_candidates("report", 5_000, &cancel).unwrap();
+        assert!(batch.items.is_empty(), "cancelled query must return empty");
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "test hook must have set the cancel flag from inside the progress handler"
+        );
+        test_hooks::reset();
+
+        // The same connection still serves normal queries.
+        let fresh = Arc::new(AtomicBool::new(false));
+        let batch = index.indexed_candidates("report", 10, &fresh).unwrap();
+        assert_eq!(batch.items.len(), 10);
+
+        // The connection must be back in autocommit mode (no lingering
+        // transaction) and usable for both reads and writes.
+        {
+            let conn = index.conn.lock().unwrap();
+            assert!(
+                conn.is_autocommit(),
+                "cancelled call must not leave the connection inside a transaction"
+            );
+        }
+
+        // And it still accepts writes (flush_batch uses the writer connection,
+        // which for an in-memory index is the same connection).
+        flush_batch(&index, &[("C:/x/new-file.txt".to_string(), 1, 1)]).unwrap();
+        let found = candidates(&index, "new-file", 10);
+        assert_eq!(paths(&found.items), vec!["C:/x/new-file.txt"]);
     }
 
     #[test]
