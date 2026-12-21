@@ -1225,10 +1225,10 @@ fn execute_indexed_search(
         let remaining = limit - items.len();
         let mut collector = TierCollector::new(remaining);
         for spec in &specs {
-            // Cap each spec at `remaining + 1` unique rows (the +1 detects
-            // overflow for the truncated flag). This bounds the `seen` set
-            // and path allocations to O(remaining) per spec.
-            let bounded = spec.bounded(remaining.saturating_add(1));
+            // Rows selected by earlier tiers can match again and are skipped
+            // below, so the cap must leave room for all of them plus one more
+            // row to detect overflow: `items.len() + remaining + 1`.
+            let bounded = spec.bounded(limit.saturating_add(1));
             scan_candidates(
                 conn,
                 &bounded.sql,
@@ -2748,7 +2748,22 @@ mod tests {
         assert_eq!(batch.items[0].path, "C:/x/report-0000.pdf");
     }
 
-    /// Task D: all tiers run inside one deferred read transaction. A
+    #[test]
+    fn earlier_tier_matches_do_not_use_up_a_later_tiers_row_cap() {
+        let index = mem_index();
+        let mut batch: Vec<(String, i64, i64)> = (0..8)
+            .map(|i| (format!("C:/x/report{i}.pdf"), 1, 1))
+            .collect();
+        // Longer names that only match the later substring tier.
+        batch.extend((0..4).map(|i| (format!("C:/x/quarterlysalesreport{i}.pdf"), 1, 1)));
+        flush_batch(&index, &batch).unwrap();
+
+        let found = candidates(&index, "report", 10);
+        assert_eq!(found.items.len(), 10, "{:?}", paths(&found.items));
+        assert!(found.truncated);
+    }
+
+    /// All tiers run inside one deferred read transaction. A
     /// cancelled call must roll the transaction back (RAII on drop) so the
     /// connection is left in autocommit mode and fully usable.
     #[test]
