@@ -579,9 +579,9 @@ pub(crate) fn match_text_with_pattern(text: &str, pattern: &[u32]) -> Option<Raw
 #[derive(Clone, Debug)]
 pub(crate) struct PreparedFzfText {
     pub(crate) runes: Vec<u32>,
-    pub(crate) folded: Vec<u32>,
+    pub(crate) folded: Vec<u16>,
     pub(crate) classes: Vec<u8>,
-    pub(crate) bonuses: Vec<i32>,
+    pub(crate) bonuses: Vec<i8>,
     pub(crate) ascii: bool,
 }
 
@@ -607,8 +607,8 @@ impl PreparedFzfText {
                     ch = js::js_char_lower_first(ch);
                 }
             }
-            folded.push(normalize_rune(ch));
-            bonuses.push(bonus_for(prev_class, class));
+            folded.push(normalize_rune(ch) as u16);
+            bonuses.push(bonus_for(prev_class, class) as i8);
             classes.push(class);
             prev_class = class;
         }
@@ -715,11 +715,20 @@ fn fuzzy_match_v2_prepared(
     if n.saturating_mul(m) > SLAB_16_LEN {
         return fuzzy_match_v1_prepared(input, pattern, pattern_ascii);
     }
-    let idx = ascii_fuzzy_index_prepared(input, pattern, pattern_ascii);
-    if idx < 0 {
-        return None;
-    }
-    let idx = idx as usize;
+    let idx = if input.ascii && pattern_ascii {
+        // For ASCII text/pattern the first-character search and the greedy
+        // f[] pass share the folded array; the greedy pass below validates
+        // the rest of the subsequence.
+        let first_char = pattern[0] as u16;
+        let first = input.folded.iter().position(|&ch| ch == first_char)?;
+        if first > 0 { first - 1 } else { 0 }
+    } else {
+        let idx = ascii_fuzzy_index_prepared(input, pattern, pattern_ascii);
+        if idx < 0 {
+            return None;
+        }
+        idx as usize
+    };
 
     let f = &mut scratch.f;
     if f.len() < m {
@@ -728,9 +737,9 @@ fn fuzzy_match_v2_prepared(
     let idx_bonus = if idx > 0 {
         bonus_for(0, input.classes[idx])
     } else {
-        input.bonuses[idx]
+        input.bonuses[idx] as i32
     };
-    let pchar0 = pattern[0];
+    let pchar0 = pattern[0] as u16;
     let mut max_score: i32 = 0;
     if m == 1 {
         let mut prev_h0: i32 = 0;
@@ -741,7 +750,7 @@ fn fuzzy_match_v2_prepared(
             let bonus = if pos == idx {
                 idx_bonus
             } else {
-                input.bonuses[pos]
+                input.bonuses[pos] as i32
             };
             if ch == pchar0 {
                 matched = true;
@@ -773,14 +782,14 @@ fn fuzzy_match_v2_prepared(
 
     let mut pidx: usize = 0;
     let mut last_idx: usize = 0;
-    let mut pchar = pattern[0];
+    let mut pchar = pattern[0] as u16;
     for (offset, &ch) in input.folded[idx..n].iter().enumerate() {
         let pos = idx + offset;
         if ch == pchar {
             if pidx < m {
                 f[pidx] = pos as i32;
                 pidx += 1;
-                pchar = pattern[pidx.min(m - 1)];
+                pchar = pattern[pidx.min(m - 1)] as u16;
             }
             last_idx = pos;
         }
@@ -807,7 +816,7 @@ fn fuzzy_match_v2_prepared(
             let bonus = if col == idx {
                 idx_bonus
             } else {
-                input.bonuses[col]
+                input.bonuses[col] as i32
             };
             let score = (SCORE_MATCH + bonus * BONUS_FIRST_CHAR_MULTIPLIER) as i16;
             prev.push(RowMatch {
@@ -821,7 +830,7 @@ fn fuzzy_match_v2_prepared(
 
     for pidx2 in 1..m {
         next.clear();
-        let pchar2 = pattern[pidx2];
+        let pchar2 = pattern[pidx2] as u16;
         let fpos = f[pidx2] as usize;
         let mut prev_cursor: isize = -1;
         let mut last_col: Option<usize> = None;
@@ -860,7 +869,7 @@ fn fuzzy_match_v2_prepared(
                 left_score + SCORE_GAP_START
             };
             let mut s1_val = h_diag + SCORE_MATCH;
-            let mut bonus_val = input.bonuses[pos];
+            let mut bonus_val = input.bonuses[pos] as i32;
             let mut consec = c_diag as i32 + 1;
             if bonus_val == BONUS_BOUNDARY {
                 consec = 1;
@@ -871,14 +880,14 @@ fn fuzzy_match_v2_prepared(
                 } else if b_idx as usize == idx {
                     idx_bonus
                 } else if (b_idx as usize) < n {
-                    input.bonuses[b_idx as usize]
+                    input.bonuses[b_idx as usize] as i32
                 } else {
                     0
                 };
                 bonus_val = bonus_val.max(BONUS_CONSECUTIVE.max(b_run));
             }
             if s1_val + bonus_val < s2 {
-                s1_val += input.bonuses[pos];
+                s1_val += input.bonuses[pos] as i32;
                 consec = 0;
             } else {
                 s1_val += bonus_val;
@@ -1070,14 +1079,14 @@ fn fuzzy_match_v2_positions_prepared(
     let idx_bonus = if idx > 0 {
         bonus_for(0, input.classes[idx])
     } else {
-        input.bonuses[idx]
+        input.bonuses[idx] as i32
     };
     let mut max_score: i32 = 0;
     let mut max_score_pos: usize = 0;
     let mut pidx: usize = 0;
     let mut last_idx: usize = 0;
-    let pchar0 = pattern[0];
-    let mut pchar = pattern[0];
+    let pchar0 = pattern[0] as u16;
+    let mut pchar = pattern[0] as u16;
     let mut prev_h0: i32 = 0;
     let mut in_gap = false;
 
@@ -1086,13 +1095,13 @@ fn fuzzy_match_v2_positions_prepared(
         let bonus = if pos == idx {
             idx_bonus
         } else {
-            input.bonuses[pos]
+            input.bonuses[pos] as i32
         };
         if ch == pchar {
             if pidx < m {
                 f[pidx] = pos as i32;
                 pidx += 1;
-                pchar = pattern[pidx.min(m - 1)];
+                pchar = pattern[pidx.min(m - 1)] as u16;
             }
             last_idx = pos;
         }
@@ -1141,7 +1150,7 @@ fn fuzzy_match_v2_positions_prepared(
     c[..width].copy_from_slice(&c0[f0..f0 + width]);
     for pidx2 in 1..m {
         let mut in_gap2 = false;
-        let pchar2 = pattern[pidx2];
+        let pchar2 = pattern[pidx2] as u16;
         let row = pidx2 * width;
         let fpos = f[pidx2] as usize;
         let mut left_score: i32 = 0;
@@ -1157,7 +1166,7 @@ fn fuzzy_match_v2_positions_prepared(
             if pchar2 == input.folded[col] {
                 let diag_idx = (pidx2 - 1) * width + col_idx - 1;
                 let mut s1_val = h[diag_idx] as i32 + SCORE_MATCH;
-                let mut bonus_val = input.bonuses[col];
+                let mut bonus_val = input.bonuses[col] as i32;
                 let mut consec = c[diag_idx] as i32 + 1;
                 if bonus_val == BONUS_BOUNDARY {
                     consec = 1;
@@ -1168,14 +1177,14 @@ fn fuzzy_match_v2_positions_prepared(
                     } else if b_idx as usize == idx {
                         idx_bonus
                     } else if (b_idx as usize) < n {
-                        input.bonuses[b_idx as usize]
+                        input.bonuses[b_idx as usize] as i32
                     } else {
                         0
                     };
                     bonus_val = bonus_val.max(BONUS_CONSECUTIVE.max(b_run));
                 }
                 if s1_val + bonus_val < s2 {
-                    s1_val += input.bonuses[col];
+                    s1_val += input.bonuses[col] as i32;
                     consec = 0;
                 } else {
                     s1_val += bonus_val;
