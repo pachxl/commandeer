@@ -2,6 +2,8 @@
 
 > The responsiveness of **Everything**, the rendering consistency of **Zed**, and the interaction polish of **Raycast**.
 
+> **Status, 2026-12-21:** the first round is implemented on the migration branch. The text below is the original plan. See the [ledger](windows-gpui-ledger.md#unified-search-round-2026-12-21) for results, decisions and open issues.
+
 **Open Commandeer. Type what you want. Press Enter.** The first result should usually be enough. A short list of convincing matches beats a full list of possibilities. Users should never need to learn search syntax or choose a source before typing.
 
 This is a flexible product and implementation outline for the native GPUI branch, starting at `3a3b01d`. Keep the [responsiveness and refinement principles](windows-gpui-refinement.md). Leave the 100 ms typing shrink policy alone. Follow real misses and slow traces wherever they lead. The examples define the intended feel. Counts, thresholds and scoring details are starting points.

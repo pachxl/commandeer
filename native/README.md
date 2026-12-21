@@ -65,6 +65,16 @@ process enumeration) is:
 cargo test --manifest-path native/Cargo.toml -p commandeer-engine --release -- --ignored --nocapture bench_search_latency_before_after
 ```
 
+The search-quality report (synthetic corpus, tuning and holdout sets, no profile)
+and the 100,000-path file index benchmark are:
+
+```powershell
+cargo test --manifest-path native/Cargo.toml --locked -p commandeer-engine --release --test search_quality -- --include-ignored --nocapture
+cargo test --manifest-path native/Cargo.toml --locked -p commandeer-files --release --lib -- --ignored --nocapture --test-threads=1
+```
+
+Tune ranking on `tuning.json` only. Keep `holdout.json` for the final check.
+
 ## Packaging
 
 `packaging/build.ps1 -BuildNative` builds the `production-profile` executable

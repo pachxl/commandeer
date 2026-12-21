@@ -30,6 +30,10 @@ Windows services, hotkeys, tray, residents, updater, single instance, installer
 with rollback, every Default view, volume mixer, usage panels, the palette and
 its engine, the screenshot overlay and the visual parity harness.
 
+Unified search is also merged: ordinary text finds apps, commands, notes,
+bookmarks, tools and indexed files without a prefix. The
+[ledger](windows-gpui-ledger.md#unified-search-round-2026-12-21) has the results.
+
 ## Next
 
 The release build was started on a real desktop once: it opens, takes focus, draws

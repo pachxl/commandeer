@@ -2,6 +2,8 @@
 
 > The responsiveness of **Everything**, the rendering consistency of **Zed**, and the interaction polish of **Raycast**.
 
+> **Status, 2026-12-21:** instant and indexed search are implemented on the migration branch. Exact content search and semantic search are not started. See the [ledger](windows-gpui-ledger.md#unified-search-round-2026-12-21) for results, decisions and open issues.
+
 **Build a launcher that feels exceptional with no model installed.** Instant matching and indexed retrieval do the everyday work. Semantic search helps when someone remembers what a file contains but cannot name it. It earns its place only if ordinary search stays just as fast, smooth and reliable.
 
 This is a separate, flexible companion to [unified search](windows-gpui-unified-search.md) and [GPUI refinement](windows-gpui-refinement.md) on the Windows migration branch, starting from `c214391`. The unified plan defines the interaction. This plan covers retrieval, local indexing and performance isolation. Choose the next change from actual misses and traces. Any improvement to the first two paths can ship independently. Leave typing shrink timing and motion alone.

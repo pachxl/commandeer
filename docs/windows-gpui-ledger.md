@@ -330,6 +330,113 @@ and `SPINNER_MAX_FPS = 30` in [icons.rs](../native/src/views/icons.rs);
   by eye. Panel-toggle immediate resizing and the single-line divider seams
   also need an eye check on the real app.
 
+## Unified search round (2026-12-21)
+
+Ordinary text now searches every local source, including indexed files, with no
+prefix. All figures below are headless release runs on synthetic data. No live
+desktop run was done for this round, so query-to-frame and hotkey-to-frame
+times are **not** remeasured.
+
+### Search quality
+
+The [quality harness](../native/crates/engine/tests/search_quality.rs) drives the
+real engine and view model over a
+[synthetic corpus](../native/fixtures/search-quality/corpus.json).
+
+| Measure                      | Set     | Before | After |
+| ---------------------------- | ------- | ------ | ----- |
+| Expected result first        | Tuning  | 39.5%  | 96.9% |
+| Expected result first        | Holdout | 52.5%  | 100%  |
+| Expected result in top three | Tuning  | 53.5%  | 99.2% |
+| Expected result in top three | Holdout | 67.8%  | 100%  |
+| Mean visible rows            | Tuning  | 24.8   | 7.4   |
+
+The holdout set was hidden from the agent that tuned ranking, but its failures
+were visible during integration. Treat the last few points as weaker evidence
+and add fresh cases before the next tuning round.
+
+Remaining tuning misses: `gh` (GitHub CLI before GitHub Desktop), `.xlsx` (an
+arbitrary choice between workbooks), `release notes` (bookmarks with that exact
+title beat `Release v1.2 Notes`) and `@find report.pdf` (picks the other copy).
+
+### Latency
+
+p95 before the round, then the median of three runs after it:
+
+| Benchmark                              | Before  | After    |
+| -------------------------------------- | ------- | -------- |
+| Ranking, 5,000 commands                | 1.85 ms | 0.57 ms  |
+| Ranking, 20,000 commands               | 8.63 ms | 2.91 ms  |
+| View model, 5,000 commands             | 1.93 ms | 0.62 ms  |
+| Engine with providers and frecency, 5k | 1.57 ms | 0.56 ms  |
+| Selection only, view model             | —       | 0.001 ms |
+| Indexed file result, 1,000 paths       | 1.94 ms | 0.45 ms  |
+
+File index at 100,000 paths, median p95 of three runs, old query against new:
+
+| Query           | Old             | New     | New, during writes |
+| --------------- | --------------- | ------- | ------------------ |
+| `report.pdf`    | 6.5 ms          | 0.29 ms | 6.6 ms             |
+| `q4 budget`     | 11.8 ms, missed | 4.5 ms  | 15.7 ms            |
+| `invoice april` | 21.3 ms         | 6.3 ms  | 20.3 ms            |
+| `re`            | 22.5 ms         | 14.6 ms | 20.9 ms            |
+| `xlsx`          | 18.8 ms         | 10.6 ms | 26.0 ms            |
+| `pdf`           | 41.3 ms         | 22.8 ms | 43.2 ms            |
+
+The 30 ms target holds for all of these on an idle index. During constant writes
+it does not: the worst `pdf` run reached 97 ms. That delays file rows only, never
+local results. An earlier run on a machine busy with builds also exceeded 30 ms.
+
+### Decisions
+
+- **Match classes decide first.** Order is exact alias, class (exact, prefix,
+  strong, fuzzy, secondary, typo), alias prefix, score with bounded history,
+  script tier, then stable index. A weak script can no longer beat an exact app.
+- **Apps match by later words and initials.** `excel`, `chrome` and `vs code`
+  count as prefix matches for apps, with a cost per skipped word.
+- **One typo per query**, only when nothing better matched. Tools and process
+  actions are never reached through a typo.
+- **Bare numbers are identifiers.** `0472` finds the file and shows no calculator
+  row. Inline time conversion needs an explicit time.
+- **Long notes** match on whole words or word starts of four or more letters,
+  below every short-text match.
+- **Late files never displace a strong local row.** Before interaction they may
+  pass weaker rows. After interaction they always go below the selection.
+- **Legacy prefixes** still work when typed exactly with a trailing space. They
+  are never suggested or inserted. Other `@` text is literal.
+- **`kill <name>` keeps its existing behaviour**, which has no confirmation. It
+  needs the explicit word `kill`; fuzzy and typo matching cannot produce it.
+- **File index schema v4** rebuilds itself on first start, because the index is
+  derived data. It uses a write-ahead log and two read-only connections, so
+  lookups do not wait for the watcher. Disk use for 100,000 paths rose from
+  45 MB to 100 MB.
+- **Golden ranking fixtures stay unchanged.** Two intentional order differences
+  are listed with reasons in
+  [golden_ranking.rs](../native/crates/core/tests/golden_ranking.rs).
+- **No semantic search** and no new network use.
+
+### Independent review findings, all fixed
+
+- Releasing the mouse could run a different row if the selection changed while
+  the button was held. A release now runs exactly the pressed row or nothing.
+- Down then Enter between a file result arriving and the next paint could open a
+  file that was never shown. Navigation now resolves against painted rows.
+- Clearing and retyping a query could bring back old file rows.
+- Reusing earlier results while typing punctuation could hide matches.
+- `C:\...` queries missed indexed paths, and pasted paths never reached the main
+  list.
+- `https` and `www` matched every bookmark through its URL.
+- Web addresses were treated as file names.
+
+### Known issues
+
+- `views::form_view::tests::real_pointer_events_drive_fields_dropdown_checkbox_and_submit`
+  failed once in five full runs and passes alone. This round did not touch that
+  file, and the cause is unknown.
+- Folders are not indexed, only files.
+- Not yet checked on a real desktop: this round's result order and merging by
+  eye, live latency, and the first index rebuild on a real profile.
+
 ## Shared build cache
 
 Cargo identifies workspace crates by relative path. Worktrees that share one
