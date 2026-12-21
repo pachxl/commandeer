@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use commandeer_core::palette::{
-    ActivationSnapshot, CacheKey, Effect, FormValue, ItemId, Key, KeyEvent, LivePreview,
-    OperationOutcome, PaletteAction, PaletteItem, PaletteState, PaletteView, PendingOperation,
-    RequestId, RequestLane, SessionId, Step, StepId, StepInstanceId, StepResult,
+    ActivationSnapshot, CacheKey, Effect, FALLBACK_SEARCH_FOLDER_ID, FormValue, ItemId, Key,
+    KeyEvent, LivePreview, OperationOutcome, PaletteAction, PaletteItem, PaletteState, PaletteView,
+    PendingOperation, RequestId, RequestLane, RootScopeKind, SessionId, Step, StepId,
+    StepInstanceId, StepResult,
 };
 use commandeer_core::ranking::js_trim;
 use commandeer_providers::actions::ActionFlow;
@@ -2523,8 +2524,15 @@ impl EngineShared {
             if let commandeer_core::palette::ItemPayload::Fallback { kind, query } = &item.data {
                 match kind {
                     commandeer_core::palette::FallbackKind::Files => {
-                        let _ = self.emit_action(PaletteAction::SetQuery {
-                            query: format!("@find {query}"),
+                        let kind = if id == FALLBACK_SEARCH_FOLDER_ID {
+                            RootScopeKind::Folder
+                        } else {
+                            RootScopeKind::Files
+                        };
+                        let _ = self.emit_action(PaletteAction::EnterRootScope {
+                            kind,
+                            query: query.clone(),
+                            return_selected_id: Some(item.id.clone()),
                         });
                     }
                     commandeer_core::palette::FallbackKind::Web
