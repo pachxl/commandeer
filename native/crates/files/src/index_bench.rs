@@ -248,7 +248,7 @@ fn bench_filename_search() {
     let _bench_guard = BENCH_LOCK.lock().unwrap();
     let samples = 21usize;
     let warmups = 3usize;
-    let cancel = AtomicBool::new(false);
+    let cancel = Arc::new(AtomicBool::new(false));
     for count in [10_000usize, 100_000usize] {
         let paths = synthetic_paths(count);
         assert_eq!(paths.len(), count);
@@ -300,7 +300,7 @@ fn bench_concurrent_batch_insert() {
     let db = dir.path().join("index.db");
     let index = FileIndex::open(&db).unwrap();
     seed_index(&index, &paths);
-    let cancel = AtomicBool::new(false);
+    let cancel = Arc::new(AtomicBool::new(false));
 
     let mut idle = std::collections::HashMap::new();
     for &(query, _) in QUERY_MIX {
