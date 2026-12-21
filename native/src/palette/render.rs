@@ -49,6 +49,8 @@ impl gpui::Render for Palette {
         let borders = geometry.section_borders();
 
         let pointer_weak = weak.clone();
+        let release_weak = weak.clone();
+        let release_out_weak = weak.clone();
         let mut root = div()
             .id("palette")
             .role(Role::Application)
@@ -64,6 +66,16 @@ impl gpui::Render for Palette {
             .bg(theme.background)
             .text_color(theme.foreground)
             .font_family(FONT_FAMILY)
+            .on_mouse_up(gpui::MouseButton::Left, move |_, _window, cx| {
+                let _ = release_weak.update(cx, |palette, _| {
+                    palette.cancel_row_press();
+                });
+            })
+            .on_mouse_up_out(gpui::MouseButton::Left, move |_, _window, cx| {
+                let _ = release_out_weak.update(cx, |palette, _| {
+                    palette.cancel_row_press();
+                });
+            })
             .on_mouse_move(move |_: &gpui::MouseMoveEvent, window, cx| {
                 let position = window.mouse_position();
                 let _ = pointer_weak.update(cx, |palette, _| {

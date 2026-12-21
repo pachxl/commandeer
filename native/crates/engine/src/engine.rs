@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use async_channel::{Receiver, Sender};
 use commandeer_core::palette::{
     ActivationSnapshot, CacheKey, Effect, FALLBACK_SEARCH_FOLDER_ID, FormValue, ItemId, Key,
-    KeyEvent, LivePreview, OperationOutcome, PaletteAction, PaletteItem, PaletteState, PaletteView,
-    PendingOperation, RequestId, RequestLane, RootScopeKind, SessionId, Step, StepId,
+    KeyEvent, KeyOutcome, LivePreview, OperationOutcome, PaletteAction, PaletteItem, PaletteState,
+    PaletteView, PendingOperation, RequestId, RequestLane, RootScopeKind, SessionId, Step, StepId,
     StepInstanceId, StepResult,
 };
 use commandeer_core::ranking::js_trim;
@@ -737,6 +737,26 @@ impl Engine {
         self.shared.dispatch_effects(Vec::new(), state)
     }
 
+    /// Resolve a navigation key against a painted snapshot without projecting
+    /// or adopting live async rows. The resulting selection effects are empty
+    /// for pure list navigation; callers handle other outcomes normally.
+    pub fn resolve_navigation_key(
+        &self,
+        state: &mut PaletteState,
+        event: KeyEvent,
+        shown: &ViewModel,
+    ) -> KeyOutcome {
+        let catalog = self.catalog();
+        let commands = catalog.core_commands();
+        let row_items = |index: usize| shown.rows.get(index).map(|row| &row.item);
+        let mut view = PaletteView::from_row_items(shown.rows.len(), &row_items, &[], commands)
+            .with_provider_commands(shown.provider_commands.as_slice());
+        if let Some(preview) = shown.live_preview.as_ref() {
+            view = view.with_live_preview(preview);
+        }
+        state.handle_key(event, &view)
+    }
+
     /// Complete key dispatch: uses the view model the UI is currently showing,
     /// runs the pure reducer keyboard state machine, and dispatches the
     /// resulting effects. The freshly computed view model is returned so the
@@ -777,6 +797,29 @@ impl Engine {
             handled: outcome.handled,
             view_model,
         }
+    }
+
+    /// Activate an explicitly identified painted row (pointer release) against
+    /// the painted provider snapshots, returning `None` when the row or target
+    /// surface no longer matches.
+    pub fn activate_item(
+        &self,
+        state: &mut PaletteState,
+        item_id: &ItemId,
+        index: usize,
+        shown: &ViewModel,
+    ) -> Option<ViewModel> {
+        let action_panel_target = state.action_panel.target_item.clone();
+        let catalog = self.catalog();
+        let commands = catalog.core_commands();
+        let row_items = |row_index: usize| shown.rows.get(row_index).map(|row| &row.item);
+        let mut view = PaletteView::from_row_items(shown.rows.len(), &row_items, &[], commands)
+            .with_provider_commands(shown.provider_commands.as_slice());
+        if let Some(preview) = shown.live_preview.as_ref() {
+            view = view.with_live_preview(preview);
+        }
+        let effects = state.activate_row(item_id, index, &view)?;
+        Some(self.dispatch_with_shown(effects, state, shown, action_panel_target))
     }
 
     /// Dispatch a direct palette action (pointer activation) against the same

@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::ranking::{js_trim, js_trim_start};
+use crate::ranking::{MatchClass, js_trim, js_trim_start};
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -800,11 +800,56 @@ pub fn search_folder_item(query: &str) -> PaletteItem {
     )
 }
 
+/// Whether the query names a URL rather than a local path/file. Explicit
+/// http/https schemes and bare hosts with common web TLDs are web intent.
+fn looks_like_url(query: &str) -> bool {
+    let q = js_trim(query);
+    let lower = q.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return q.len() > if lower.starts_with("https://") { 8 } else { 7 };
+    }
+    let Some(token) = q.split_whitespace().last() else {
+        return false;
+    };
+    let token_lower = token.to_ascii_lowercase();
+    if token_lower.starts_with("http://") || token_lower.starts_with("https://") {
+        return token_lower.len()
+            > if token_lower.starts_with("https://") {
+                8
+            } else {
+                7
+            };
+    }
+    if token.is_empty() || token.contains(['/', '\\', '@', ':']) {
+        return false;
+    }
+    let Some((host, tld)) = token.rsplit_once('.') else {
+        return false;
+    };
+    if host.is_empty()
+        || !matches!(
+            tld.to_ascii_lowercase().as_str(),
+            "com" | "org" | "net" | "io" | "dev" | "app" | "co" | "uk"
+        )
+    {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
 /// Whether the trimmed query looks like a path or names a file extension.
-/// Email addresses are treated as literal text, not files.
+/// URLs and email addresses are treated as literal text, not files.
 pub fn query_has_file_intent(query: &str) -> bool {
     let q = js_trim(query);
     if q.is_empty() {
+        return false;
+    }
+    if looks_like_url(q) {
         return false;
     }
     if q.contains('/') || q.contains('\\') {
@@ -819,7 +864,7 @@ pub fn query_has_file_intent(query: &str) -> bool {
     let Some((stem, extension)) = token.rsplit_once('.') else {
         return false;
     };
-    !stem.is_empty()
+    (!stem.is_empty() || token.starts_with('.'))
         && (1..=8).contains(&extension.len())
         && extension.chars().all(|c| c.is_ascii_alphanumeric())
         && extension.chars().any(|c| c.is_ascii_alphabetic())
@@ -1171,6 +1216,9 @@ pub struct InlineFileResults {
     pub items: Vec<PaletteItem>,
     /// More plausible matches exist beyond the inline cap.
     pub has_more: bool,
+    /// Winning match class among the returned file rows, computed on the
+    /// worker lane so the UI view model does not reclassify files.
+    pub best_class: Option<MatchClass>,
 }
 
 /// Coherent snapshot of the highlighted row at activation time.
@@ -1556,6 +1604,10 @@ pub struct PaletteState {
     /// Monotonic query revision, independent of `view_generation`, used to tag
     /// inline file work and pointer activations.
     pub query_revision: u64,
+    /// Bumped whenever the row-targeting surface changes: query, selection,
+    /// action panel, step, root scope or session. Pointer presses capture this
+    /// so a release cannot activate a row the press was not bound to.
+    pub interaction_revision: u64,
     /// Root find/folder scope entered without a prefix.
     pub root_scope: Option<RootScopeState>,
     /// Completed inline indexed file results for the current root query.
@@ -1598,6 +1650,7 @@ pub fn initial_state() -> PaletteState {
         detached_operations: Vec::new(),
         view_generation: 0,
         query_revision: 0,
+        interaction_revision: 0,
         root_scope: None,
         inline_files: None,
         inline_revision: 0,
@@ -1737,6 +1790,10 @@ impl PaletteState {
         self.view_generation = self.view_generation.wrapping_add(1);
     }
 
+    fn bump_interaction(&mut self) {
+        self.interaction_revision = self.interaction_revision.wrapping_add(1);
+    }
+
     fn recompute_loading(&mut self) {
         self.loading = self.requests.step_load.is_some()
             || self.requests.folder_load.is_some()
@@ -1744,6 +1801,9 @@ impl PaletteState {
     }
 
     fn close_action_panel(&mut self) {
+        if self.action_panel.open {
+            self.bump_interaction();
+        }
         self.action_panel = ActionPanelState::default();
     }
 
@@ -1828,6 +1888,7 @@ impl PaletteState {
         self.selection_anchor = None;
         self.query_revision = self.query_revision.wrapping_add(1);
         self.session_id = SessionId::new(self.session_id.get() + 1);
+        self.bump_interaction();
         self.bump_view_generation();
     }
 
@@ -1882,6 +1943,7 @@ impl PaletteState {
                     self.inline_revision = self.inline_revision.wrapping_add(1);
                 }
                 self.query_revision = self.query_revision.wrapping_add(1);
+                self.bump_interaction();
                 self.bump_view_generation();
             }
             PaletteAction::SetItems {
@@ -1892,6 +1954,9 @@ impl PaletteState {
                 self.item_cache.insert(target, items);
                 self.loading = false;
                 if !preserve_selection {
+                    if self.selected_index != 0 {
+                        self.bump_interaction();
+                    }
                     self.selected_index = 0;
                 }
                 self.bump_view_generation();
@@ -1907,6 +1972,7 @@ impl PaletteState {
                 self.selection_stack.push(selection);
                 self.loading = false;
                 self.error = None;
+                self.bump_interaction();
                 self.bump_view_generation();
             }
             PaletteAction::PopStep => {
@@ -1920,6 +1986,7 @@ impl PaletteState {
                 self.selected_index = restored.map(|s| s.selected_index).unwrap_or(0);
                 self.loading = false;
                 self.error = None;
+                self.bump_interaction();
                 self.bump_view_generation();
             }
             PaletteAction::ReplaceStep {
@@ -1937,6 +2004,7 @@ impl PaletteState {
                 }
                 self.loading = false;
                 self.error = None;
+                self.bump_interaction();
                 self.bump_view_generation();
             }
             PaletteAction::SetSelection { index } => {
@@ -1946,6 +2014,7 @@ impl PaletteState {
                     self.selected_index = next;
                     self.bump_view_generation();
                 }
+                self.bump_interaction();
             }
             PaletteAction::SetLoading { loading } => {
                 self.loading = loading;
@@ -1966,6 +2035,7 @@ impl PaletteState {
                 let clamped = self.clamped_selection(visible_len);
                 if clamped != self.selected_index {
                     self.selected_index = clamped;
+                    self.bump_interaction();
                     self.bump_view_generation();
                 }
             }
@@ -2013,6 +2083,9 @@ impl PaletteState {
                 }
                 self.item_cache.insert(CacheKey::Folder, Vec::new());
                 self.folder_loaded = false;
+                if self.selected_index != 0 {
+                    self.bump_interaction();
+                }
                 self.selected_index = 0;
                 self.error = None;
                 self.recompute_loading();
@@ -2077,6 +2150,7 @@ impl PaletteState {
                 self.error = None;
                 self.user_interacted = false;
                 self.selection_anchor = None;
+                self.bump_interaction();
                 self.bump_view_generation();
             }
             PaletteAction::ExitRootScope => {
@@ -2094,6 +2168,7 @@ impl PaletteState {
                 }
                 self.user_interacted = true;
                 self.error = None;
+                self.bump_interaction();
                 self.bump_view_generation();
             }
             PaletteAction::CompleteInlineFiles {
@@ -2161,8 +2236,9 @@ impl PaletteState {
                 match result {
                     Ok(items) => {
                         self.item_cache.insert(CacheKey::Folder, items);
-                        if !self.user_interacted {
+                        if !self.user_interacted && self.selected_index != 0 {
                             self.selected_index = 0;
+                            self.bump_interaction();
                         }
                         self.folder_loaded = true;
                         self.recompute_loading();
@@ -2185,8 +2261,9 @@ impl PaletteState {
                 match result {
                     Ok(items) => {
                         self.item_cache.insert(CacheKey::Global, items);
-                        if !self.user_interacted {
+                        if !self.user_interacted && self.selected_index != 0 {
                             self.selected_index = 0;
+                            self.bump_interaction();
                         }
                         self.recompute_loading();
                         self.bump_view_generation();
@@ -2430,6 +2507,7 @@ impl PaletteState {
                     menu_stack: Vec::new(),
                     target_item: None,
                 };
+                self.bump_interaction();
             }
             PaletteAction::CloseActionPanel => {
                 self.close_action_panel();
@@ -3030,6 +3108,33 @@ impl PaletteState {
             return true;
         }
         true
+    }
+
+    /// Activate a row explicitly bound to a pressed pointer target. Verifies
+    /// the pressed identity is still at `index` in the shown view and returns
+    /// `None` when a confirmation, action panel or non-list step owns input.
+    pub fn activate_row(
+        &mut self,
+        item_id: &ItemId,
+        index: usize,
+        view: &PaletteView<'_>,
+    ) -> Option<Vec<Effect>> {
+        if self.confirmation.pending.is_some() || self.action_panel.open {
+            return None;
+        }
+        if self
+            .current_step()
+            .is_some_and(|step| step.kind.suppresses_list_results())
+        {
+            return None;
+        }
+        let item = view.visible_item(index)?.clone();
+        if &item.id != item_id {
+            return None;
+        }
+        let mut effects = Vec::new();
+        let _ = self.start_activation(item, index, view, &mut effects);
+        Some(effects)
     }
 
     /// Pure keyboard dispatch mirroring Palette.tsx's hierarchy with Onix and
@@ -6819,6 +6924,9 @@ mod tests {
         assert!(query_has_file_intent("invoice april.xlsx"));
         assert!(query_has_file_intent("C:/docs/report"));
         assert!(query_has_file_intent("docs\\report"));
+        assert!(query_has_file_intent("main.rs"));
+        assert!(query_has_file_intent("C:\\x"));
+        assert!(query_has_file_intent(".env"));
         assert!(!query_has_file_intent("weather tomorrow"));
         assert!(!query_has_file_intent("alice@example.com"));
         assert!(!query_has_file_intent("v1.2"));
@@ -6842,6 +6950,46 @@ mod tests {
         assert_eq!(intent_first[1].id.as_str(), FALLBACK_SEARCH_FOLDER_ID);
         assert_eq!(intent_first[2].id.as_str(), "fallback:web");
         assert_eq!(intent_first[3].id.as_str(), "fallback:github");
+    }
+
+    #[test]
+    fn urls_are_not_file_intent_and_settle_with_web_first() {
+        for url in [
+            "example.com",
+            "example.org",
+            "example.net",
+            "sub.example.co.uk",
+            "my-app.io",
+            "site.dev",
+            "app.app",
+            "https://example.com",
+            "http://example.com/path/to/report.pdf",
+            "HTTPS://example.com/file.txt",
+        ] {
+            assert!(
+                !query_has_file_intent(url),
+                "{url:?} must not be treated as file intent"
+            );
+            let settled = build_root_fallback_items(url, false, false);
+            assert_eq!(
+                settled[0].id.as_str(),
+                "fallback:web",
+                "{url:?} settled fallback must lead with web search"
+            );
+        }
+        // Relative-looking paths and non-web extensions remain file intent.
+        for file in ["report.pdf", "main.rs", "C:\\x", ".env", "docs\\report.com"] {
+            assert!(
+                query_has_file_intent(file),
+                "{file:?} must remain file intent"
+            );
+            let settled = build_root_fallback_items(file, false, false);
+            assert_eq!(
+                settled[0].id.as_str(),
+                FALLBACK_FILES_ID,
+                "{file:?} fallback must lead with files"
+            );
+        }
     }
 
     #[test]
@@ -6899,6 +7047,7 @@ mod tests {
             query: "alpha".into(),
             items: vec![item("file:C:/stale.txt", "stale.txt")],
             has_more: false,
+            best_class: None,
         };
         state.apply(PaletteAction::CompleteInlineFiles {
             request: request_a.0,
@@ -6927,6 +7076,7 @@ mod tests {
             query: "alpha".into(),
             items: vec![item("file:C:/fresh.txt", "fresh.txt")],
             has_more: false,
+            best_class: None,
         };
         let effect_before = state.async_result_revision;
         state.apply(PaletteAction::CompleteInlineFiles {
@@ -6961,6 +7111,7 @@ mod tests {
                 query: "gamma".into(),
                 items: vec![item("file:C:/late.txt", "late.txt")],
                 has_more: false,
+                best_class: None,
             }),
         });
         assert!(state.inline_files.is_none());
@@ -6978,6 +7129,7 @@ mod tests {
             query: "report".into(),
             items: vec![item("file:C:/report.txt", "report.txt")],
             has_more: true,
+            best_class: None,
         };
         let request = state.requests.inline_files.as_ref().unwrap().id;
         state.apply(PaletteAction::CompleteInlineFiles {

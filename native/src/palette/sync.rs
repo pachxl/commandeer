@@ -59,11 +59,13 @@ pub(crate) struct FooterStrings {
     pub(crate) navigation_icon: Option<SharedString>,
 }
 
-/// Pointer-down target bound to the query revision and painted row identity.
+/// Pointer-down target bound to the query revision, interaction surface and
+/// painted row identity.
 #[derive(Clone)]
 pub(crate) struct PointerPress {
     pub(crate) session: SessionId,
     pub(crate) query_revision: u64,
+    pub(crate) interaction_revision: u64,
     pub(crate) item_id: ItemId,
     pub(crate) index: usize,
 }
