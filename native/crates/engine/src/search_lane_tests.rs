@@ -916,7 +916,11 @@ fn push_step_and_pop_restore_provider_rows() {
 
 #[test]
 fn enter_immediately_after_typing_activates_provider_row() {
+    // A confident calculator answer is the first row, so Enter copies it
+    // instead of opening the secondary "Google …" row (the Tauri reference
+    // opened Google here; that was a wrong-target activation).
     let world = World::new();
+    let clipboard = world.clipboard.clone();
     let shell = world.shell.clone();
     let mut harness = Harness::new(world.services());
     harness.wait_snapshots();
@@ -934,14 +938,14 @@ fn enter_immediately_after_typing_activates_provider_row() {
         .as_ref()
         .map(|item| item.id.as_str().to_owned())
         .expect("provider row selected");
-    assert!(selected_id.starts_with("calculator:"));
+    assert_eq!(selected_id, "calculator:result");
     let result = harness
         .engine
         .handle_key(&mut harness.state, KeyEvent::new(Key::Enter), &shown);
     assert!(result.handled);
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        if !lock(&shell.opened_urls).is_empty() {
+        if !lock(&clipboard.copied).is_empty() {
             break;
         }
         assert!(
@@ -950,9 +954,8 @@ fn enter_immediately_after_typing_activates_provider_row() {
         );
         thread::sleep(Duration::from_millis(1));
     }
-    let url = lock(&shell.opened_urls)[0].clone();
-    assert_eq!(selected_id, "calculator:google");
-    assert!(url.starts_with("https://www.google.com/search?q="), "{url}");
+    assert_eq!(lock(&clipboard.copied)[0], "4");
+    assert!(lock(&shell.opened_urls).is_empty());
 }
 
 #[test]

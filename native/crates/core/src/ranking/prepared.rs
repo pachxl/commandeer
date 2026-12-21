@@ -804,6 +804,7 @@ struct MatchEval {
     class: MatchClass,
     score: f64,
     alias_exact: bool,
+    alias_prefix: bool,
 }
 
 fn merge_eval(current: Option<MatchEval>, candidate: MatchEval) -> Option<MatchEval> {
@@ -814,6 +815,7 @@ fn merge_eval(current: Option<MatchEval>, candidate: MatchEval) -> Option<MatchE
                 Some(candidate)
             } else if candidate.class == existing.class {
                 existing.alias_exact |= candidate.alias_exact;
+                existing.alias_prefix |= candidate.alias_prefix;
                 if candidate.score > existing.score {
                     existing.score = candidate.score;
                 }
@@ -962,6 +964,7 @@ fn evaluate_single_char(
             class: MatchClass::Exact,
             score,
             alias_exact: false,
+            alias_prefix: false,
         });
     }
     let units = &query.single_units;
@@ -1004,6 +1007,7 @@ fn evaluate_single_char(
                 class,
                 score,
                 alias_exact: false,
+                alias_prefix: false,
             });
         }
     }
@@ -1029,6 +1033,7 @@ fn evaluate_single_char(
                 class: MatchClass::Secondary,
                 score: best_secondary,
                 alias_exact: false,
+                alias_prefix: false,
             });
         }
     }
@@ -1041,6 +1046,7 @@ fn evaluate_single_char(
                 class: MatchClass::Exact,
                 score: alias_score,
                 alias_exact: true,
+                alias_prefix: false,
             })
         } else if alias_lower.starts_with(q) {
             let specificity = if record.alias_len > 0 {
@@ -1052,12 +1058,14 @@ fn evaluate_single_char(
                 class: MatchClass::Prefix,
                 score: alias_score * ALIAS_FIELD_WEIGHT + specificity,
                 alias_exact: false,
+                alias_prefix: true,
             })
         } else if alias_lower.contains(q) {
             Some(MatchEval {
                 class: MatchClass::Secondary,
                 score: alias_score * ALIAS_SECONDARY_WEIGHT,
                 alias_exact: false,
+                alias_prefix: false,
             })
         } else {
             None
@@ -1079,6 +1087,7 @@ fn evaluate_multi(
             class: MatchClass::Exact,
             score,
             alias_exact: false,
+            alias_prefix: false,
         });
     }
     let q = query.trimmed_lower.as_str();
@@ -1091,6 +1100,7 @@ fn evaluate_multi(
                 class: MatchClass::Exact,
                 score,
                 alias_exact: false,
+                alias_prefix: false,
             });
         } else if label_lower.starts_with(q) {
             let score = query.label_anchor_score
@@ -1100,6 +1110,7 @@ fn evaluate_multi(
                 class: MatchClass::Prefix,
                 score,
                 alias_exact: false,
+                alias_prefix: false,
             });
         }
     }
@@ -1123,6 +1134,7 @@ fn evaluate_multi(
                 class: MatchClass::Strong,
                 score,
                 alias_exact: false,
+                alias_prefix: false,
             });
         } else {
             if !record.label.empty
@@ -1132,6 +1144,7 @@ fn evaluate_multi(
                     class: MatchClass::Fuzzy,
                     score: score - label_length_penalty(record, query),
                     alias_exact: false,
+                    alias_prefix: false,
                 });
             }
             if eval.is_none()
@@ -1141,6 +1154,7 @@ fn evaluate_multi(
                     class: MatchClass::Secondary,
                     score,
                     alias_exact: false,
+                    alias_prefix: false,
                 });
             }
         }
@@ -1156,6 +1170,7 @@ fn evaluate_multi(
                     class: MatchClass::Exact,
                     score,
                     alias_exact: true,
+                    alias_prefix: false,
                 },
             );
         } else if alias_lower.starts_with(q) {
@@ -1171,6 +1186,7 @@ fn evaluate_multi(
                     class: MatchClass::Prefix,
                     score: base * ALIAS_FIELD_WEIGHT + specificity,
                     alias_exact: false,
+                    alias_prefix: true,
                 },
             );
         }
@@ -1291,6 +1307,7 @@ struct RootRanked {
     score: f64,
     class: MatchClass,
     alias_exact: bool,
+    alias_prefix: bool,
     script_tier: u8,
 }
 
@@ -1318,6 +1335,7 @@ fn root_entry(
             class: MatchClass::Prefix,
             score: 0.0,
             alias_exact: false,
+            alias_prefix: false,
         }
     } else if query.single_char {
         evaluate_single_char(record, query, scratch)?
@@ -1338,6 +1356,7 @@ fn root_entry(
         score,
         class: eval.class,
         alias_exact: eval.alias_exact,
+        alias_prefix: eval.alias_prefix,
         script_tier: record.script_tier,
     })
 }
@@ -1440,6 +1459,7 @@ fn rank_root_prepared(
                     score,
                     class: MatchClass::Typo,
                     alias_exact: false,
+                    alias_prefix: false,
                     script_tier: record.script_tier,
                 });
             };
@@ -1472,6 +1492,15 @@ fn rank_root_prepared(
         }
         if a.class != b.class {
             return a.class.cmp(&b.class);
+        }
+        // A deliberate user alias wins ties within its class (typing `ca`
+        // with alias `cat` beats an unrelated label that starts with `ca`).
+        if a.alias_prefix != b.alias_prefix {
+            return if a.alias_prefix {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
         }
         let score_order = compare_score_desc(a.score, b.score);
         if score_order != Ordering::Equal {

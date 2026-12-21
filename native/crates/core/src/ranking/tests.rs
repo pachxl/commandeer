@@ -779,9 +779,10 @@ fn root_ranking_matches_reference_bonuses_tiers_pins_and_frecency() {
         .collect();
 
     let cases: &[(&str, &[usize])] = &[
-        ("c", &[4, 5, 0, 1, 6, 2, 12, 11, 10, 9, 8, 7, 3]),
-        ("ch", &[1, 5, 6, 2, 12, 11, 10, 9]),
-        ("chr", &[1, 5, 6, 2, 10, 9]),
+        // Deliberate alias prefixes (1, 12, 11, 10, 9) lead the Prefix class.
+        ("c", &[1, 12, 11, 10, 9, 4, 5, 0, 6, 2, 8, 7, 3]),
+        ("ch", &[1, 12, 11, 10, 9, 5, 6, 2]),
+        ("chr", &[1, 10, 9, 5, 6, 2]),
         ("chrome", &[1, 5, 2, 6]),
         ("open", &[1]),
         ("calc", &[0]),

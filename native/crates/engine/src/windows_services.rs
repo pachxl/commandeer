@@ -665,23 +665,23 @@ impl FileSearchBackend for RealFiles {
             return Some(Ok(IndexedFileBatch::default()));
         }
         let index = self.ready_index()?;
-        // Adapter point: swap `FileIndex::search` for the merged
-        // `indexed_candidates(query, limit, cancel)` API when this branch
-        // rebases onto codex/gpui-migration.
-        let results = index.search(query, limit).map(|files| {
-            let truncated = files.len() >= limit;
-            IndexedFileBatch {
-                items: files
-                    .into_iter()
-                    .map(|file| IndexedFileCandidate {
-                        path: file.path,
-                        modified: file.modified,
-                        size: file.size,
-                    })
-                    .collect(),
-                truncated,
-            }
-        });
+        // Index-only retrieval: filename tiers first, every term constrained
+        // before the limit, interruptible through `cancel`.
+        let results =
+            index
+                .indexed_candidates(query, limit, cancel)
+                .map(|batch| IndexedFileBatch {
+                    items: batch
+                        .items
+                        .into_iter()
+                        .map(|file| IndexedFileCandidate {
+                            path: file.path,
+                            modified: file.modified,
+                            size: file.size,
+                        })
+                        .collect(),
+                    truncated: batch.truncated,
+                });
         Some(results)
     }
 

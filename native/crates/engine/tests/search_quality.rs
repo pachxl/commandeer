@@ -78,7 +78,7 @@ fn fixtures_load_and_validate() {
     );
     let bookmark_total = corpus.bookmarks.len() + corpus.bookmark_filler.count;
     assert!(
-        bookmark_total >= 300 && bookmark_total <= 320,
+        (300..=320).contains(&bookmark_total),
         "expected ~300 bookmarks, got {bookmark_total}"
     );
     assert!(corpus.processes.len() >= 10, "expected synthetic processes");

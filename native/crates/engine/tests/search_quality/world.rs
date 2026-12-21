@@ -639,18 +639,13 @@ impl EngineSession {
     }
 
     fn drain_nonblocking(&mut self, mut state: Option<&mut PaletteState>, vm: &mut QueryOutcome) {
-        loop {
-            match self.rx.try_recv() {
-                Ok(event) => {
-                    let next = match state.as_deref_mut() {
-                        Some(state) => self.handle_event(event, Some(state)),
-                        None => self.handle_event(event, None),
-                    };
-                    if let Some(next) = next {
-                        *vm = next;
-                    }
-                }
-                Err(_) => break,
+        while let Ok(event) = self.rx.try_recv() {
+            let next = match state.as_deref_mut() {
+                Some(state) => self.handle_event(event, Some(state)),
+                None => self.handle_event(event, None),
+            };
+            if let Some(next) = next {
+                *vm = next;
             }
         }
     }

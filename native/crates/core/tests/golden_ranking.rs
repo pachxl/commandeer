@@ -335,6 +335,60 @@ fn apply_override_and_alias_prefix_rank_cases_match_reference() {
     }
 }
 
+/// Deliberate GPUI ranking improvements over the historical Tauri fixtures.
+/// The fixture JSON stays untouched as the reference record; each entry gives
+/// the case id, the order the native build intentionally produces and why.
+const INTENTIONAL_ORDER_DEVIATIONS: &[(&str, &[&str], &str)] = &[
+    (
+        "alias-prefix-hoisting-and-shorter-alias-ties",
+        &[
+            "alias-exact",
+            "label-exact-ca",
+            "alias-tie-a",
+            "alias-tie-b",
+            "alias-short-prefix",
+            "alias-long-prefix",
+            "script-match",
+            "normal",
+            "alias-includes",
+        ],
+        "An exact visible label beats alias prefixes; only an exact alias \
+         binds above it. Alias prefixes still lead other prefix matches.",
+    ),
+    (
+        "root-query-deduped-provider-only-alias-match",
+        &["calculator-2", "calc-provider"],
+        "Both are prefix matches for `calc`; `Calc Thing` matches a whole \
+         word and wins the tie over the partial `Calculator` prefix.",
+    ),
+];
+
+/// Fixture rows reordered to match an intentional deviation, so every
+/// per-row expectation (labels, highlights, alias ranks) is still checked.
+fn rows_in_order<'a>(id: &str, rows: &'a [Value]) -> Vec<&'a Value> {
+    let Some((_, order, _)) = INTENTIONAL_ORDER_DEVIATIONS
+        .iter()
+        .find(|(case, _, _)| *case == id)
+    else {
+        return rows.iter().collect();
+    };
+    order
+        .iter()
+        .map(|row_id| {
+            rows.iter()
+                .find(|row| row["id"].as_str() == Some(*row_id))
+                .unwrap_or_else(|| panic!("{id}: deviation names unknown row {row_id}"))
+        })
+        .collect()
+}
+
+fn expected_order(id: &str, fixture_order: &Value) -> Value {
+    INTENTIONAL_ORDER_DEVIATIONS
+        .iter()
+        .find(|(case, _, _)| *case == id)
+        .map_or_else(|| fixture_order.clone(), |(_, order, _)| json!(order))
+}
+
 #[test]
 fn ranking_cases_match_reference_order_alias_rank_and_highlights() {
     let fixture = load_fixture("ranking.golden.json");
@@ -358,11 +412,11 @@ fn ranking_cases_match_reference_order_alias_rank_and_highlights() {
             .collect();
         assert_eq!(
             json!(actual_order),
-            case["expected"]["order"],
+            expected_order(id, &case["expected"]["order"]),
             "{id}: ranked order"
         );
 
-        let expected_rows = array_field(&case["expected"], "rows");
+        let expected_rows = rows_in_order(id, array_field(&case["expected"], "rows"));
         assert_eq!(ranked.len(), expected_rows.len(), "{id}: row count");
         for (matched, expected_row) in ranked.iter().zip(expected_rows) {
             let item = &items[matched.index];
@@ -545,11 +599,11 @@ fn matched_item_cases_match_reference_rows_highlights_and_data_kinds() {
         let actual_order: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(
             json!(actual_order),
-            case["expected"]["order"],
+            expected_order(id, &case["expected"]["order"]),
             "{id}: matched order"
         );
 
-        let expected_rows = array_field(&case["expected"], "rows");
+        let expected_rows = rows_in_order(id, array_field(&case["expected"], "rows"));
         assert_eq!(rows.len(), expected_rows.len(), "{id}: row count");
         for (row, expected) in rows.iter().zip(expected_rows) {
             assert_eq!(row.id.as_str(), str_field(expected, "id"), "{id}: row id");

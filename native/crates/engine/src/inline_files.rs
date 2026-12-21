@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use commandeer_core::palette::{CommandSource, InlineFileResults, ItemPayload, PaletteItem};
-use commandeer_core::ranking::{SearchRecord, SearchSource, rank_global_file_items};
+use commandeer_core::ranking::{MatchClass, classify_file};
 
 use crate::services::{FileSearchBackend, IndexedFileBatch, IndexedFileCandidate};
 
@@ -31,21 +31,50 @@ pub(crate) fn inline_file_candidates(
     files.inline_candidates(query, limit, cancel)
 }
 
-/// Adapter: where inline file rows go relative to local results/fallback.
-/// Local matches keep their leading positions; once the user has interacted,
-/// late file rows go below the selected row instead of displacing it.
+/// Where late inline file rows go in the root list.
+///
+/// `local_classes` are the match classes of the visible local rows, best
+/// first. Files land after every local row that is a better match; on equal
+/// class the local row wins unless the query names a file (extension or path).
+/// Before interaction, files may move above weak local rows (fuzzy, secondary
+/// or typo matches) but never above an exact, prefix or strong local match, so
+/// a confident local answer never moves under the user. Once the user has
+/// navigated or pointed, files always go below the selected row.
 pub(crate) fn inline_file_insert_position(
-    local_matches: usize,
+    local_classes: &[MatchClass],
+    best_file_class: MatchClass,
+    file_intent: bool,
     selected_index: usize,
     user_interacted: bool,
 ) -> usize {
-    if local_matches > 0 {
-        local_matches
-    } else if user_interacted {
-        selected_index.saturating_add(1)
+    let by_class = local_classes
+        .iter()
+        .take_while(|class| {
+            if file_intent {
+                **class < best_file_class
+            } else {
+                **class <= best_file_class
+            }
+        })
+        .count();
+    let strong_locals = local_classes
+        .iter()
+        .take_while(|class| **class <= MatchClass::Strong)
+        .count();
+    let position = by_class.max(strong_locals);
+    if user_interacted {
+        position.max(selected_index.saturating_add(1))
     } else {
-        0
+        position
     }
+}
+
+/// Inline file rows must be convincing: a basename match of strong quality,
+/// or for multi-word queries a match whose words span basename and parent
+/// folders (`phoenix readme`). Loose fuzzy, typo and single-word path-only
+/// matches stay in the dedicated file view.
+fn inline_class_allowed(class: MatchClass, multiword: bool) -> bool {
+    class <= MatchClass::Strong || (multiword && class == MatchClass::Secondary)
 }
 
 fn normalize_path(path: &str) -> String {
@@ -92,17 +121,6 @@ fn explorer_boost(path: &str, explorer_folder: Option<&str>) -> f64 {
     }
     let depth = rest.matches('/').count();
     if depth == 0 { 1.5 } else { 1.2 }
-}
-
-fn candidate_record(candidate: &IndexedFileCandidate) -> SearchRecord {
-    let name = basename(&candidate.path);
-    SearchRecord {
-        id: format!("file:{}", candidate.path),
-        label: name,
-        sublabel: Some(candidate.path.clone()),
-        search_text: None,
-        source: Some(SearchSource::File),
-    }
 }
 
 /// Minimal trailing parent path that distinguishes duplicate basenames among
@@ -187,29 +205,32 @@ pub(crate) fn rerank_inline_files(
             has_more: false,
         };
     }
-    let records: Vec<SearchRecord> = candidates.iter().map(candidate_record).collect();
-    // Adapter point: switch to Max 1's `classify_file`-based ranker when it
-    // lands; today this uses the shared global-file reranker.
-    let ranked = rank_global_file_items(&records, query);
-    let mut scored: Vec<(usize, f64)> = ranked
-        .into_iter()
-        .map(|hit| {
-            let boost = explorer_boost(&candidates[hit.index].path, explorer_folder);
-            (hit.index, hit.score * boost)
+    let multiword = query.split_whitespace().nth(1).is_some();
+    let mut scored: Vec<(usize, MatchClass, f64)> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(index, candidate)| {
+            let name = basename(&candidate.path);
+            let (class, score) = classify_file(query, &name, &candidate.path)?;
+            inline_class_allowed(class, multiword).then(|| {
+                let boost = explorer_boost(&candidate.path, explorer_folder);
+                (index, class, score * boost)
+            })
         })
         .collect();
+    // Class first, then score (Explorer context only reorders within a
+    // class), then the index's deterministic filename order.
     scored.sort_by(|left, right| {
-        right
-            .1
-            .partial_cmp(&left.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        left.1
+            .cmp(&right.1)
+            .then_with(|| right.2.total_cmp(&left.2))
             .then_with(|| left.0.cmp(&right.0))
     });
     let plausible_total = scored.len();
     let selected: Vec<&IndexedFileCandidate> = scored
         .iter()
         .take(INLINE_VISIBLE_FILES)
-        .map(|(index, _)| &candidates[*index])
+        .map(|(index, _, _)| &candidates[*index])
         .collect();
     let paths: Vec<String> = selected
         .iter()
@@ -298,8 +319,29 @@ mod tests {
 
     #[test]
     fn insert_position_respects_local_matches_and_interaction() {
-        assert_eq!(inline_file_insert_position(4, 1, true), 4);
-        assert_eq!(inline_file_insert_position(0, 0, false), 0);
-        assert_eq!(inline_file_insert_position(0, 1, true), 2);
+        use MatchClass::*;
+        // No local rows: files lead, unless the user already moved.
+        assert_eq!(inline_file_insert_position(&[], Exact, true, 0, false), 0);
+        assert_eq!(inline_file_insert_position(&[], Exact, true, 1, true), 2);
+        // A strong local answer is never displaced by a late file.
+        assert_eq!(
+            inline_file_insert_position(&[Prefix, Fuzzy, Fuzzy], Exact, true, 0, false),
+            1
+        );
+        // Weak local rows yield to an exact file named by extension.
+        assert_eq!(
+            inline_file_insert_position(&[Fuzzy, Secondary], Exact, true, 0, false),
+            0
+        );
+        // Equal class: the local row wins without file intent.
+        assert_eq!(
+            inline_file_insert_position(&[Strong, Fuzzy], Strong, false, 0, false),
+            1
+        );
+        // After interaction, files go below the selected row.
+        assert_eq!(
+            inline_file_insert_position(&[Fuzzy, Fuzzy, Fuzzy], Exact, true, 2, true),
+            3
+        );
     }
 }

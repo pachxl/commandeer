@@ -15,11 +15,11 @@ use commandeer_core::palette::{
 };
 use commandeer_core::perf::{self, Mark};
 use commandeer_core::ranking::{
-    FrecencyStore, HighlightSegment, PreparedHighlightQuery, PreparedHighlightText,
+    FrecencyStore, HighlightSegment, MatchClass, PreparedHighlightQuery, PreparedHighlightText,
     PreparedRootRecord, PreparedStepRecord, RankedMatch, RankingScratch, SearchRecord,
     SearchSource, build_query_results_prepared, build_query_results_prepared_subset,
-    get_highlight_positions_prepared, highlight_segments, js_trim, rank_step_items_prepared,
-    rank_step_items_prepared_subset,
+    can_narrow_ranked_query, classify_file, get_highlight_positions_prepared, highlight_segments,
+    js_trim, rank_step_items_prepared, rank_step_items_prepared_subset,
 };
 use commandeer_providers::{FeatureFlags, ProviderCommand};
 use commandeer_services::CommandOverride as StoreCommandOverride;
@@ -410,15 +410,18 @@ fn build_catalog_data(
         let item = apply_alias(command.to_flat_palette_item(), overrides);
         flat_ids.insert(item.id.as_str().to_owned());
         let ov = overrides.get(item.id.as_str());
-        prepared.push(PreparedRootRecord::from_parts(
-            item.id.as_str(),
-            &item.label,
-            item.sublabel.as_deref(),
-            item.search_text.as_deref(),
-            matches!(item.source, Some(CommandSource::Script)),
-            ov.and_then(|ov| ov.alias.as_deref()),
-            ov.is_some_and(|ov| ov.pinned.unwrap_or(false)),
-        ));
+        prepared.push(
+            PreparedRootRecord::from_parts(
+                item.id.as_str(),
+                &item.label,
+                item.sublabel.as_deref(),
+                item.search_text.as_deref(),
+                matches!(item.source, Some(CommandSource::Script)),
+                ov.and_then(|ov| ov.alias.as_deref()),
+                ov.is_some_and(|ov| ov.pinned.unwrap_or(false)),
+            )
+            .with_source(search_source(item.source)),
+        );
         flat_items.push(item);
     }
     (flat_items, flat_ids, prepared)
@@ -604,15 +607,18 @@ fn ensure_dynamic_provider(
                 }
                 let item = apply_alias(command_to_item(command), overrides);
                 let ov = overrides.get(item.id.as_str());
-                prepared.push(PreparedRootRecord::from_parts(
-                    item.id.as_str(),
-                    &item.label,
-                    item.sublabel.as_deref(),
-                    item.search_text.as_deref(),
-                    matches!(item.source, Some(CommandSource::Script)),
-                    ov.and_then(|ov| ov.alias.as_deref()),
-                    ov.is_some_and(|ov| ov.pinned.unwrap_or(false)),
-                ));
+                prepared.push(
+                    PreparedRootRecord::from_parts(
+                        item.id.as_str(),
+                        &item.label,
+                        item.sublabel.as_deref(),
+                        item.search_text.as_deref(),
+                        matches!(item.source, Some(CommandSource::Script)),
+                        ov.and_then(|ov| ov.alias.as_deref()),
+                        ov.is_some_and(|ov| ov.pinned.unwrap_or(false)),
+                    )
+                    .with_source(search_source(item.source)),
+                );
                 items.push(item);
             }
             (prepared, items)
@@ -1183,7 +1189,7 @@ fn compute_impl(
             let candidates = cache.ranked.as_ref().and_then(|previous| {
                 (!has_providers
                     && same_non_query_key(&previous.key, &probe)
-                    && can_narrow_queries(&previous.key.query, &state.query))
+                    && can_narrow_ranked_query(&previous.key.query, &state.query))
                 .then(|| sorted_match_indices(previous))
             });
             let matches = {
@@ -1304,8 +1310,25 @@ fn compute_impl(
                         }
                         items = replacement;
                     } else {
+                        let ranked = cache.ranked.as_ref().expect("ranked cache populated");
+                        let local_classes: Vec<MatchClass> = ranked
+                            .matches
+                            .iter()
+                            .take(local_count)
+                            .map(|hit| hit.class)
+                            .collect();
+                        let best_file_class = results
+                            .items
+                            .first()
+                            .and_then(|item| {
+                                let path = item.icon_path.as_deref().unwrap_or_default();
+                                classify_file(&state.query, &item.label, path)
+                            })
+                            .map_or(MatchClass::Strong, |(class, _)| class);
                         let position = inline_file_insert_position(
-                            local_count,
+                            &local_classes,
+                            best_file_class,
+                            query_has_file_intent(&state.query),
                             state.selected_index,
                             state.user_interacted,
                         )
