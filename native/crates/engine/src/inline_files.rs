@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use commandeer_core::palette::{CommandSource, InlineFileResults, ItemPayload, PaletteItem};
-use commandeer_core::ranking::{MatchClass, classify_file};
+use commandeer_core::ranking::{FileClassifier, MatchClass};
 
 use crate::services::{FileSearchBackend, IndexedFileBatch, IndexedFileCandidate};
 
@@ -206,13 +206,15 @@ pub(crate) fn rerank_inline_files(
             best_class: None,
         };
     }
-    let multiword = query.split_whitespace().nth(1).is_some();
+    // A path names folders as well as the file, like a multi-word query.
+    let multiword = query.split_whitespace().nth(1).is_some() || query.contains(['/', '\\']);
+    let mut classifier = FileClassifier::new(query);
     let mut scored: Vec<(usize, MatchClass, f64)> = candidates
         .iter()
         .enumerate()
         .filter_map(|(index, candidate)| {
             let name = basename(&candidate.path);
-            let (class, score) = classify_file(query, &name, &candidate.path)?;
+            let (class, score) = classifier.classify(&name, &candidate.path)?;
             inline_class_allowed(class, multiword).then(|| {
                 let boost = explorer_boost(&candidate.path, explorer_folder);
                 (index, class, score * boost)
@@ -318,6 +320,21 @@ mod tests {
             "file:C:/Explorer/deep/report.pdf"
         );
         assert_eq!(result.items[2].sublabel.as_deref(), Some("elsewhere"));
+    }
+
+    #[test]
+    fn pasted_paths_reach_the_inline_list() {
+        let batch = IndexedFileBatch {
+            items: vec![candidate("C:/Docs/report.pdf")],
+            truncated: false,
+        };
+        for query in ["C:/Docs/report.pdf", "C:\\Docs\\report.pdf", "Docs\\report"] {
+            assert_eq!(
+                rerank_inline_files(&batch, query, None).items.len(),
+                1,
+                "{query}"
+            );
+        }
     }
 
     #[test]
