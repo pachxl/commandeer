@@ -1,11 +1,11 @@
 //! Pure ranking, frecency and highlight logic for the Windows GPUI palette.
 //!
-//! This is an exact behavioral port of the live TypeScript helpers:
-//! `src/lib/fuzzy.ts`, `src/lib/paletteRanking.ts`, `src/lib/frecency.ts`,
-//! `src/lib/paletteModes.ts` (step/root query branches), and
-//! `src/commands/globalFileSearch.ts` ranking. It performs no GUI, OS, storage
-//! or clock calls: the caller supplies records, overrides, frecency state and a
-//! fixed `now_ms` timestamp.
+//! The fzf/highlight/frecency helpers are behavioral ports of the TypeScript
+//! helpers (`src/lib/fuzzy.ts`, `src/lib/frecency.ts`). Root ranking adds the
+//! deliberate relevance improvements: [`MatchClass`] tiers, multiword/initials
+//! matching, bounded typo tolerance, tool-answer priority and shared prepared
+//! matching. It performs no GUI, OS, storage or clock calls: the caller
+//! supplies records, overrides, frecency state and a fixed `now_ms` timestamp.
 //!
 //! Unicode indexing contract
 //! -------------------------
@@ -32,7 +32,8 @@ pub use js::{is_js_whitespace, js_trim, js_trim_start};
 pub use prepared::{
     PreparedHighlightQuery, PreparedHighlightText, PreparedRootRecord, PreparedStepRecord,
     RankingScratch, build_query_results_prepared, build_query_results_prepared_subset,
-    get_highlight_positions_prepared, rank_step_items_prepared, rank_step_items_prepared_subset,
+    can_narrow_ranked_query, classify_file, get_highlight_positions_prepared,
+    rank_step_items_prepared, rank_step_items_prepared_subset,
 };
 
 #[cfg(test)]
@@ -101,11 +102,31 @@ pub struct FuzzyMatch {
     pub positions: Vec<usize>,
 }
 
+/// Match quality, best first. Derive Ord so that a smaller value is a better class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MatchClass {
+    /// Label equals query (case-insensitive, trimmed), exact deliberate alias,
+    /// or a confident tool answer.
+    Exact,
+    /// Label starts with query, or alias starts with query.
+    Prefix,
+    /// Every query token matches a label word start / initials / acronym, or
+    /// all tokens occur in the label in any order.
+    Strong,
+    /// fzf subsequence match on the label only.
+    Fuzzy,
+    /// Matched only via sublabel / searchText / keywords / URL / path.
+    Secondary,
+    /// Matched only by the bounded typo pass.
+    Typo,
+}
+
 /// Ordered result referencing an input record by its stable index.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RankedMatch {
     pub index: usize,
     pub score: f64,
+    pub class: MatchClass,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,21 +141,6 @@ pub struct HighlightSegment {
     pub text: String,
     pub matched: bool,
 }
-
-const ROOT_RANK_FIELDS: [WeightedField; 3] = [
-    WeightedField {
-        field: SearchField::Label,
-        weight: 1.0,
-    },
-    WeightedField {
-        field: SearchField::Sublabel,
-        weight: 0.5,
-    },
-    WeightedField {
-        field: SearchField::SearchText,
-        weight: 0.35,
-    },
-];
 
 fn record_field(record: &SearchRecord, field: SearchField) -> Option<&str> {
     match field {
@@ -273,6 +279,49 @@ fn compare_score_desc(score_a: f64, score_b: f64) -> Ordering {
     }
 }
 
+fn plain_text_class(query_lower: &str, text_lower: &str) -> MatchClass {
+    if query_lower.is_empty() {
+        MatchClass::Prefix
+    } else if text_lower == query_lower {
+        MatchClass::Exact
+    } else if text_lower.starts_with(query_lower) {
+        MatchClass::Prefix
+    } else if text_lower.contains(query_lower) {
+        MatchClass::Strong
+    } else {
+        MatchClass::Fuzzy
+    }
+}
+
+fn classify_field_match(
+    query: &str,
+    record: &SearchRecord,
+    fields: &[WeightedField],
+) -> MatchClass {
+    let q = js::js_to_lowercase(js::js_trim(query));
+    if q.is_empty() {
+        return MatchClass::Prefix;
+    }
+    let mut best: Option<MatchClass> = None;
+    for field in fields {
+        let Some(text) = record_field(record, field.field).filter(|text| !text.is_empty()) else {
+            continue;
+        };
+        let lowered = js::js_to_lowercase(text);
+        let class = if field.field == SearchField::Label {
+            plain_text_class(&q, &lowered)
+        } else if lowered == q || lowered.starts_with(&q) || lowered.contains(&q) {
+            MatchClass::Secondary
+        } else {
+            MatchClass::Fuzzy
+        };
+        if best.is_none_or(|existing| class < existing) {
+            best = Some(class);
+        }
+    }
+    best.unwrap_or(MatchClass::Fuzzy)
+}
+
 /// Sorted-field overload of `fuzzyFilter(items, query, fields)`. Returns
 /// indexes and scores in descending score order, stable on ties.
 pub fn fuzzy_filter_fields(
@@ -282,14 +331,24 @@ pub fn fuzzy_filter_fields(
 ) -> Vec<RankedMatch> {
     if query.is_empty() {
         return (0..items.len())
-            .map(|index| RankedMatch { index, score: 0.0 })
+            .map(|index| RankedMatch {
+                index,
+                score: 0.0,
+                class: MatchClass::Prefix,
+            })
             .collect();
     }
     let best = fuzzy_score_fields_batch(items, query, fields);
     let mut scored: Vec<RankedMatch> = best
         .into_iter()
         .enumerate()
-        .filter_map(|(index, score)| score.map(|score| RankedMatch { index, score }))
+        .filter_map(|(index, score)| {
+            score.map(|score| RankedMatch {
+                index,
+                score,
+                class: classify_field_match(query, &items[index], fields),
+            })
+        })
         .collect();
     scored.sort_by(|a, b| compare_score_desc(a.score, b.score));
     scored
@@ -302,21 +361,28 @@ pub fn fuzzy_filter_fields(
 fn fuzzy_filter_scored_single_texts(texts: &[String], query: &str) -> Vec<RankedMatch> {
     if query.is_empty() {
         return (0..texts.len())
-            .map(|index| RankedMatch { index, score: 0.0 })
+            .map(|index| RankedMatch {
+                index,
+                score: 0.0,
+                class: MatchClass::Prefix,
+            })
             .collect();
     }
+    let q = js::js_to_lowercase(js::js_trim(query));
     if js::utf16_len(query) == 1 {
-        let q = js::js_to_lowercase(query);
+        let single_q = js::js_to_lowercase(query);
         let mut out = Vec::new();
         for (index, text) in texts.iter().enumerate() {
             if text.is_empty() {
                 continue;
             }
-            let weighted = 1.0 * score_single_char(text, &q);
+            let weighted = 1.0 * score_single_char(text, &single_q);
             if weighted > 0.0 {
+                let class = plain_text_class(&q, &js::js_to_lowercase(text));
                 out.push(RankedMatch {
                     index,
                     score: weighted,
+                    class,
                 });
             }
         }
@@ -326,9 +392,11 @@ fn fuzzy_filter_scored_single_texts(texts: &[String], query: &str) -> Vec<Ranked
     let mut out = Vec::new();
     for (index, text) in texts.iter().enumerate() {
         if let Some(matched) = fzf::match_text_with_pattern(text, &pattern) {
+            let class = plain_text_class(&q, &js::js_to_lowercase(text));
             out.push(RankedMatch {
                 index,
                 score: matched.score,
+                class,
             });
         }
     }
@@ -352,7 +420,11 @@ fn step_search_text(record: &SearchRecord) -> String {
 pub fn rank_step_items(items: &[SearchRecord], query: &str) -> Vec<RankedMatch> {
     if query.is_empty() {
         return (0..items.len())
-            .map(|index| RankedMatch { index, score: 0.0 })
+            .map(|index| RankedMatch {
+                index,
+                score: 0.0,
+                class: MatchClass::Exact,
+            })
             .collect();
     }
     let texts: Vec<String> = items.iter().map(step_search_text).collect();
@@ -421,6 +493,7 @@ fn file_relevance_multiplier(path: &str) -> f64 {
     1.0
 }
 
+#[allow(dead_code)]
 fn substring_match_multiplier(query: &str, filename: &str) -> f64 {
     let q = js::js_to_lowercase(query);
     let f = js::js_to_lowercase(filename);
@@ -449,27 +522,33 @@ pub fn rank_global_file_items(items: &[SearchRecord], query: &str) -> Vec<Ranked
     let q = js::js_trim(query);
     if q.is_empty() {
         return (0..items.len())
-            .map(|index| RankedMatch { index, score: 0.0 })
+            .map(|index| RankedMatch {
+                index,
+                score: 0.0,
+                class: MatchClass::Prefix,
+            })
             .collect();
     }
-    let texts: Vec<String> = items
+    let mut ranked: Vec<RankedMatch> = items
         .iter()
-        .map(|item| format!("{} {}", item.label, item.sublabel.as_deref().unwrap_or("")))
-        .collect();
-    let scored = fuzzy_filter_scored_single_texts(&texts, q);
-    let mut ranked: Vec<RankedMatch> = scored
-        .into_iter()
-        .map(|matched| {
-            let item = &items[matched.index];
-            let relevance = file_relevance_multiplier(item.sublabel.as_deref().unwrap_or(""));
-            let substring = substring_match_multiplier(q, &item.label);
-            RankedMatch {
-                index: matched.index,
-                score: (matched.score * relevance) * substring,
-            }
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let path = item.sublabel.as_deref().unwrap_or("");
+            let (class, score) = classify_file(q, &item.label, path)?;
+            let relevance = file_relevance_multiplier(path);
+            Some(RankedMatch {
+                index,
+                score: score * relevance,
+                class,
+            })
         })
         .collect();
-    ranked.sort_by(|a, b| compare_score_desc(a.score, b.score));
+    ranked.sort_by(|a, b| {
+        a.class
+            .cmp(&b.class)
+            .then_with(|| compare_score_desc(a.score, b.score))
+            .then_with(|| a.index.cmp(&b.index))
+    });
     ranked
 }
 
@@ -507,15 +586,9 @@ pub fn alias_prefix_rank(query: &str, ov: Option<&CommandOverride>) -> Option<Al
     }
 }
 
-struct RootRanked {
-    index: usize,
-    score: f64,
-    alias_rank: Option<AliasRank>,
-    script_tier: u8,
-}
-
-/// Port of `buildQueryResults(items, query, overrides)` from
-/// `src/lib/paletteRanking.ts`.
+/// Root query ranking. The prepared implementation is the production path;
+/// this reference wrapper builds prepared records from `items` and runs the
+/// exact same matcher so both stay in lockstep.
 pub fn build_query_results(
     items: &[SearchRecord],
     query: &str,
@@ -523,79 +596,19 @@ pub fn build_query_results(
     frecency: &FrecencyStore,
     now_ms: f64,
 ) -> Vec<RankedMatch> {
-    let q = js::js_to_lowercase(js::js_trim(query));
-    let base_scores = fuzzy_score_fields_batch(items, query, &ROOT_RANK_FIELDS);
-    let mut ranked: Vec<RootRanked> = Vec::new();
-
-    for (index, item) in items.iter().enumerate() {
-        let Some(base_score) = base_scores[index] else {
-            continue;
-        };
-        let mut score = base_score;
-        let label = js::js_to_lowercase(&item.label);
-        if label == q {
-            score += 300.0;
-        } else if label.starts_with(&q) {
-            score += 120.0;
-        } else if label.contains(&q) {
-            score += 40.0;
-        }
-
-        let ov = overrides.get(&item.id);
-        let alias = ov
-            .and_then(|ov| ov.alias.as_deref())
-            .map(js::js_to_lowercase)
-            .filter(|alias| !alias.is_empty());
-        if let Some(alias) = alias {
-            if alias == q {
-                score += 200.0;
-            } else if alias.starts_with(&q) {
-                score += 80.0;
-            } else if alias.contains(&q) {
-                score += 25.0;
-            }
-        }
-
-        score += frecency.bonus(&item.id, now_ms);
-        if ov.map(|ov| ov.pinned).unwrap_or(false) {
-            score += 10.0;
-        }
-
-        ranked.push(RootRanked {
-            index,
-            score,
-            alias_rank: alias_prefix_rank(query, ov),
-            script_tier: if matches!(item.source, Some(SearchSource::Script)) {
-                0
-            } else {
-                1
-            },
-        });
-    }
-
-    ranked.sort_by(|a, b| match (&a.alias_rank, &b.alias_rank) {
-        (Some(alias_a), Some(alias_b)) => alias_a
-            .tier
-            .cmp(&alias_b.tier)
-            .then_with(|| alias_a.len.cmp(&alias_b.len)),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => {
-            if a.script_tier != b.script_tier {
-                a.script_tier.cmp(&b.script_tier)
-            } else {
-                compare_score_desc(a.score, b.score)
-            }
-        }
-    });
-
-    ranked
-        .into_iter()
-        .map(|entry| RankedMatch {
-            index: entry.index,
-            score: entry.score,
+    let prepared: Vec<PreparedRootRecord> = items
+        .iter()
+        .map(|item| {
+            let ov = overrides.get(&item.id);
+            PreparedRootRecord::new(
+                item,
+                ov.and_then(|ov| ov.alias.as_deref()),
+                ov.is_some_and(|ov| ov.pinned),
+            )
         })
-        .collect()
+        .collect();
+    let mut scratch = RankingScratch::default();
+    build_query_results_prepared(&prepared, &[], query, frecency, now_ms, &mut scratch)
 }
 
 /// Root query candidate merge from `computeMatchedItems`: root items win

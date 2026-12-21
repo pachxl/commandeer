@@ -481,14 +481,14 @@ fn global_file_ranking_matches_reference_orders_and_scores() {
         ),
         (
             "a",
-            &[0, 10, 12, 14, 11, 15, 17, 1, 16, 2, 6, 3, 13, 4, 7, 5],
+            &[10, 14, 0, 12, 1, 2, 6, 17, 15, 11, 16, 3, 13, 4, 7, 5],
         ),
-        ("al", &[0, 10, 11, 12, 14, 15, 17, 1, 2, 6]),
-        ("alpha", &[0, 10, 11, 12, 14, 15, 17, 1, 2, 6]),
+        ("al", &[10, 14, 0, 12, 1, 2, 6, 17, 15, 11]),
+        ("alpha", &[10, 14, 0, 12, 1, 2, 6, 15, 17, 11]),
         ("alpha.txt", &[0, 1]),
         ("my", &[11]),
-        ("café", &[16, 11]),
-        ("cafe", &[16, 11]),
+        ("café", &[16]),
+        ("cafe", &[16]),
         ("😀", &[]),
     ];
     for (query, expected) in cases {
@@ -498,33 +498,32 @@ fn global_file_ranking_matches_reference_orders_and_scores() {
             .collect();
         assert_eq!(actual, expected.to_vec(), "query {query:?}");
     }
-    let ranked = rank_global_file_items(&items, "a");
-    let scores: Vec<(usize, f64)> = ranked.iter().map(|m| (m.index, m.score)).collect();
-    let expected_scores = [
-        (0, 240.0),
-        (10, 240.0),
-        (12, 240.0),
-        (14, 240.0),
-        (11, 195.0),
-        (15, 195.0),
-        (17, 136.5),
-        (1, 120.0),
-        (16, 93.45),
-        (2, 72.0),
-        (6, 72.0),
-        (3, 45.675000000000004),
-        (13, 45.675000000000004),
-        (4, 9.345),
-        (7, 9.240000000000002),
-        (5, 9.03),
-    ];
-    assert_eq!(scores.len(), expected_scores.len());
-    for ((actual_index, actual_score), (expected_index, expected_score)) in
-        scores.into_iter().zip(expected_scores)
-    {
-        assert_eq!(actual_index, expected_index);
-        approx(actual_score, expected_score);
-    }
+    let ranked = rank_global_file_items(&items, "alpha");
+    let classes: Vec<MatchClass> = ranked.iter().map(|m| m.class).collect();
+    assert_eq!(
+        classes,
+        vec![
+            MatchClass::Exact,
+            MatchClass::Exact,
+            MatchClass::Prefix,
+            MatchClass::Prefix,
+            MatchClass::Prefix,
+            MatchClass::Prefix,
+            MatchClass::Prefix,
+            MatchClass::Strong,
+            MatchClass::Strong,
+            MatchClass::Strong,
+        ]
+    );
+    // Junk paths still receive a lower score than clean identical names.
+    let clean = rank_global_file_items(&items, "alpha.txt")
+        .into_iter()
+        .map(|m| (m.index, m.score))
+        .collect::<Vec<_>>();
+    assert_eq!(clean.len(), 2);
+    assert_eq!(clean[0].0, 0);
+    assert_eq!(clean[1].0, 1);
+    assert!(clean[0].1 > clean[1].1 * 1.9);
 }
 
 fn root_fixture() -> (Vec<SearchRecord>, Overrides, FrecencyStore, f64) {
@@ -780,16 +779,16 @@ fn root_ranking_matches_reference_bonuses_tiers_pins_and_frecency() {
         .collect();
 
     let cases: &[(&str, &[usize])] = &[
-        ("c", &[11, 12, 10, 1, 9, 4, 0, 6, 3, 5, 2, 8, 7]),
-        ("ch", &[11, 12, 10, 1, 9, 6, 5, 2]),
-        ("chr", &[10, 1, 9, 6, 5, 2]),
-        ("chrome", &[1, 6, 5, 2, 9]),
+        ("c", &[4, 5, 0, 1, 6, 2, 12, 11, 10, 9, 8, 7, 3]),
+        ("ch", &[1, 5, 6, 2, 12, 11, 10, 9]),
+        ("chr", &[1, 5, 6, 2, 10, 9]),
+        ("chrome", &[1, 5, 2, 6]),
         ("open", &[1]),
         ("calc", &[0]),
         ("duplicate", &[8, 7]),
         ("文件", &[14]),
         ("😀", &[15]),
-        (" ", &[11, 12, 10, 1, 7, 9, 3, 4, 0, 6, 13, 15, 8, 5, 14, 2]),
+        (" ", &[4, 8, 1, 0, 5, 7, 6, 13, 3, 2, 12, 9, 10, 11, 14, 15]),
     ];
     for (query, expected) in cases {
         let actual: Vec<usize> = build_query_results(&prepared, query, &overrides, &store, now)
@@ -805,19 +804,19 @@ fn root_ranking_matches_reference_bonuses_tiers_pins_and_frecency() {
         scores[m.index] = Some(m.score);
     }
     let expected_scores: [Option<f64>; 16] = [
-        Some(293.93842952125203),
-        Some(146.373101863214),
-        Some(280.6988097118758),
-        Some(133.95879734614027),
-        Some(305.0),
-        Some(291.3041082490601),
-        Some(290.2439508169891),
-        Some(136.30390610024065),
-        Some(146.30390610024065),
-        Some(125.5),
-        Some(125.5),
-        Some(125.5),
-        Some(125.5),
+        Some(168.38842952125202),
+        Some(165.03976852988066),
+        Some(158.19880971187578),
+        Some(92.90879734614028),
+        Some(182.5),
+        Some(168.80410824906014),
+        Some(164.69395081698912),
+        Some(95.60390610024064),
+        Some(105.60390610024064),
+        Some(144.08333333333334),
+        Some(144.2),
+        Some(144.33333333333334),
+        Some(144.33333333333334),
         None,
         None,
         None,
@@ -826,13 +825,17 @@ fn root_ranking_matches_reference_bonuses_tiers_pins_and_frecency() {
         assert_close(scores[index], expected);
     }
 
-    // Alias-prefix equal tier and length ties retain source order even though
-    // one item is a script and scores differ.
-    let equal_alias_rank = build_query_results(&prepared, "ch", &overrides, &store, now);
-    assert_eq!(equal_alias_rank[0].index, 11);
-    assert_eq!(equal_alias_rank[1].index, 12);
+    // Shorter alias prefixes retain a tiny specificity preference in their
+    // score (11 = chrom, 10 = chro-me-long, 9 = chx).
+    let alias_order: Vec<usize> = build_query_results(&prepared, "c", &overrides, &store, now)
+        .iter()
+        .map(|m| m.index)
+        .collect();
+    let pos = |id: usize| alias_order.iter().position(|&index| index == id).unwrap();
+    assert!(pos(11) < pos(10));
+    assert!(pos(10) < pos(9));
 
-    // With no alias prefix, scripts outrank non-scripts before score.
+    // Scripts still win ties within the same MatchClass.
     let no_alias: Vec<SearchRecord> = vec![
         rec("builtin", "Code", None, None, Some(SearchSource::Builtin)),
         rec("script", "Code", None, None, Some(SearchSource::Script)),
@@ -994,6 +997,388 @@ fn root_candidate_merge_keeps_root_first_and_applies_provider_overrides() {
         merged[2].search_text.as_deref(),
         Some("Provider Only alias")
     );
+}
+
+#[test]
+fn exact_app_beats_weak_script_and_alias_exact_still_wins() {
+    let items = vec![
+        rec(
+            "script",
+            "Discord Cleaner",
+            Some("tool"),
+            Some("Discord Cleaner script"),
+            Some(SearchSource::Script),
+        ),
+        rec("app", "Discord", None, None, Some(SearchSource::App)),
+        rec(
+            "noise",
+            "Dxxixxsxxcxxoxxrxxd",
+            None,
+            None,
+            Some(SearchSource::Script),
+        ),
+    ];
+    let overrides = Overrides::new();
+    let store = FrecencyStore::new();
+    let ranked = build_query_results(&items, "discord", &overrides, &store, 0.0);
+    assert_eq!(ranked[0].index, 1);
+    assert_eq!(ranked[0].class, MatchClass::Exact);
+    assert_eq!(ranked[1].index, 0);
+    assert_eq!(ranked[1].class, MatchClass::Prefix);
+
+    let items_with_alias = vec![
+        rec("app", "Discord", None, None, Some(SearchSource::App)),
+        rec(
+            "alias",
+            "Zulu",
+            None,
+            Some("Zulu discord"),
+            Some(SearchSource::Builtin),
+        ),
+    ];
+    let mut overrides = Overrides::new();
+    overrides.insert(
+        "alias".into(),
+        CommandOverride {
+            alias: Some("discord".into()),
+            ..CommandOverride::default()
+        },
+    );
+    let ranked = build_query_results(&items_with_alias, "discord", &overrides, &store, 0.0);
+    assert_eq!(ranked[0].index, 1);
+    assert_eq!(ranked[0].class, MatchClass::Exact);
+    assert_eq!(ranked[1].index, 0);
+    assert_eq!(ranked[1].class, MatchClass::Exact);
+}
+
+#[test]
+fn alias_prefix_no_longer_beats_exact_label() {
+    let items = vec![
+        rec(
+            "alias-prefix",
+            "Zulu",
+            None,
+            Some("Zulu catalog"),
+            Some(SearchSource::Builtin),
+        ),
+        rec("exact-label", "ca", None, None, Some(SearchSource::Builtin)),
+    ];
+    let mut overrides = Overrides::new();
+    overrides.insert(
+        "alias-prefix".into(),
+        CommandOverride {
+            alias: Some("catalog".into()),
+            ..CommandOverride::default()
+        },
+    );
+    let ranked = build_query_results(&items, "ca", &overrides, &FrecencyStore::new(), 0.0);
+    assert_eq!(ranked[0].index, 1);
+    assert_eq!(ranked[0].class, MatchClass::Exact);
+    assert_eq!(ranked[1].index, 0);
+    assert_eq!(ranked[1].class, MatchClass::Prefix);
+}
+
+#[test]
+fn multiword_tokens_match_reordered_label_and_reward_order_and_adjacency() {
+    let items = vec![
+        rec("noise", "April monthly report invoice", None, None, None),
+        rec("reordered", "April Invoice", None, None, None),
+        rec("ordered", "Notes Invoice April", None, None, None),
+    ];
+    let ranked = build_query_results(
+        &items,
+        "invoice april",
+        &Overrides::new(),
+        &FrecencyStore::new(),
+        0.0,
+    );
+    let ids: Vec<&str> = ranked.iter().map(|m| items[m.index].id.as_str()).collect();
+    assert_eq!(ids[0], "ordered");
+    let reordered_pos = ids.iter().position(|id| *id == "reordered").unwrap();
+    let noise_pos = ids.iter().position(|id| *id == "noise").unwrap();
+    assert!(reordered_pos < noise_pos, "ids={ids:?}");
+    assert!(
+        ranked.iter().all(|m| m.class == MatchClass::Strong),
+        "ranked={ranked:?}"
+    );
+
+    let only = vec![rec("april", "April Invoice", None, None, None)];
+    let ranked = build_query_results(
+        &only,
+        "invoice april",
+        &Overrides::new(),
+        &FrecencyStore::new(),
+        0.0,
+    );
+    assert_eq!(ranked.len(), 1);
+    assert_eq!(ranked[0].class, MatchClass::Strong);
+}
+
+#[test]
+fn initials_and_acronyms_classify_strong_and_prefer_compact_labels() {
+    let items = vec![
+        rec("long", "Very Scattered Calculator", None, None, None),
+        rec("vsc", "Visual Studio Code", None, None, None),
+        rec(
+            "scattered",
+            "Vxxxxxxxx Sxxxxxxxx Cxxxxxxxx",
+            None,
+            None,
+            None,
+        ),
+        rec("gh", "GitHub Desktop", None, None, None),
+    ];
+    let overrides = Overrides::new();
+    let store = FrecencyStore::new();
+    let ranked = build_query_results(&items, "vsc", &overrides, &store, 0.0);
+    assert_eq!(ranked[0].index, 1);
+    assert_eq!(ranked[0].class, MatchClass::Strong);
+    let ranked = build_query_results(&items, "vs code", &overrides, &store, 0.0);
+    assert_eq!(ranked[0].index, 1);
+    assert_eq!(ranked[0].class, MatchClass::Strong);
+    let ranked = build_query_results(&items, "gh", &overrides, &store, 0.0);
+    assert_eq!(ranked[0].index, 3);
+    assert_eq!(ranked[0].class, MatchClass::Strong);
+}
+
+#[test]
+fn typo_pass_recovers_one_edit_and_is_suppressed_by_decent_match() {
+    let items = vec![
+        rec("spotify", "Spotify", None, None, Some(SearchSource::App)),
+        rec("unrelated", "Calculator", None, None, None),
+    ];
+    let overrides = Overrides::new();
+    let store = FrecencyStore::new();
+    let ranked = build_query_results(&items, "spotfiy", &overrides, &store, 0.0);
+    assert_eq!(ranked.len(), 1);
+    assert_eq!(ranked[0].index, 0);
+    assert_eq!(ranked[0].class, MatchClass::Typo);
+
+    let items = vec![
+        rec("spotify", "Spotify", None, None, Some(SearchSource::App)),
+        rec("spotfire", "Spotfire", None, None, Some(SearchSource::App)),
+    ];
+    let ranked = build_query_results(&items, "spotfie", &overrides, &store, 0.0);
+    assert_eq!(ranked.len(), 1);
+    assert_eq!(ranked[0].index, 1);
+    assert!(ranked[0].class <= MatchClass::Fuzzy);
+    assert!(!ranked.iter().any(|m| m.class == MatchClass::Typo));
+
+    // Numbers/paths/identifiers never run the typo pass.
+    let items = vec![rec("num", "12345", None, None, None)];
+    assert!(build_query_results(&items, "12346", &overrides, &store, 0.0).is_empty());
+    let items = vec![rec("path", "report.pdf", None, None, None)];
+    assert!(build_query_results(&items, "report.pdg", &overrides, &store, 0.0).is_empty());
+}
+
+#[test]
+fn literal_punctuation_digits_and_extensions_are_preserved() {
+    let items = vec![
+        rec("cpp", "C++", None, None, None),
+        rec("c", "C", None, None, None),
+        rec("env", ".env", None, None, None),
+        rec("env2", "Env", None, None, None),
+        rec("projenv", "Project .env", None, None, None),
+        rec("version", "v1.2", None, None, None),
+        rec("projversion", "Project v1.2", None, None, None),
+    ];
+    let overrides = Overrides::new();
+    let store = FrecencyStore::new();
+    let ranked = build_query_results(&items, "C++", &overrides, &store, 0.0);
+    assert_eq!(ranked.iter().map(|m| m.index).collect::<Vec<_>>(), vec![0]);
+    assert_eq!(ranked[0].class, MatchClass::Exact);
+    let ranked = build_query_results(&items, ".env", &overrides, &store, 0.0);
+    assert_eq!(ranked[0].index, 2);
+    assert_eq!(ranked[0].class, MatchClass::Exact);
+    assert!(ranked.iter().any(|m| m.index == 4));
+    assert!(!ranked.iter().any(|m| m.index == 3));
+    let ranked = build_query_results(&items, "v1.2", &overrides, &store, 0.0);
+    assert_eq!(ranked[0].index, 5);
+    assert_eq!(ranked[0].class, MatchClass::Exact);
+    assert!(ranked.iter().any(|m| m.index == 6));
+}
+
+#[test]
+fn frequent_or_pinned_weak_result_cannot_bury_exact_match() {
+    let items = vec![
+        rec(
+            "weak",
+            "Dxxixxsxxcxxoxxrxxd",
+            None,
+            None,
+            Some(SearchSource::App),
+        ),
+        rec("exact", "Discord", None, None, Some(SearchSource::App)),
+    ];
+    let store = FrecencyStore::from_entries(vec![(
+        "weak".into(),
+        FrecencyEntry {
+            visit_count: 10_000.0,
+            last_visited_at: 1_700_000_000_000.0,
+        },
+    )]);
+    let mut overrides = Overrides::new();
+    overrides.insert(
+        "weak".into(),
+        CommandOverride {
+            pinned: true,
+            ..CommandOverride::default()
+        },
+    );
+    let ranked = build_query_results(&items, "discord", &overrides, &store, 1_700_000_000_000.0);
+    assert_eq!(ranked[0].index, 1);
+    assert_eq!(ranked[0].class, MatchClass::Exact);
+    assert_eq!(ranked[1].class, MatchClass::Fuzzy);
+}
+
+#[test]
+fn calculator_answer_is_exact_and_first() {
+    let items = vec![
+        rec(
+            "app",
+            "125 * 1.2 Calculator",
+            None,
+            Some("125 * 1.2 Calculator"),
+            Some(SearchSource::App),
+        ),
+        rec(
+            "answer",
+            "150",
+            Some("Copy result"),
+            Some("150 Copy result 125 * 1.2"),
+            Some(SearchSource::Calculator),
+        ),
+    ];
+    let ranked = build_query_results(
+        &items,
+        "125 * 1.2",
+        &Overrides::new(),
+        &FrecencyStore::new(),
+        0.0,
+    );
+    assert_eq!(ranked[0].index, 1);
+    assert_eq!(ranked[0].class, MatchClass::Exact);
+    // The static tool command keyword match must not be mistaken for an answer.
+    let commands = vec![rec(
+        "builtin:calculator",
+        "Calculator",
+        Some("Tools"),
+        Some("Tools Calculator Evaluate expressions calc calculator math convert currency"),
+        Some(SearchSource::Calculator),
+    )];
+    assert!(
+        build_query_results(
+            &commands,
+            "calc",
+            &Overrides::new(),
+            &FrecencyStore::new(),
+            0.0
+        )[0]
+        .class
+            == MatchClass::Prefix
+    );
+}
+
+#[test]
+fn can_narrow_ranked_query_property_subset_matches_full() {
+    assert!(can_narrow_ranked_query("sc", "scr"));
+    assert!(!can_narrow_ranked_query("script", "script 4"));
+    assert!(!can_narrow_ranked_query("invo", "invoice"));
+    assert!(!can_narrow_ranked_query("spotfiy", "spotfiyx"));
+
+    let mut records = vec![
+        rec(
+            "sc",
+            "Script Command 42",
+            None,
+            Some("Script Command 42 synthetic benchmark"),
+            Some(SearchSource::Script),
+        ),
+        rec(
+            "multi",
+            "April Invoice",
+            None,
+            None,
+            Some(SearchSource::Note),
+        ),
+        rec("app", "Discord", None, None, Some(SearchSource::App)),
+        rec("typo", "Spotify", None, None, Some(SearchSource::App)),
+        rec(
+            "calc",
+            "Calculator",
+            None,
+            Some("Calculator calc math"),
+            Some(SearchSource::Calculator),
+        ),
+    ];
+    for index in 0..20 {
+        records.push(rec(
+            &format!("n{index}"),
+            &format!("Note {index} alpha beta"),
+            Some("project notes"),
+            None,
+            Some(SearchSource::Note),
+        ));
+    }
+    let overrides = Overrides::new();
+    let store = FrecencyStore::new();
+    let sequences: &[&[&str]] = &[
+        &["", "s", "sc", "scr", "scri"],
+        &["sc", "scr", "scra", "scrap", "scraps"],
+        &["sp", "spo", "spot", "spotf", "spotfi"],
+        &["in", "inv", "invo", "invoi", "invoic"],
+        &["no", "not", "note", "note ", "note 1"],
+        &["a", "ap", "apr", "apri", "april"],
+        &["c", "ca", "cal", "calc", "calcul"],
+        &["123", "1234", "12345"],
+    ];
+    let mut checked = 0usize;
+    let mut true_pairs = 0usize;
+    for sequence in sequences {
+        let mut previous = "";
+        let mut previous_results: Vec<RankedMatch> = Vec::new();
+        for &query in *sequence {
+            let full = build_query_results(&records, query, &overrides, &store, 0.0);
+            assert_eq!(
+                full,
+                build_query_results(&records, query, &overrides, &store, 0.0)
+            );
+            if !previous.is_empty() && can_narrow_ranked_query(previous, query) {
+                true_pairs += 1;
+                let mut candidates: Vec<usize> = previous_results
+                    .iter()
+                    .map(|matched| matched.index)
+                    .collect();
+                candidates.sort_unstable();
+                let prepared: Vec<PreparedRootRecord> = records
+                    .iter()
+                    .map(PreparedRootRecord::from_record)
+                    .collect();
+                let mut scratch = RankingScratch::default();
+                let subset = build_query_results_prepared_subset(
+                    &prepared,
+                    &[],
+                    &candidates,
+                    query,
+                    &store,
+                    0.0,
+                    &mut scratch,
+                );
+                assert_eq!(
+                    subset, full,
+                    "subset mismatch for {previous:?} -> {query:?}"
+                );
+                checked += 1;
+            }
+            previous_results = full;
+            previous = query;
+        }
+    }
+    assert!(
+        true_pairs > 0,
+        "expected at least one narrowable prefix pair"
+    );
+    assert_eq!(checked, true_pairs);
 }
 
 #[test]
